@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from typing import Any
 
@@ -185,6 +187,38 @@ class DesktopController:
                 raise RuntimeError("当前已是最新版本，无可用更新包。")
             apply_update_and_restart(self._latest_manifest, server_url=self.settings["server_url"])
             return {"ok": True}
+
+        if path == "/api/portal/open":
+            tok = str(self.settings.get("token") or "").strip()
+            if not tok:
+                raise RuntimeError("请先在上方填写并保存邀请码（Token）")
+            base = normalize_http_base(self.settings["server_url"])
+            req = urllib.request.Request(
+                f"{base}/v1/player/ticket",
+                data=b"{}",
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Content-Type": "application/json",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    res = json.loads(resp.read(65536).decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                raw = exc.read(4096).decode("utf-8", errors="replace")
+                msg = raw
+                try:
+                    msg = str(json.loads(raw).get("error") or raw)
+                except Exception:
+                    pass
+                raise RuntimeError(f"换取战报中心免密登录票据失败（HTTP {exc.code}）：{msg}") from exc
+            login_url = str(res.get("login_url") or "")
+            if not login_url.startswith("/"):
+                raise RuntimeError("服务端未返回有效登录地址")
+            full_url = f"{base}{login_url}"
+            webbrowser.open(full_url)
+            return {"ok": True, "url": full_url}
 
         if path == "/api/session/start":
             return self.start_session(payload)

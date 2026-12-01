@@ -87,6 +87,10 @@ class RPCGuardTests(TestCase):
         with patch.object(local_queries, "game_context", return_value=ctx):
             with self.assertRaisesRegex(ValueError, "Forbidden save property"):
                 guard.handle("memory.get", {"game_id": "CivAI_test_world", "key": "ARBITRARY_KEY"})
+            with patch.object(local_queries, "scoreboard_stats", return_value=[{"id": 1, "civ": "CIVILIZATION_AUSTRALIA", "leader": "科廷", "score": 80}]):
+                sb = guard.handle("game.scoreboard", {"controlled_players": [1]})
+                self.assertEqual(sb[0]["civ_zh"], "澳大利亚")
+                self.assertEqual(sb[0]["leader_zh"], "科廷")
 
     def test_native_profiles_and_remap_preserve_existing_builds(self):
         import json

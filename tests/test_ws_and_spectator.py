@@ -86,7 +86,43 @@ class WebSocketAndLocatorTests(TestCase):
                 ],
             }
         )
-        st.push({"kind": "decision_event", "turn": 97, "civ": "CIVILIZATION_AUSTRALIA", "summary": "解锁 TECH_ROCKETRY 并开工 DISTRICT_SPACEPORT"})
+        res_ev = st.push(
+            {
+                "kind": "decision_event",
+                "turn": 97,
+                "civ": "CIVILIZATION_AUSTRALIA",
+                "wave": 2,
+                "latency_ms": 640,
+                "slots_evaluated": 5,
+                "actions_executed": 1,
+                "steps": [
+                    {
+                        "category": "build",
+                        "cat_zh": "城市建设",
+                        "detail": "「堪培拉」建造 DISTRICT_SPACEPORT",
+                        "status": "verified",
+                        "status_zh": "已生效",
+                    }
+                ],
+                "summary": "解锁 TECH_ROCKETRY 并开工 DISTRICT_SPACEPORT",
+            }
+        )
+        self.assertIn("translated", res_ev)
+        self.assertIn("宇航中心", res_ev["translated"]["steps_zh"][0]["detail"])
+        res_pl = st.push(
+            {
+                "kind": "plan_update",
+                "turn": 97,
+                "player_id": 1,
+                "civ": "CIVILIZATION_AUSTRALIA",
+                "leader": "约翰·科廷",
+                "headline_zh": "抢先飞天冲刺",
+                "inner_monologue_zh": "我的科研优势已经确立，先把宇航中心拍在最高产能地块。",
+                "victory_path": "science",
+                "priorities": ["优先建设宇航中心", "防备邻国偷袭"],
+            }
+        )
+        self.assertEqual(res_pl["translated"]["headline_zh"], "抢先飞天冲刺")
         httpd, _, _ = start_spectator_server("127.0.0.1", 0, st)
         try:
             port = httpd.server_address[1]
@@ -99,6 +135,12 @@ class WebSocketAndLocatorTests(TestCase):
                 self.assertIn("火箭", data["events"][0]["text_zh"])
                 self.assertIn("宇航中心", data["events"][0]["text_zh"])
                 self.assertNotIn("TECH_ROCKETRY", data["events"][0]["text_zh"])
+                self.assertEqual(data["s1_stats"]["waves"], 1)
+                self.assertEqual(data["s1_stats"]["categories"]["build"], 1)
+                self.assertEqual(len(data["scoreboard_history"]), 1)
+                self.assertEqual(len(data["plans"]), 1)
+                self.assertEqual(data["plans"][0]["civ_zh"], "澳大利亚")
+                self.assertEqual(data["plans"][0]["headline_zh"], "抢先飞天冲刺")
         finally:
             httpd.shutdown()
             httpd.server_close()

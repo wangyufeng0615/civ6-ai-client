@@ -6,37 +6,69 @@
   <title>h2o的文明6外接AI（客户端）</title>
   <style>
     :root {
-      --bg: #0b0f14; --card: #131a22; --border: #243040; --text: #e6edf3;
-      --muted: #8b9bb0; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+      --bg: #0b0f14; --card: #131a22; --card2: #0f161f; --border: #243040;
+      --text: #e6edf3; --muted: #93a4ba; --accent: #38bdf8;
+      --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --purple: #a78bfa; --pink: #f472b6;
     }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
-    .wrap { max-width: 980px; margin: 0 auto; padding: 20px; }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 20px; }
     .hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
     .title { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-    .ver { font-size: 12px; color: var(--muted); font-weight: 400; }
+    .ver { font-size: 12px; color: var(--muted); font-weight: 500; background: var(--card); border: 1px solid var(--border); padding: 2px 8px; border-radius: 999px; }
     .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .badge { padding: 5px 10px; border-radius: 999px; font-size: 12px; background: var(--card); border: 1px solid var(--border); color: var(--text); }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    .badge { padding: 5px 11px; border-radius: 999px; font-size: 12px; background: var(--card); border: 1px solid var(--border); color: var(--text); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
     input, select { background: #0d141d; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 13px; }
-    button { background: #1e2a3a; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; cursor: pointer; font-size: 13px; }
+    button { background: #1e2a3a; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 13px; cursor: pointer; font-size: 13px; transition: filter .12s; }
+    button:hover:not(:disabled) { filter: brightness(1.12); }
     button.primary { background: var(--accent); color: #081019; border-color: var(--accent); font-weight: 700; }
     button.danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.55); color: #fecaca; font-weight: 600; }
+    button.chip { padding: 5px 11px; border-radius: 999px; font-size: 12px; background: #101722; }
+    button.chip.active { background: var(--accent); color: #081019; border-color: var(--accent); font-weight: 700; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .sec-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+    .sec-title { font-size: 15px; font-weight: 700; }
+    .sec-desc { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.5; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .kpi { background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--accent); border-radius: 10px; padding: 13px 15px; }
+    .kpi.amber { border-top-color: var(--warn); }
+    .kpi.green { border-top-color: var(--ok); }
+    .kpi.purple { border-top-color: var(--purple); }
+    .kpi .k-lbl { font-size: 12px; color: var(--muted); }
+    .kpi .k-val { font-size: 22px; font-weight: 700; margin: 4px 0 2px; }
+    .kpi .k-sub { font-size: 12px; color: var(--muted); }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
     th { color: var(--muted); font-weight: 500; }
-    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: rgba(56,189,248,0.12); color: #7dd3fc; font-size: 11px; margin-right: 4px; }
+    .bar-bg { width: 100%; max-width: 120px; height: 6px; border-radius: 999px; background: #0c121a; overflow: hidden; margin-top: 4px; border: 1px solid rgba(255,255,255,0.06); }
+    .bar-fill { height: 100%; border-radius: 999px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; margin: 2px 4px 2px 0; border: 1px solid transparent; }
+    .pill.blue { background: rgba(56,189,248,0.14); color: #7dd3fc; border-color: rgba(56,189,248,0.3); }
+    .pill.amber { background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.35); }
+    .pill.green { background: rgba(34,197,94,0.14); color: #86efac; border-color: rgba(34,197,94,0.32); }
+    .pill.purple { background: rgba(167,139,250,0.16); color: #ddd6fe; border-color: rgba(167,139,250,0.35); }
+    .pill.red { background: rgba(239,68,68,0.15); color: #fecaca; border-color: rgba(239,68,68,0.35); }
+    .pill.gray { background: rgba(148,163,184,0.14); color: #cbd5e1; border-color: rgba(148,163,184,0.25); }
     .muted { color: var(--muted); font-size: 12px; }
-    .ev { display: flex; gap: 10px; padding: 7px 0; border-bottom: 1px solid rgba(36,48,64,0.6); font-size: 13px; }
     .banner { padding: 12px 14px; border-radius: 10px; margin-bottom: 12px; display: none; font-size: 13px; }
-    .civ-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
-    .civ-opt { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; cursor: pointer; background: #0f161f; }
+    .civ-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 10px; margin-top: 12px; }
+    .civ-opt { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; cursor: pointer; background: var(--card2); }
     .civ-opt.human { opacity: 0.55; cursor: not-allowed; }
     .civ-opt input { margin-top: 3px; }
     .grid-cfg { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; align-items: end; }
     label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+    .mind-card { background: linear-gradient(135deg, #1a1712 0%, #111822 100%); border: 1px solid rgba(245,158,11,0.38); border-left: 4px solid var(--warn); border-radius: 10px; padding: 13px 14px; margin-bottom: 11px; }
+    .mind-quote { margin: 8px 0; padding: 9px 12px; background: rgba(10,14,20,0.72); border-left: 3px solid var(--warn); border-radius: 0 7px 7px 0; font-size: 13.5px; line-height: 1.65; color: #fef3c7; }
+    .mind-details { margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .mind-details summary { cursor: pointer; color: #fcd34d; user-select: none; }
+    .mind-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; padding: 8px; background: rgba(0,0,0,0.25); border-radius: 8px; }
+    .wave-card { background: var(--card2); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 10px; padding: 11px 13px; margin-bottom: 9px; }
+    .step-list { list-style: none; margin: 7px 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+    .step-row { display: flex; gap: 8px; align-items: baseline; font-size: 13px; line-height: 1.5; }
+    .dist-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: #0c121a; margin: 8px 0; border: 1px solid var(--border); }
+    .chart-wrap { width: 100%; overflow-x: auto; }
   </style>
 </head>
 <body>
@@ -44,14 +76,15 @@
     <div class="hdr">
       <div class="title">
         <span>h2o的文明6外接AI（客户端）</span>
-        <span id="app-ver" class="ver">v0.2.0</span>
+        <span id="app-ver" class="ver">v0.2.2</span>
       </div>
       <div class="badges">
-        <span class="badge" id="badge-acct">未验证 Token</span>
+        <span class="badge" id="badge-acct">尚未填入邀请码</span>
         <span class="badge" id="badge-status">等待就绪</span>
-        <span class="badge" id="badge-spend">本次 $0.0000</span>
-        <button onclick="checkUpdate()" style="padding:5px 10px;font-size:12px;">检查更新</button>
-        <button onclick="shutdownApp()" style="padding:5px 10px;font-size:12px;">安全退出</button>
+        <span class="badge" id="badge-spend">本局算力花费 $0.0000</span>
+        <button onclick="openPortal()" style="padding:5px 11px;font-size:12px;">打开网页版完整战报（含历史对局）↗</button>
+        <button onclick="checkUpdate()" style="padding:5px 11px;font-size:12px;">检查客户端更新</button>
+        <button onclick="shutdownApp()" style="padding:5px 11px;font-size:12px;">安全退出客户端</button>
       </div>
     </div>
 
@@ -63,28 +96,29 @@
     <div class="card" id="settings-card">
       <div class="row" style="justify-content:space-between;">
         <div>
-          <strong>连接账号与云端大脑</strong>
+          <strong>账号与云端连接设置</strong>
           <span id="cfg-summary" class="muted" style="margin-left:8px;"></span>
+          <div class="sec-desc">填入管理员发给你的邀请码即可连接云端外部大脑，并在网页端战报中心同步保存你的历史对局。</div>
         </div>
         <button id="toggle-cfg-btn" onclick="toggleSettings()" style="padding:5px 10px;font-size:12px;">展开 / 修改</button>
       </div>
       <div id="settings-form" style="margin-top:12px;">
         <div class="grid-cfg">
-          <label class="field">接入邀请码（Token）
-            <input id="inp-token" type="password" placeholder="粘贴管理员发给你的邀请码（civ6_...）" />
+          <label class="field">接入邀请码（向管理员领取）
+            <input id="inp-token" type="password" placeholder="粘贴你的邀请码（例如 civ6_...）" />
           </label>
-          <label class="field">云端服务器地址（默认无需修改）
+          <label class="field">云端服务器地址（默认已填好，通常无需修改）
             <input id="inp-server" placeholder="https://civ6.wangyufeng.org" />
           </label>
-          <label class="field">玩家地图视野
+          <label class="field">人类玩家地图视野设置
             <select id="inp-map">
-              <option value="fog">保持正常战争迷雾（推荐）</option>
-              <option value="terrain">开局显示全图地形</option>
-              <option value="live">全图实时视野（观战模式）</option>
+              <option value="fog">保持正常战争迷雾（推荐，原汁原味）</option>
+              <option value="terrain">开局揭示全图地形轮廓</option>
+              <option value="live">全图实时透明视野（观战专用）</option>
             </select>
           </label>
           <div>
-            <button class="primary" onclick="saveSettings()" style="width:100%;">验证口令并保存</button>
+            <button class="primary" onclick="saveSettings()" style="width:100%;">验证邀请码并保存设置</button>
           </div>
         </div>
       </div>
@@ -93,56 +127,136 @@
     <div class="card" id="lobby-card">
       <div class="row" style="justify-content:space-between;margin-bottom:8px;">
         <div>
-          <strong>选择本局由外部 AI 接管的电脑文明</strong>
-          <div id="game-state-txt" class="muted" style="margin-top:4px;">正在检测《文明 6》DX11 状态...</div>
+          <strong>选择本局交给外部 AI 托管的电脑文明</strong>
+          <div id="game-state-txt" class="muted" style="margin-top:4px;">正在检测《文明 6》（DX11 版本）运行状态...</div>
         </div>
         <div class="row">
-          <button id="btn-launch" onclick="launchGame()">一键启动《文明 6》（托管模式）</button>
-          <button onclick="refreshGame()">刷新局势</button>
+          <button id="btn-launch" onclick="launchGame()">一键启动《文明 6》（支持外接托管）</button>
+          <button onclick="refreshGame()">重新读取游戏内文明</button>
         </div>
       </div>
 
       <div id="civ-picker-wrap" style="display:none;">
+        <div class="sec-desc">只接管你打勾的电脑对手；你自己所在文明的控制权与游戏进度完全保留。</div>
         <div class="row" style="margin-top:10px;">
-          <button onclick="pickPreset('top1')">只选头号强敌</button>
-          <button onclick="pickPreset('all')">全选电脑</button>
-          <button onclick="pickPreset('none')">清空勾选</button>
+          <button onclick="pickPreset('top1')">只选当前分数最高的电脑</button>
+          <button onclick="pickPreset('all')">全选所有电脑文明</button>
+          <button onclick="pickPreset('none')">清空所有勾选</button>
           <span style="flex:1;"></span>
-          <button class="primary" id="btn-start" onclick="startSession()">开始外部 AI 托管</button>
+          <button class="primary" id="btn-start" onclick="startSession()">开始外部 AI 托管对局</button>
         </div>
         <div id="civ-grid" class="civ-grid"></div>
       </div>
     </div>
 
     <div id="live-area" style="display:none;">
-      <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+      <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
         <div>
-          <strong id="meta-world">正在对局中</strong>
-          <span class="muted" style="margin-left:8px;">外部 AI 正在实时替选中电脑操盘</span>
+          <strong id="meta-world" style="font-size:16px;">正在对局中</strong>
+          <div class="sec-desc">外部大脑已分为两层协同运作：「系统一」负责每回合内毫秒级快思考高频微操，「系统二」每隔数回合推演长远大局并生成领袖自白。</div>
         </div>
-        <button class="danger" onclick="stopSession()">停止托管（平滑交回原版 AI）</button>
+        <button class="danger" onclick="stopSession()">停止外部托管（平滑交还原版 AI）</button>
+      </div>
+
+      <div class="kpis">
+        <div class="kpi"><div class="k-lbl">当前回合与状态</div><div id="kpi-turn" class="k-val">-</div><div id="kpi-status" class="k-sub">-</div></div>
+        <div class="kpi green"><div class="k-lbl">系统一 · 即时微操节奏</div><div id="kpi-s1" class="k-val">-</div><div id="kpi-s1-sub" class="k-sub">-</div></div>
+        <div class="kpi amber"><div class="k-lbl">系统二 · 长远战略密档</div><div id="kpi-s2" class="k-val">-</div><div class="k-sub">定期深度局势推演与外交算计</div></div>
+        <div class="kpi purple"><div class="k-lbl">本局云端算力花费</div><div id="kpi-cost" class="k-val">$0.0000</div><div id="kpi-cost-sub" class="k-sub">-</div></div>
       </div>
 
       <div class="card">
-        <div style="font-weight:600;margin-bottom:8px;">各文明实时局势</div>
+        <div class="sec-head">
+          <div>
+            <div class="sec-title">各文明国力演变趋势图</div>
+            <div class="sec-desc">随着回合推进自动描绘各国势力的强弱起伏，可点击右侧按钮切换查看不同维度。</div>
+          </div>
+          <div class="row" id="chart-tabs">
+            <button class="chip active" data-metric="score" onclick="setMetric('score')">综合总分</button>
+            <button class="chip" data-metric="science" onclick="setMetric('science')">每回合科研产出</button>
+            <button class="chip" data-metric="culture" onclick="setMetric('culture')">每回合文化产出</button>
+            <button class="chip" data-metric="military" onclick="setMetric('military')">军事实力</button>
+          </div>
+        </div>
+        <div id="trend-chart" class="chart-wrap"></div>
+      </div>
+
+      <div class="card" style="overflow-x:auto;">
+        <div class="sec-head">
+          <div>
+            <div class="sec-title">各文明当前局势对比表</div>
+            <div class="sec-desc">进度条对比当场综合总分与军力占比；不同颜色的标签代表各自正在冲刺的胜利方向进度。</div>
+          </div>
+        </div>
         <table>
-          <thead><tr><th>文明与领袖</th><th>谁在操作</th><th>总分</th><th>科研 / 文化（每回合）</th><th>军事实力</th><th>胜利进度</th></tr></thead>
+          <thead><tr><th>文明与领袖</th><th>当前操盘方</th><th>综合总分</th><th>每回合科研 / 文化</th><th>军事实力</th><th>各类胜利冲刺进度</th></tr></thead>
           <tbody id="civ-tbody"></tbody>
         </table>
       </div>
 
       <div class="card">
-        <div style="font-weight:600;margin-bottom:8px;">外部 AI 实时动态</div>
-        <div id="events-list" style="max-height:460px;overflow-y:auto;"></div>
+        <div class="sec-head">
+          <div>
+            <div class="sec-title">系统二 · AI 领袖长远战略与心路密档</div>
+            <div class="sec-desc">由深思熟虑的长远大脑定期生成：记录 AI 领袖此刻最真实的胜负算计、国库留钱原因与准备攻打谁（如担心被提前剧透可点击折叠）。</div>
+          </div>
+          <button id="toggle-plans-btn" onclick="toggleLivePlans()" style="padding:5px 11px;font-size:12px;">隐藏 AI 战略心路（防剧透）</button>
+        </div>
+        <div id="plans-list" style="max-height:420px;overflow-y:auto;"></div>
+      </div>
+
+      <div class="card">
+        <div class="sec-head">
+          <div>
+            <div class="sec-title">系统一 · 即时高频战术决策流</div>
+            <div class="sec-desc">展示外部 AI 在每个回合内分波扫盘决策的速度、同时权衡的事项数，以及实际落地生效的每一笔操作。</div>
+          </div>
+        </div>
+        <div id="s1-dist"></div>
+        <div id="events-list" style="max-height:480px;overflow-y:auto;margin-top:8px;"></div>
       </div>
     </div>
   </div>
 
   <script>
     let cfgOpen = null;
+    let plansOpen = true;
     let selectedIds = new Set();
     let latestState = null;
+    let chartMetric = 'score';
 
+    const PALETTE = ['#38bdf8', '#f59e0b', '#22c55e', '#f472b6', '#a78bfa', '#fb7185', '#2dd4bf', '#facc15'];
+    const CAT_META = {
+      research: { label: '科研突破', color: '#38bdf8', cls: 'blue' },
+      civic:    { label: '市政人文', color: '#a78bfa', cls: 'purple' },
+      build:    { label: '城市建设', color: '#f59e0b', cls: 'amber' },
+      military: { label: '军事征伐', color: '#ef4444', cls: 'red' },
+      economy:  { label: '经济开发', color: '#22c55e', cls: 'green' },
+      diplomacy:{ label: '外交博弈', color: '#2dd4bf', cls: 'blue' },
+      govern:   { label: '内政治理', color: '#94a3b8', cls: 'gray' },
+      turn_end: { label: '结束回合', color: '#64748b', cls: 'gray' },
+    };
+    const WAR_ZH = { DENOUNCE_AND_STAGE: '已谴责并集结部队', READY_TO_STRIKE: '兵临城下准备突袭', ACTIVE_WAR: '正在全面交战' };
+    const METRIC_ZH = { score: '综合总分', science: '每回合科研产出', culture: '每回合文化产出', military: '军事实力' };
+
+    function esc(s) {
+      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+    function fmtVictoryPath(v) {
+      const raw = String(v || '').trim();
+      if (!raw) return '';
+      const map = [
+        [/^science\b/i, '科技飞天胜利'],
+        [/^culture\b|^tourism\b/i, '文化旅游胜利'],
+        [/^domination\b/i, '军事征服胜利'],
+        [/^diplomac/i, '外交积分胜利'],
+        [/^religio/i, '宗教传教胜利'],
+      ];
+      for (const [re, zh] of map) {
+        if (re.test(raw)) return raw.replace(re, zh);
+      }
+      return raw;
+    }
     function showErr(msg) {
       const el = document.getElementById('err-banner');
       if (msg) { el.style.display = 'block'; el.textContent = msg; }
@@ -152,12 +266,26 @@
       cfgOpen = typeof force === 'boolean' ? force : !cfgOpen;
       document.getElementById('settings-form').style.display = cfgOpen ? 'block' : 'none';
     }
+    function toggleLivePlans() {
+      plansOpen = !plansOpen;
+      document.getElementById('plans-list').style.display = plansOpen ? 'block' : 'none';
+      document.getElementById('toggle-plans-btn').textContent = plansOpen ? '隐藏 AI 战略心路（防剧透）' : '展开 AI 战略心路';
+    }
+    function setMetric(m) {
+      chartMetric = m;
+      document.querySelectorAll('#chart-tabs button').forEach(b => b.classList.toggle('active', b.dataset.metric === m));
+      if (latestState) renderTrendChart(latestState);
+    }
     async function postApi(url, body={}) {
       showErr('');
       const res = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
       return data;
+    }
+    async function openPortal() {
+      try { await postApi('/api/portal/open'); }
+      catch (e) { showErr(e.message); }
     }
     async function saveSettings() {
       try {
@@ -183,14 +311,14 @@
         if (res.update && !res.update.available) {
           const b = document.getElementById('upd-banner');
           b.style.display = 'block';
-          b.textContent = `当前 v${res.update.current_version} 已是最新版本。`;
+          b.textContent = `当前客户端 v${res.update.current_version} 已经是最新版本，无需升级。`;
         }
         await refresh();
       } catch (e) { showErr(e.message); }
     }
     async function applyUpdate() {
       try {
-        document.getElementById('upd-banner').textContent = '正在下载并校验数字签名与文件指纹，完成后将自动重启...';
+        document.getElementById('upd-banner').textContent = '正在下载新版本并校验密码学签名，完成后会自动重启客户端...';
         await postApi('/api/update/apply');
       } catch (e) { showErr(e.message); }
     }
@@ -206,7 +334,7 @@
       catch (e) { showErr(e.message); }
     }
     async function shutdownApp() {
-      try { await postApi('/api/app/shutdown'); document.body.innerHTML = '<div class="wrap"><h2>已安全退出并恢复游戏控制权，可以关闭此页面。</h2></div>'; }
+      try { await postApi('/api/app/shutdown'); document.body.innerHTML = '<div class="wrap"><h2>已安全退出客户端并恢复游戏控制权，可以放心关闭本页面。</h2></div>'; }
       catch (e) { showErr(e.message); }
     }
     function pickPreset(mode) {
@@ -243,11 +371,106 @@
         return `<label class="civ-opt ${isH ? 'human' : ''}">
           <input type="checkbox" ${chk} ${isH ? 'disabled' : ''} onchange="toggleCiv(${p.id})" />
           <div>
-            <div><strong>${p.civ_zh || ('文明 ' + p.id)}</strong> <span class="muted">${isH ? '（玩家自己）' : ''}</span></div>
-            <div class="muted">${p.leader_zh || ''} · 分数 ${p.score ?? 0}</div>
+            <div><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong> <span class="muted">${isH ? '（玩家自己，不可接管）' : ''}</span></div>
+            <div class="muted">${esc(p.leader_zh || '')} · 综合总分 ${p.score ?? 0}</div>
           </div>
         </label>`;
       }).join('');
+    }
+    function renderTrendChart(data) {
+      const el = document.getElementById('trend-chart');
+      let hist = data.scoreboard_history || [];
+      if (!hist.length && (data.players || []).length && data.turn != null) {
+        hist = [{ turn: data.turn, players: data.players }];
+      }
+      if (!hist.length) {
+        el.innerHTML = '<div class="muted">等待首个局势快照写入后展示图表...</div>';
+        return;
+      }
+      const pMap = new Map();
+      hist.forEach(h => (h.players || []).forEach(p => {
+        if (!pMap.has(p.id)) pMap.set(p.id, { id: p.id, name: p.civ_zh || ('文明 ' + p.id), role: p.role_zh || '', color: PALETTE[pMap.size % PALETTE.length] });
+      }));
+      const series = Array.from(pMap.values());
+      const legend = `<div class="row" style="margin-bottom:8px;">${series.map(s => `<span style="font-size:12px;display:inline-flex;align-items:center;gap:5px;"><i style="width:10px;height:10px;border-radius:50%;background:${s.color};display:inline-block;"></i>${esc(s.name)}<span class="muted">${s.role ? '（' + esc(s.role) + '）' : ''}</span></span>`).join('')}</div>`;
+      if (hist.length === 1) {
+        const latest = hist[0].players || [];
+        const maxV = Math.max(1, ...latest.map(p => Number(p[chartMetric] || 0)));
+        const bars = latest.map((p, idx) => {
+          const val = Number(p[chartMetric] || 0);
+          const pct = Math.round((val / maxV) * 100);
+          const col = PALETTE[idx % PALETTE.length];
+          return `<div style="margin-bottom:8px;">
+            <div class="row" style="justify-content:space-between;font-size:12px;margin-bottom:3px;">
+              <span><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong> <span class="muted">${esc(p.role_zh || '')}</span></span>
+              <span>${val}</span>
+            </div>
+            <div style="height:10px;background:#0c121a;border-radius:999px;overflow:hidden;border:1px solid var(--border);">
+              <div style="width:${pct}%;height:100%;background:${col};border-radius:999px;"></div>
+            </div>
+          </div>`;
+        }).join('');
+        el.innerHTML = legend + `<div class="muted" style="margin-bottom:8px;">当前已有第 ${hist[0].turn} 回合基线对比（第 2 个回合更新后自动绘出折线走势）：</div>` + bars;
+        return;
+      }
+      const W = 760, H = 220, PL = 48, PR = 20, PT = 14, PB = 28;
+      const turns = hist.map(h => h.turn);
+      const minT = Math.min(...turns), maxT = Math.max(...turns);
+      const allVals = [];
+      hist.forEach(h => (h.players || []).forEach(p => { if (p[chartMetric] != null) allVals.push(Number(p[chartMetric])); }));
+      const maxY = Math.max(10, Math.ceil(Math.max(0, ...allVals) * 1.15));
+      const xOf = t => maxT === minT ? (W - PL - PR) / 2 + PL : PL + ((t - minT) / (maxT - minT)) * (W - PL - PR);
+      const yOf = v => PT + (1 - Math.max(0, Number(v || 0)) / maxY) * (H - PT - PB);
+      let grid = '';
+      for (let i = 0; i <= 4; i++) {
+        const yv = Math.round((maxY / 4) * i);
+        const y = yOf(yv).toFixed(1);
+        grid += `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,3" />`;
+        grid += `<text x="${PL - 6}" y="${Number(y) + 4}" text-anchor="end" fill="#8b9bb0" font-size="11">${yv}</text>`;
+      }
+      const xTicks = turns.length <= 8 ? turns : [turns[0], turns[Math.floor(turns.length / 2)], turns[turns.length - 1]];
+      xTicks.forEach(t => {
+        grid += `<text x="${xOf(t).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#8b9bb0" font-size="11">第${t}回合</text>`;
+      });
+      const lines = series.map(s => {
+        const pts = [];
+        let dots = '';
+        hist.forEach(h => {
+          const row = (h.players || []).find(p => p.id === s.id);
+          if (row && row[chartMetric] != null) {
+            const x = xOf(h.turn).toFixed(1), y = yOf(row[chartMetric]).toFixed(1);
+            pts.push(`${x},${y}`);
+            dots += `<circle cx="${x}" cy="${y}" r="3.5" fill="${s.color}"><title>${esc(s.name)} 第${h.turn}回合 ${METRIC_ZH[chartMetric]}：${row[chartMetric]}</title></circle>`;
+          }
+        });
+        return pts.length ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.4" points="${pts.join(' ')}" />` + dots : '';
+      }).join('');
+      el.innerHTML = legend + `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-height:240px;display:block;">${grid}${lines}</svg>`;
+    }
+    function renderS1Dist(data) {
+      const el = document.getElementById('s1-dist');
+      const st = data.s1_stats || {};
+      const cats = st.categories || {};
+      const entries = Object.entries(cats).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+      const total = entries.reduce((acc, [, n]) => acc + n, 0);
+      if (!total) { el.innerHTML = ''; return; }
+      const segs = entries.map(([k, n]) => {
+        const meta = CAT_META[k] || { label: k, color: '#64748b' };
+        const pct = ((n / total) * 100).toFixed(1);
+        return `<div title="${meta.label}：${n} 次（占 ${pct}%）" style="width:${pct}%;background:${meta.color};"></div>`;
+      }).join('');
+      const leg = entries.map(([k, n]) => {
+        const meta = CAT_META[k] || { label: k, color: '#64748b' };
+        return `<span style="font-size:12px;display:inline-flex;align-items:center;gap:4px;"><i style="width:8px;height:8px;border-radius:2px;background:${meta.color};display:inline-block;"></i>${meta.label} ${n}次</span>`;
+      }).join('');
+      el.innerHTML = `<div class="muted">系统一动作精力分布（累计执行 ${total} 项微操）：</div><div class="dist-bar">${segs}</div><div class="row">${leg}</div>`;
+    }
+    function victoryPillCls(txt) {
+      if (txt.includes('航天') || txt.includes('宇航')) return 'blue';
+      if (txt.includes('游客')) return 'purple';
+      if (txt.includes('外交')) return 'green';
+      if (txt.includes('宗教')) return 'amber';
+      return 'gray';
     }
     async function refresh() {
       try {
@@ -255,7 +478,7 @@
         if (!res.ok) return;
         const data = await res.json();
         latestState = data;
-        document.getElementById('app-ver').textContent = 'v' + (data.app_version || '0.2.0');
+        document.getElementById('app-ver').textContent = 'v' + (data.app_version || '0.2.2');
 
         const sInp = document.getElementById('inp-server');
         if (!sInp.value && data.server_url) sInp.value = data.server_url;
@@ -264,20 +487,20 @@
 
         const acct = data.account;
         document.getElementById('badge-acct').textContent = acct
-          ? `${acct.label || '已登录'} · 剩余 $${Number(acct.remaining_usd || 0).toFixed(2)}`
-          : (data.token_configured ? '已配置 Token' : '未验证 Token');
+          ? `${acct.label || '已登录'} · 剩余额度 $${Number(acct.remaining_usd || 0).toFixed(2)}`
+          : (data.token_configured ? '已填写邀请码' : '尚未填入邀请码');
         document.getElementById('cfg-summary').textContent = acct
-          ? `${acct.label || '已激活'}（总额 $${Number(acct.budget_usd || 0).toFixed(2)}，已用 $${Number(acct.spent_usd || 0).toFixed(4)}）`
+          ? `${acct.label || '已激活'}（总额度 $${Number(acct.budget_usd || 0).toFixed(2)}，累计已用 $${Number(acct.spent_usd || 0).toFixed(4)}）`
           : (data.server_url || '');
 
         document.getElementById('badge-status').textContent = data.status_zh || '等待中';
         const spend = typeof data.used_usd === 'number' ? data.used_usd.toFixed(4) : '0.0000';
-        const cap = typeof data.cap_usd === 'number' ? ` / $${data.cap_usd.toFixed(2)}` : '';
-        document.getElementById('badge-spend').textContent = `本次 $${spend}${cap}`;
+        const cap = typeof data.cap_usd === 'number' ? ` / 上限 $${data.cap_usd.toFixed(2)}` : '';
+        document.getElementById('badge-spend').textContent = `本局算力花费 $${spend}${cap}`;
 
         const ann = data.bootstrap && data.bootstrap.announcement_zh;
         const annEl = document.getElementById('ann-banner');
-        if (ann) { annEl.style.display = 'block'; annEl.textContent = '公告：' + ann; } else { annEl.style.display = 'none'; }
+        if (ann) { annEl.style.display = 'block'; annEl.textContent = '平台公告：' + ann; } else { annEl.style.display = 'none'; }
 
         const upd = data.update || {};
         const updEl = document.getElementById('upd-banner');
@@ -285,34 +508,45 @@
           updEl.style.display = 'flex';
           updEl.style.justifyContent = 'space-between';
           updEl.style.alignItems = 'center';
-          updEl.innerHTML = `<span>发现新版本 <strong>v${upd.latest_version}</strong>${upd.required ? '（必需更新）' : ''}：${upd.release_notes_zh || '体验与稳定性提升'}</span><button class="primary" onclick="applyUpdate()">立即自动更新</button>`;
+          updEl.innerHTML = `<span>发现客户端新版本 <strong>v${esc(upd.latest_version)}</strong>${upd.required ? '（必需更新）' : ''}：${esc(upd.release_notes_zh || '体验与界面大幅升级')}</span><button class="primary" onclick="applyUpdate()">立即自动更新客户端</button>`;
         } else { updEl.style.display = 'none'; }
 
-        if (data.fatal_error) showErr('云端异常：' + data.fatal_error);
+        if (data.fatal_error) showErr('云端连接异常：' + data.fatal_error);
 
         const g = data.game || {};
         const gTxt = {
-          not_running: '未检测到《文明 6》，请点右侧按钮以「托管模式」启动游戏（不要直接从 Steam 启动）。',
-          running_no_tuner: '检测到《文明 6》正在运行但未开启外接端口，请关闭游戏后改用右侧「一键启动」。',
-          menu: '《文明 6》已就绪，请在游戏内读取单人存档或开一局新游戏。',
-          multiplayer_blocked: '检测到多人联机对局：为保证公平，本工具硬性禁止在多人模式运行。',
-          ingame_ready: `已进入单人第 ${g.turn ?? '?'} 回合，请在下方勾选要交给外部 AI 的文明。`,
-        }[g.status] || '检测中...';
+          not_running: '未检测到《文明 6》，请点击右侧按钮启动游戏（注意：不要直接从 Steam 点击启动，否则外部接口无法接管）。',
+          running_no_tuner: '检测到《文明 6》已在运行但未开启托管接口，请先关闭游戏后改用右侧「一键启动」。',
+          menu: '《文明 6》已准备就绪，请在游戏内读取单人存档或新开一局单人游戏。',
+          multiplayer_blocked: '检测到多人联机对局：为保证联机公平性，本工具硬性禁止在多人模式中运行。',
+          ingame_ready: `已识别单人游戏 · 当前第 ${g.turn ?? '?'} 回合，请在下方勾选要交给外部 AI 的电脑文明。`,
+        }[g.status] || '正在检测游戏状态...';
         document.getElementById('game-state-txt').textContent = gTxt;
         document.getElementById('btn-launch').style.display = (g.status === 'not_running') ? 'inline-block' : 'none';
         document.getElementById('lobby-card').style.display = data.running ? 'none' : 'block';
         renderCivGrid(data);
 
-        const showLive = data.running || (data.events && data.events.length) || data.victory || data.budget_fallback;
+        const showLive = data.running || (data.events && data.events.length) || (data.plans && data.plans.length) || data.victory || data.budget_fallback;
         document.getElementById('live-area').style.display = showLive ? 'block' : 'none';
         document.getElementById('meta-world').textContent =
-          (data.game_id ? `对局 ${data.game_id}` : '托管对局') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
+          (data.game_id ? `当前对局：${data.game_id}` : '外部 AI 托管对局') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
+
+        const s1 = data.s1_stats || {};
+        const waves = s1.waves || 0;
+        const avgSec = waves ? ((s1.total_latency_ms || 0) / waves / 1000).toFixed(2) : '0.00';
+        document.getElementById('kpi-turn').textContent = data.turn ? `第 ${data.turn} 回合` : '等待首回合';
+        document.getElementById('kpi-status').textContent = data.status_zh || '进行中';
+        document.getElementById('kpi-s1').textContent = `${waves} 波 / ${s1.actions || 0} 条指令`;
+        document.getElementById('kpi-s1-sub').textContent = waves ? `平均每次快思考耗时 ${avgSec} 秒` : '等待首次战术扫盘';
+        document.getElementById('kpi-s2').textContent = `${(data.plans || []).length} 份领袖推演`;
+        document.getElementById('kpi-cost').textContent = `$${spend}`;
+        document.getElementById('kpi-cost-sub').textContent = typeof data.cap_usd === 'number' ? `本局封顶上限 $${data.cap_usd.toFixed(2)}` : '按账号总余额实时扣减';
 
         const vb = document.getElementById('victory-banner');
         if (data.victory && data.victory.won) {
           vb.style.display = 'block';
           const names = (data.victory.winners || []).map(w => `${w.civ_zh || ''}（${w.leader_zh || ''}）`).join('、');
-          vb.innerHTML = `<strong>第 ${data.victory.turn} 回合 · ${data.victory.victory_zh || '达成胜利'}</strong> — 胜者：${names}`;
+          vb.innerHTML = `<strong>第 ${data.victory.turn} 回合 · 达成${esc(data.victory.victory_zh || '最终胜利')}</strong> — 最终胜者：${esc(names)}`;
         } else if (data.budget_fallback) {
           vb.style.display = 'block';
           vb.style.borderColor = 'rgba(245,158,11,0.5)';
@@ -320,25 +554,80 @@
           vb.textContent = data.budget_fallback;
         } else { vb.style.display = 'none'; }
 
-        document.getElementById('civ-tbody').innerHTML = (data.players || []).map(p => {
-          const pills = (p.victory_pills || []).map(x => `<span class="pill">${x}</span>`).join('');
+        renderTrendChart(data);
+
+        const rows = data.players || [];
+        const maxScore = Math.max(1, ...rows.map(r => Number(r.score || 0)));
+        const maxMil = Math.max(1, ...rows.map(r => Number(r.military || 0)));
+        document.getElementById('civ-tbody').innerHTML = rows.map(p => {
+          const pills = (p.victory_pills || []).map(x => `<span class="pill ${victoryPillCls(x)}">${esc(x)}</span>`).join('');
+          const roleCls = p.role_zh === '真人' ? 'green' : (p.role_zh === '外部 AI' ? 'blue' : 'gray');
+          const roleTxt = p.role_zh === '真人' ? '玩家自己' : esc(p.role_zh || '');
+          const scPct = Math.round(((Number(p.score || 0)) / maxScore) * 100);
+          const milPct = Math.round(((Number(p.military || 0)) / maxMil) * 100);
           return `<tr>
-            <td><strong>${p.civ_zh || ('文明 ' + p.id)}</strong><div class="muted">${p.leader_zh || ''}</div></td>
-            <td>${p.role_zh || ''}</td>
-            <td>${p.score ?? '-'}</td>
-            <td>${p.science ?? '-'} / ${p.culture ?? '-'}</td>
-            <td>${p.military ?? '-'}</td>
-            <td>${pills || '<span class="muted">-</span>'}</td>
+            <td><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong><div class="muted">${esc(p.leader_zh || '')}</div></td>
+            <td><span class="pill ${roleCls}">${roleTxt}</span></td>
+            <td><div><strong>${p.score ?? '-'}</strong></div><div class="bar-bg"><div class="bar-fill" style="width:${scPct}%;background:#38bdf8;"></div></div></td>
+            <td>科研 ${p.science ?? '-'} / 文化 ${p.culture ?? '-'}</td>
+            <td><div>${p.military ?? '-'}</div><div class="bar-bg"><div class="bar-fill" style="width:${milPct}%;background:#f59e0b;"></div></div></td>
+            <td>${pills || '<span class="muted">尚在前期积累</span>'}</td>
           </tr>`;
         }).join('');
 
-        const evs = (data.events || []).slice(-80).reverse();
-        document.getElementById('events-list').innerHTML = evs.length ? evs.map(e => `
-          <div class="ev">
-            <span class="muted" style="min-width:48px;">T${e.turn ?? '?'}</span>
-            <strong style="min-width:80px;">${e.civ_zh || ''}</strong>
-            <span>${e.text_zh || ''}</span>
-          </div>`).join('') : '<div class="muted">等待外部 AI 回合记录...</div>';
+        const pls = [...(data.plans || [])].reverse();
+        document.getElementById('plans-list').innerHTML = pls.length ? pls.map(pl => {
+          const pris = (pl.priorities || []).slice(0, 4).map(x => `<span class="pill amber">${esc(x)}</span>`).join('');
+          const vp = pl.victory_path ? `<span class="pill blue">主攻方向：${esc(fmtVictoryPath(pl.victory_path))}</span>` : '';
+          const gr = pl.gold_reserve && pl.gold_reserve.amount > 0 ? `<span class="pill green">国库预留 ${pl.gold_reserve.amount} 金：${esc(pl.gold_reserve.reason || '')}</span>` : '';
+          const wp = pl.war_prep && pl.war_prep.stage && pl.war_prep.stage !== 'NONE' ? `<span class="pill red">军情状态：${esc(WAR_ZH[pl.war_prep.stage] || pl.war_prep.stage)}${pl.war_prep.note ? ' · ' + esc(pl.war_prep.note) : ''}</span>` : '';
+          const head = pl.headline_zh ? ` — <span style="color:#fcd34d;">${esc(pl.headline_zh)}</span>` : '';
+          const subPlan = (pl.research_plan || pl.civic_plan || pl.diplomacy_plan || pl.spending_plan) ? `
+            <details class="mind-details">
+              <summary>展开查看该回合具体分线部署（科研 / 市政 / 资金 / 外交）</summary>
+              <div class="mind-grid">
+                ${pl.assessment ? `<div><strong>局势评估：</strong>${esc(pl.assessment)}</div>` : ''}
+                ${pl.research_plan ? `<div><strong>科研规划：</strong>${esc(pl.research_plan)}</div>` : ''}
+                ${pl.civic_plan ? `<div><strong>市政规划：</strong>${esc(pl.civic_plan)}</div>` : ''}
+                ${pl.spending_plan ? `<div><strong>资金运用：</strong>${esc(pl.spending_plan)}</div>` : ''}
+                ${pl.diplomacy_plan ? `<div><strong>外交筹谋：</strong>${esc(pl.diplomacy_plan)}</div>` : ''}
+              </div>
+            </details>` : '';
+          return `<div class="mind-card">
+            <div class="row" style="justify-content:space-between;">
+              <div><strong>第 ${pl.turn ?? '?'} 回合 · ${esc(pl.civ_zh || '')}${pl.leader_zh ? '（' + esc(pl.leader_zh) + '）' : ''}</strong>${head}</div>
+              <span class="pill amber">系统二 · 长远战略推演</span>
+            </div>
+            <div class="mind-quote">“${esc(pl.inner_monologue_zh || pl.strategy || '正在评估当前各国局势与下一阶段布局。')}”</div>
+            <div>${vp}${gr}${wp}${pris}</div>
+            ${subPlan}
+          </div>`;
+        }).join('') : '<div class="muted">将在本局首个战略推演节点生成第一份 AI 领袖自白，请稍候...</div>';
+
+        renderS1Dist(data);
+        const evs = (data.events || []).slice(-60).reverse();
+        document.getElementById('events-list').innerHTML = evs.length ? evs.map(e => {
+          const latTxt = e.latency_ms ? `耗时 ${(e.latency_ms / 1000).toFixed(2)} 秒` : '';
+          const evalTxt = e.slots_evaluated ? `权衡 ${e.slots_evaluated} 项待办 → 下发 ${e.actions_executed ?? 0} 条` : '';
+          const confTxt = e.end_turn && e.end_turn_confidence != null ? `收尾把握 ${e.end_turn_confidence}%` : '';
+          const stepsHtml = (e.steps && e.steps.length)
+            ? `<ul class="step-list">${e.steps.map(st => {
+                const cm = CAT_META[st.category] || { label: st.cat_zh || '操作', cls: 'gray' };
+                return `<li class="step-row"><span class="pill ${cm.cls}">${esc(st.cat_zh || cm.label)}</span><span style="flex:1;">${esc(st.detail)}</span><span class="pill green">${esc(st.status_zh || '已生效')}</span></li>`;
+              }).join('')}</ul>`
+            : `<div style="margin-top:5px;font-size:13px;">${esc(e.text_zh || '完成本波战术动作')}</div>`;
+          return `<div class="wave-card">
+            <div class="row" style="justify-content:space-between;">
+              <div><strong>第 ${e.turn ?? '?'} 回合${e.wave ? ' · 第 ' + e.wave + ' 波快思考' : ''}</strong> · ${esc(e.civ_zh || '')}${e.leader_zh ? '（' + esc(e.leader_zh) + '）' : ''}</div>
+              <div class="row" style="gap:4px;">
+                ${latTxt ? `<span class="pill green">${latTxt}</span>` : ''}
+                ${evalTxt ? `<span class="pill blue">${evalTxt}</span>` : ''}
+                ${confTxt ? `<span class="pill gray">${confTxt}</span>` : ''}
+              </div>
+            </div>
+            ${stepsHtml}
+          </div>`;
+        }).join('') : '<div class="muted">等待外部 AI 接管第一个回合后，这里会实时滚屏展示每一步快思考决策...</div>';
       } catch (_) {}
     }
     refresh();

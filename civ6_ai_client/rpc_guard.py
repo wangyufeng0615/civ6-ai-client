@@ -163,7 +163,13 @@ class ClientRPCHandler:
         if name == "game.scoreboard":
             ctx = self._assert_single_player_and_nonhuman()
             ctrl = [int(x) for x in args.get("controlled_players") or () if int(x) != ctx["human"]]
-            return local_queries.scoreboard_stats(t, ctrl, ctx["human"])
+            rows = local_queries.scoreboard_stats(t, ctrl, ctx["human"])
+            if self.spectator is not None and isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict):
+                        row.setdefault("civ_zh", self.spectator.tr(row.get("civ")) or f"文明 {row.get('id')}")
+                        row.setdefault("leader_zh", self.spectator.tr(row.get("leader")))
+            return rows
 
         if name == "game.human_session":
             self._assert_single_player_and_nonhuman()

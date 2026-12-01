@@ -15,8 +15,8 @@ from civ6_ai_client.civ6_locator import load_or_build_zh_dict
 UI_HTML_PATH = package_root() / "spectator_ui.html"
 _TOKEN_RE = re.compile(
     r"\b(?:CIVILIZATION|LEADER|TECH|CIVIC|UNIT|BUILDING|DISTRICT|PROJECT|GOVERNMENT|POLICY|"
-    r"GOVERNOR|IMPROVEMENT|BELIEF|RESOURCE|ERA|GREAT_PERSON_INDIVIDUAL|GREATWORK|VICTORY|"
-    r"DIPLOMATIC_DELEGATION|RESIDENT_EMBASSY|DECLARE_FRIEND|RENEW_ALLIANCE|DENOUNCE|"
+    r"GOVERNOR|IMPROVEMENT|BELIEF|RESOURCE|ERA|GREAT_PERSON_INDIVIDUAL|GREATWORK|VICTORY|WMD|"
+    r"DIPLOACTION|DIPLOMATIC_DELEGATION|RESIDENT_EMBASSY|DECLARE_FRIEND|RENEW_ALLIANCE|DENOUNCE|"
     r"SURPRISE_WAR|FORMAL_WAR|HOLY_WAR|LIBERATION_WAR|RECONQUEST_WAR|PROTECTORATE_WAR|"
     r"TERRITORIAL_WAR|COLONIAL_WAR)_[A-Z0-9_]+\b|\bLOC_[A-Z0-9_]+\b"
 )
@@ -48,7 +48,10 @@ class SpectatorState:
             "used_usd": 0.0,
             "cap_usd": None,
             "players": [],
+            "scoreboard_history": [],
             "events": [],
+            "plans": [],
+            "s1_stats": {"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}},
             "victory": None,
             "budget_fallback": None,
             "fatal_error": None,
@@ -75,7 +78,10 @@ class SpectatorState:
             self.state["used_usd"] = 0.0
             self.state["cap_usd"] = None
             self.state["players"] = []
+            self.state["scoreboard_history"] = []
             self.state["events"] = []
+            self.state["plans"] = []
+            self.state["s1_stats"] = {"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}}
             self.state["victory"] = None
             self.state["budget_fallback"] = None
             self.state["fatal_error"] = None
@@ -141,22 +147,119 @@ class SpectatorState:
                         }
                     )
                 self.state["players"] = rows
+                t_val = event.get("turn", self.state["turn"])
+                if isinstance(t_val, int):
+                    snap_row = {
+                        "turn": t_val,
+                        "players": [
+                            {
+                                "id": r["id"],
+                                "civ_zh": r["civ_zh"],
+                                "role_zh": r["role_zh"],
+                                "score": r["score"],
+                                "science": r["science"],
+                                "culture": r["culture"],
+                                "military": r["military"],
+                            }
+                            for r in rows
+                        ],
+                    }
+                    hist = self.state["scoreboard_history"]
+                    if hist and hist[-1].get("turn") == t_val:
+                        hist[-1] = snap_row
+                    else:
+                        hist.append(snap_row)
+                    if len(hist) > 120:
+                        self.state["scoreboard_history"] = hist[-120:]
             elif kind == "decision_event":
                 text = self.tr(event.get("summary") or "")
                 for item in event.get("items") or ():
                     t = self.tr(item)
                     if t and t not in text:
                         text = f"{text} · {t}" if text else t
-                civ_zh = self.tr(event.get("civ")) or f"文明 {event.get('player_id')}"
+                steps_zh: list[dict[str, Any]] = []
+                cats = self.state["s1_stats"]["categories"]
+                for s in event.get("steps") or ():
+                    if not isinstance(s, dict):
+                        continue
+                    cat = str(s.get("category") or "govern")
+                    cats[cat] = int(cats.get(cat, 0)) + 1
+                    steps_zh.append(
+                        {
+                            "category": cat,
+                            "cat_zh": str(s.get("cat_zh") or "操作"),
+                            "detail": self.tr(str(s.get("detail") or "")),
+                            "status": str(s.get("status") or ""),
+                            "status_zh": str(s.get("status_zh") or "已处理"),
+                        }
+                    )
+                lat = int(event.get("latency_ms") or 0)
+                act_n = int(event.get("actions_executed") or len(steps_zh))
+                self.state["s1_stats"]["waves"] += 1
+                self.state["s1_stats"]["actions"] += act_n
+                self.state["s1_stats"]["total_latency_ms"] += lat
+
+                civ_zh = self.tr(event.get("civ")) or str(event.get("civ_zh") or f"文明 {event.get('player_id')}")
+                leader_zh = self.tr(event.get("leader")) or str(event.get("leader_zh") or "")
+                summary_zh = text or "完成本回合决策"
                 self.state["events"].append(
                     {
                         "turn": event.get("turn", self.state["turn"]),
+                        "player_id": event.get("player_id"),
                         "civ_zh": civ_zh,
-                        "text_zh": text or "完成本回合决策",
+                        "leader_zh": leader_zh,
+                        "wave": event.get("wave"),
+                        "latency_ms": lat,
+                        "slots_evaluated": event.get("slots_evaluated"),
+                        "slots_skipped": event.get("slots_skipped"),
+                        "actions_executed": act_n,
+                        "end_turn_confidence": event.get("end_turn_confidence"),
+                        "steps": steps_zh,
+                        "plan_headline": self.tr(str(event.get("plan_headline") or "")),
+                        "end_turn": bool(event.get("end_turn")),
+                        "text_zh": summary_zh,
                     }
                 )
                 if len(self.state["events"]) > 300:
                     self.state["events"] = self.state["events"][-300:]
+                return {"ok": True, "translated": {"summary_zh": summary_zh, "steps_zh": steps_zh}}
+            elif kind == "plan_update":
+                civ_zh = self.tr(event.get("civ")) or str(event.get("civ_zh") or f"文明 {event.get('player_id')}")
+                leader_zh = self.tr(event.get("leader")) or str(event.get("leader_zh") or "")
+                gr = dict(event["gold_reserve"]) if isinstance(event.get("gold_reserve"), dict) else None
+                if gr and gr.get("reason"):
+                    gr["reason"] = self.tr(str(gr["reason"]))
+                wp = dict(event["war_prep"]) if isinstance(event.get("war_prep"), dict) else None
+                if wp and wp.get("note"):
+                    wp["note"] = self.tr(str(wp["note"]))
+                tr_plan = {
+                    "headline_zh": self.tr(str(event.get("headline_zh") or "")),
+                    "inner_monologue_zh": self.tr(str(event.get("inner_monologue_zh") or event.get("strategy") or "")),
+                    "victory_path": self.tr(str(event.get("victory_path") or "")),
+                    "diplomatic_stance": self.tr(str(event.get("diplomatic_stance") or "")),
+                    "strategy": self.tr(str(event.get("strategy") or "")),
+                    "assessment": self.tr(str(event.get("assessment") or "")),
+                    "research_plan": self.tr(str(event.get("research_plan") or "")),
+                    "civic_plan": self.tr(str(event.get("civic_plan") or "")),
+                    "spending_plan": self.tr(str(event.get("spending_plan") or "")),
+                    "diplomacy_plan": self.tr(str(event.get("diplomacy_plan") or "")),
+                    "priorities": [self.tr(str(x)) for x in (event.get("priorities") or ())[:6]],
+                    "gold_reserve": gr,
+                    "war_prep": wp,
+                }
+                self.state["plans"].append(
+                    {
+                        "turn": event.get("turn", self.state["turn"]),
+                        "player_id": event.get("player_id"),
+                        "civ_zh": civ_zh,
+                        "leader_zh": leader_zh,
+                        "review_after_turns": event.get("review_after_turns"),
+                        **tr_plan,
+                    }
+                )
+                if len(self.state["plans"]) > 100:
+                    self.state["plans"] = self.state["plans"][-100:]
+                return {"ok": True, "translated": tr_plan}
             elif kind == "victory":
                 v = dict(event.get("victory") or {})
                 v["victory_zh"] = self.tr(v.get("victory_type") or v.get("victory_name"))

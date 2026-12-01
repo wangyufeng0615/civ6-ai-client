@@ -1,0 +1,296 @@
+// Experimental Windows XP2 backend. No local-player/observer field is written.
+// Only arm()'s explicitly nonhuman players are held; human requests are passed on.
+'use strict';
+const mod=Process.getModuleByName('GameCore_XP2_FinalRelease.dll');
+const base=mod.base;
+const executable=Process.getModuleByName('CivilizationVI.exe');
+const players=new Map(), requests=new Map();
+let armed=false, human=-1, grant=null, world=null, invalidated=null;
+let dealHumanCloseListener=null;
+let dealCorePump=null;
+let humanDealDraftEnabled=false;
+const humanSessionCloseContexts=new Set();
+const stats={suppressed:{},held:0,requests:0,identity_reads:0,native_diplomacy:{}};
+const diplomacyLogged=new Set();
+const callbacks=[];
+function check(rva,hex){
+  const bytes=Array.from(new Uint8Array(base.add(rva).readByteArray(hex.length/2))).map(x=>x.toString(16).padStart(2,'0')).join('');
+  if(bytes!==hex)throw new Error('Unsupported XP2 code at '+rva.toString(16)+': '+bytes);
+}
+for(const [rva,hex] of [
+  [0x4005b0,'40535741554883ec30'],[0x401050,'40574883ec70488bf9'],
+  [0x4012f0,'48895c2420555657'],[0x4015d0,'48895c2420555657'],
+  [0x5c4a0,'405541574881ecb8020000'],[0x5de40,'488bc4885010'],
+  [0x77720,'48895c2410'],[0xd1e90,'48895c2410'],
+  [0xd1a30,'48895c2410'],[0x77600,'48895c2410'],
+  [0xb3840,'48895c2408574881ec90'],[0xb39f0,'4881ec98000000488b01'],
+  [0x696cc0,'8b81f8160000c3'],[0x63d180,'488b8140020000'],
+  [0x2f9820,'4883ec28'],[0x44f00,'']
+  ,[0x402c50,'83b908010000ff0f94c0c3']
+  ,[0x63e160,'40534883ec2080b9a402000000'],[0x63dea0,'40534883ec2080b9a402000000']
+  ,[0x99160,'48895c24084889742410']
+  ,[0x591510,'48895c24084889742410']
+  ,[0x4fa9a0,'40555357488d6c24b94881ec'],[0x418860,'405541544157488d6c24b948']
+  ,[0x4182b0,'4053574881ecd8000000488b']
+])if(hex)check(rva,hex);
+const getPlayer=new NativeFunction(base.add(0x44f00),'pointer',['int']);
+const isHuman=new NativeFunction(base.add(0x2f9820),'bool',['pointer']);
+const getCache=new NativeFunction(base.add(0xbf4d0),'pointer',[]);
+const getLocal=new NativeFunction(base.add(0x63d180),'int',['pointer']);
+const wake=new NativeFunction(base.add(0x4afb0),'void',['uint8']);
+function localPlayer(){return getLocal(base.add(0xb8aa68).readPointer());}
+function owner(manager){return manager.add(0x90).readPointer().add(0xd8).readS32();}
+function invalidate(reason){
+  if(!armed)return;
+  armed=false;grant=null;invalidated=reason;
+  send({event:'context_invalidated',reason});
+}
+function controlled(id){
+  if(armed&&!base.add(0xb8aa68).readPointer().equals(world))invalidate('Game instance replaced');
+  return armed&&players.has(id);
+}
+// Invalidate before any old world or cache data is destroyed. A new save can
+// reuse the same player IDs and even the same memory addresses.
+for(const rva of [0x63e160,0x63dea0,0x99160])Interceptor.attach(base.add(rva),{
+  onEnter(){invalidate('World/cache teardown at '+rva.toString(16));}
+});
+// Audit event-driven diplomatic AI separately. Suppressing the turn manager
+// does not prove these independently called response/evaluation paths are held.
+for(const [rva,name] of [[0x434a70,'ProcessAction'],[0x434ed0,'ProcessDeal']])Interceptor.attach(base.add(rva),{
+  onEnter(args){
+    const id=args[0].add(0x98).readPointer().add(0xd8).readS32();
+    if(!controlled(id))return;
+    const key=id+':'+name;
+    stats.native_diplomacy[key]=(stats.native_diplomacy[key]||0)+1;
+    if(!diplomacyLogged.has(key)){
+      diplomacyLogged.add(key);
+      send({event:'native_diplomacy_path_observed',player:id,path:name,
+            action:name==='ProcessAction'?args[1].add(8).readU32():args[1].toInt32()});
+    }
+  }
+});
+function beginScope(id,context){
+  context.flag=getCache().add(0x20).readPointer().add(id*8).readPointer().add(0x20);
+  context.oldFlag=context.flag.readU8();context.flag.writeU8(1);
+  requests.set(context.threadId,id);context.scoped=true;
+}
+function endScope(context){
+  if(context.scoped){
+    if(!invalidated)context.flag.writeU8(context.oldFlag);
+    requests.delete(context.threadId);context.scoped=false;
+  }
+}
+function suppress(rva,name,signature,identify,onSuppressed){
+  const address=base.add(rva),original=new NativeFunction(address,'void',signature);
+  const replacement=new NativeCallback(function(...args){
+    const id=identify(args[0]);
+    if(controlled(id)){
+      stats.suppressed[name]=(stats.suppressed[name]||0)+1;
+      if(onSuppressed)onSuppressed(id);
+      return;
+    }
+    original(...args);
+  },'void',signature);
+  callbacks.push(replacement);Interceptor.replace(address,replacement);
+}
+// These roots dispatch strategic, city, diplomatic and unit controllers. Keep
+// ordinary economy, yields, movement rules and the player's type unchanged.
+for(const [rva,name,signature,onSuppressed] of [
+  [0x4005b0,'begin_turn',['pointer'],null],
+  [0x401050,'do_turn',['pointer'],id=>{const s=players.get(id);if(s&&!s.released)s.do_turn_generation=s.generation;}],
+  [0x4012f0,'activate',['pointer','bool'],id=>{const s=players.get(id);if(s){s.activated=true;s.activated_generation=s.generation;}}],
+  [0x4015d0,'deactivate',['pointer','bool'],id=>{const s=players.get(id);if(s)s.activated=false;}]
+])suppress(rva,name,signature,owner,onSuppressed);
+// Completion callbacks run independently of the turn controller. Leaving the
+// normal research/civic queue empty lets the external model choose its next item.
+suppress(0x4fa9a0,'queue_next_tech',['pointer','int'],p=>p.add(0x98).readPointer().add(0xd8).readS32());
+suppress(0x418860,'queue_next_civic',['pointer','int'],p=>p.add(0x90).readPointer().add(0xd8).readS32());
+suppress(0x4182b0,'purchase_and_slot_policies',['pointer','int'],p=>p.add(0x90).readPointer().add(0xd8).readS32());
+// The Prophet/Apostle completes its ordinary game operation before these AI
+// callbacks choose a religion or belief. Only the choice callbacks are held.
+const holdReligionChoices=typeof civaiHoldReligionChoices!=='undefined'&&civaiHoldReligionChoices;
+if(holdReligionChoices){
+  check(0x4ee820,'40554156488bec4883ec784c8bf1488b0d33c269');
+  check(0x4eebd0,'48894c240841554883ec504c8be9488b89980000');
+  const religionOwner=ai=>{
+    const p=ai.add(0x98).readPointer();
+    return p.isNull()?-1:p.add(0xd8).readS32();
+  };
+  suppress(0x4ee820,'choose_founded_religion',['pointer'],religionOwner);
+  suppress(0x4eebd0,'choose_religion_belief',['pointer'],religionOwner);
+}
+// The award queue reserves an eligible person before the stock automatic
+// recruit. Keep that reservation for the controlled player's explicit choice.
+const holdGreatPersonAwards=typeof civaiHoldGreatPersonAwards!=='undefined'&&civaiHoldGreatPersonAwards;
+// Persons the controlled player explicitly recruited or patronized (player:person), consumed on award.
+const greatPersonAllowed=new Set();
+const queueSpan=new NativeFunction(base.add(0x72a920),'pointer',['pointer']);
+function dumpQueue(manager,label){
+  // Diagnostic only (CIVAI_TRACE_GP=1): the award queue the stock loop at 0x209fd0 walks.
+  try{
+    const span=queueSpan(manager.add(0xf0));
+    const begin=span.readPointer(),end=span.add(8).readPointer();
+    const rows=[];
+    for(let e=begin;e.compare(end)<0&&rows.length<400;e=e.add(0x18))rows.push([0,4,8,0xc,0x10,0x14].map(o=>e.add(o).readS32()));
+    send({event:'great_person_queue',label,rows});
+  }catch(error){send({event:'great_person_queue_error',label,error:String(error)});}
+}
+if(holdGreatPersonAwards){
+  check(0x20d950,'40565741564883ec40488bf1448bf2418bc8');
+  check(0x20a020,'e82b3900004883c318');
+  check(0x20a124,'750d448bc78bd5488bcee81d38000048c7');
+  check(0x30dfd0,'e87bf9efffe9b70d0000');
+  const address=base.add(0x20d950);
+  const original=new NativeFunction(address,'void',['pointer','int','int'],{traps:'all'});
+  const automatic=[base.add(0x20a025),base.add(0x20a133)];
+  const replacement=new NativeCallback(function(manager,player,person){
+    if(controlled(player)){
+      const caller=this.returnAddress.sub(base).toString();
+      const key=player+':'+person;
+      if(greatPersonAllowed.has(key)){
+        greatPersonAllowed.delete(key);
+        send({event:'great_person_award_allowed',player,person,caller});
+        const trace=typeof civaiTraceGreatPersonAward!=='undefined'&&civaiTraceGreatPersonAward;
+        if(trace)dumpQueue(manager,'before_allowed_award');
+        // The explicit award runs the original inside this replacement. Automatic awards it triggers
+        // from the stock loop (0x209fd0) / per-person check (0x20a040) re-entered 0x20d950 without
+        // interception (11-18: five extra Great Scientists). Attaching to those two callers only for
+        // the duration of this award makes the nested calls reach this replacement and be held.
+        const guards=[0x209fd0,0x20a040].map(rva=>Interceptor.attach(base.add(rva),{onEnter(){
+          stats.great_person_scans=(stats.great_person_scans||0)+1;
+        }}));
+        Interceptor.flush();
+        try{original(manager,player,person);}
+        finally{for(const g of guards)g.detach();Interceptor.flush();}
+        if(trace)dumpQueue(manager,'after_allowed_award');
+        return;
+      }
+      // Any award the controlled player did not explicitly request is held, whatever the caller
+      // (11-18: three extra Great Scientists were awarded through a caller outside the known two).
+      const automaticCaller=automatic.some(c=>c.equals(this.returnAddress));
+      const counter=automaticCaller?'auto_recruit_great_person':'unrequested_great_person';
+      stats.suppressed[counter]=(stats.suppressed[counter]||0)+1;
+      // Drop the held person's reservation for this player (queue entry field +0x10), as if the
+      // automatic claim had been passed. A reservation held for many turns coincided with the engine
+      // spinning at turn 132 (11-18). Points stay with the player; an explicit recruit needs no reservation.
+      let released=false;
+      try{
+        const span=queueSpan(manager.add(0xf0));
+        for(let e=span.readPointer(),end=span.add(8).readPointer();e.compare(end)<0;e=e.add(0x18)){
+          if(e.readS32()===person&&e.add(0x10).readS32()===player){e.add(0x10).writeS32(-1);released=true;}
+        }
+      }catch(error){send({event:'great_person_reservation_error',player,person,error:String(error)});}
+      send({event:'external_great_person_waiting',player,person,caller,automatic_caller:automaticCaller,reservation_released:released});
+      return;
+    }
+    original(manager,player,person);
+  },'void',['pointer','int','int']);
+  callbacks.push(replacement);
+  Interceptor.replace(address,replacement);
+  if(typeof civaiTraceGreatPersonAward!=='undefined'&&civaiTraceGreatPersonAward){
+    // Diagnostic only: calls into the other great-people functions, to find a second award path.
+    let traced=0;
+    for(const rva of [0x20c350,0x20a160,0x208fd0,0x20e250,0x20cbe0,0x20dec0,0x210000,0x20d430,0x209af0])
+      Interceptor.attach(base.add(rva),{onEnter(args){
+        if(traced>=1500)return;
+        const v=[0,1,2,3].map(i=>args[i].toInt32());
+        if(v.slice(1).includes(1)||v.slice(1).some(x=>x>=125&&x<=140)){
+          traced++;send({event:'great_person_trace',rva:rva.toString(16),args:v,caller:this.returnAddress.sub(base).toString()});
+        }
+      }});
+  }
+}
+const doneAddress=base.add(0x402c50),doneOriginal=new NativeFunction(doneAddress,'bool',['pointer']);
+const doneReplacement=new NativeCallback(function(manager){
+  const id=owner(manager);
+  if(!controlled(id))return doneOriginal(manager);
+  const s=players.get(id);
+  if(s.released)return 1;
+  s.done_generation=s.generation;
+  return 0;
+},'bool',['pointer']);
+callbacks.push(doneReplacement);Interceptor.replace(doneAddress,doneReplacement);
+const automationAddress=base.add(0x5c4a0);
+const automationOriginal=new NativeFunction(automationAddress,'void',['pointer']);
+const automationReplacement=new NativeCallback(function(p){
+  const id=p.add(0xd8).readS32();
+  if(controlled(id)&&!players.get(id).released){stats.held++;return;}
+  automationOriginal(p);
+},'void',['pointer']);
+callbacks.push(automationReplacement);Interceptor.replace(automationAddress,automationReplacement);
+Interceptor.attach(base.add(0x5de40),{
+  onEnter(args){
+    const id=args[0].add(0xd8).readS32();
+    if(!controlled(id))return;
+    const active=(args[1].toInt32()&255)!==0;
+    const prior=args[0].add(0x288).readU8()!==0;
+    if(active&&!prior){
+      const state=players.get(id);state.generation++;state.released=false;
+      send({event:'external_turn',player:id,generation:state.generation});
+    }
+    if(!active&&prior)send({event:'external_turn_deactivated',player:id,released:players.get(id).released});
+  }
+});
+function within(address,start,end){return address.compare(base.add(start))>=0&&address.compare(base.add(end))<0;}
+for(const item of [
+  {kind:'unit_operation',entry:0xd1e90,wrapper:[0x6c3150,0x6c3221]},
+  {kind:'production',entry:0x77720,wrapper:[0x691b80,0x691cb8]},
+  {kind:'unit_command',entry:0xd1a30,wrapper:[0x6c2e90,0x6c2fe8]},
+  {kind:'city_command',entry:0x77600,wrapper:[0x691ad0,0x691b7c]},
+  {kind:'set_government',entry:0xb3840,wrapper:[0x6adc50,0x6adcb2],component:true},
+  {kind:'set_policies',entry:0xb39f0,wrapper:[0x6adde0,0x6ae340],component:true,operation:0},
+  {kind:'player_operation',entry:0x591510,executableReturn:typeof civaiPlayerOperationReturn==='number'?civaiPlayerOperationReturn:0x1b8a4a}
+])Interceptor.attach(base.add(item.entry),{
+  onEnter(args){
+    const playerOperation=item.kind==='player_operation';
+    const id=playerOperation?args[1].toInt32():(item.component?args[0].readPointer().readS32():args[0].readU16());
+    const entity=(item.component||playerOperation)?id:args[0].add(4).readU32();
+    const operation=item.operation===undefined?args[playerOperation?2:1].toUInt32():item.operation;
+    const fromWrapper=playerOperation?this.returnAddress.equals(executable.base.add(item.executableReturn)):within(this.returnAddress,...item.wrapper);
+    if(!controlled(id)||!fromWrapper)return;
+    if(!grant||grant.player!==id||grant.kind!==item.kind||grant.entity!==entity||grant.operation!==operation){
+      send({event:'ungranted_request',player:id,kind:item.kind,entity,operation});return;
+    }
+    grant=null;
+    if(localPlayer()!==human)throw new Error('Local player changed; refusing request');
+    beginScope(id,this);stats.requests++;
+  },
+  onLeave(){endScope(this);}
+});
+// Event requests need their origin to match their owner. Substitute this read
+// only inside the authorized synchronous request; never write the global ID.
+for(const rva of [0x696cc0,0x63d180])Interceptor.attach(base.add(rva),{
+  onLeave(value){if(requests.has(this.threadId)){value.replace(requests.get(this.threadId));stats.identity_reads++;}}
+});
+function status(){return {armed,human,local:invalidated?null:localPlayer(),invalidated,players:Object.fromEntries(players),grant,stats,coverage:{turn_ai_roots:true,completion_research_and_civic:true,completion_policy_selection:true,automatic_great_person_recruitment:holdGreatPersonAwards,automatic_religion_selection:holdReligionChoices,diplomatic_responses:'audit_only'},module:mod.name,base:String(base)};}
+rpc.exports={
+  arm(ids,humanId){
+    if(armed)throw new Error('Already armed');
+    if(localPlayer()!==humanId||!isHuman(getPlayer(humanId)))throw new Error('Human/local mismatch');
+    if(!Array.isArray(ids)||!ids.length||ids.some(id=>!Number.isInteger(id)||id<0||id>=62||id===humanId||isHuman(getPlayer(id))))throw new Error('Refusing human or invalid target');
+    human=humanId;world=base.add(0xb8aa68).readPointer();
+    for(const id of ids){
+      const active=getPlayer(id).add(0x288).readU8()!==0;
+      players.set(id,{generation:0,released:!active,activated:active,activated_generation:0,do_turn_generation:0,done_generation:0});
+    }
+    armed=true;
+    return status();
+  },
+  authorize(player,kind,entity,operation){
+    if(!controlled(player)||grant)throw new Error('Invalid or outstanding grant');
+    if(!['unit_operation','production','unit_command','city_command','set_government','set_policies','player_operation'].includes(kind))throw new Error('Unsupported request');
+    grant={player,kind,entity,operation:operation>>>0};
+  },
+  cleargrant(){grant=null;},
+  allowgreatperson(player,person){
+    if(!controlled(player)||!Number.isInteger(person))throw new Error('Invalid great person allowance');
+    greatPersonAllowed.add(player+':'+person);
+  },
+  release(player,generation){
+    if(!controlled(player)||players.get(player).generation!==generation)throw new Error('Wrong turn lease');
+    players.get(player).released=true;
+    wake(1);
+  },
+  status,
+  disarm(){armed=false;grant=null;return {armed,grant,invalidated};}
+};

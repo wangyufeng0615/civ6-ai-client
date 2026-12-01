@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>文明6 · AI 伴侣监控看板</title>
+  <style>
+    :root {
+      --bg: #0f131a;
+      --card: #171d27;
+      --border: #283244;
+      --text: #e6ecf5;
+      --muted: #93a1b8;
+      --accent: #4c8dff;
+      --good: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 16px 20px; background: var(--bg); color: var(--text);
+      font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; font-size: 13px;
+    }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+    .badge { padding: 3px 9px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); background: rgba(255,255,255,0.03); }
+    .grid { display: grid; grid-template-columns: 1fr 1.2fr; gap: 14px; margin-top: 14px; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 500; }
+    .pill { display: inline-block; padding: 2px 7px; border-radius: 6px; font-size: 11px; margin: 2px 4px 2px 0; background: rgba(76,141,255,0.14); color: #9fc2ff; }
+    .banner { margin-top: 12px; padding: 12px 16px; border-radius: 10px; border: 1px solid rgba(34,197,94,0.45); background: rgba(34,197,94,0.12); display: none; }
+    .ev { padding: 7px 0; border-bottom: 1px dashed var(--border); display: flex; gap: 10px; }
+    .ev:last-child { border-bottom: none; }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="card row">
+    <div>
+      <strong style="font-size:15px;">文明6 · 云端 AI 伴侣监控</strong>
+      <span id="meta-world" class="muted" style="margin-left:10px;">等待连接...</span>
+    </div>
+    <div class="row" style="gap:8px;">
+      <span id="badge-status" class="badge">准备中</span>
+      <span id="badge-spend" class="badge">花费 $0.000</span>
+      <span id="badge-mode" class="badge">薄客户端</span>
+    </div>
+  </div>
+
+  <div id="victory-banner" class="banner"></div>
+
+  <div class="grid">
+    <div class="card">
+      <div style="font-weight:600;margin-bottom:8px;">各国现状与胜利进度</div>
+      <table>
+        <thead>
+          <tr><th>文明</th><th>身份</th><th>得分</th><th>科研/文化</th><th>军力</th><th>胜利进度</th></tr>
+        </thead>
+        <tbody id="civ-tbody"></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div style="font-weight:600;margin-bottom:8px;">外部 AI 实时动态</div>
+      <div id="events-list" style="max-height:540px;overflow-y:auto;"></div>
+    </div>
+  </div>
+
+  <script>
+    async function refresh() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) return;
+        const data = await res.json();
+        document.getElementById('meta-world').textContent =
+          (data.game_id ? `对局 ${data.game_id}` : '未绑定对局') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
+        const st = document.getElementById('badge-status');
+        st.textContent = data.status_zh || '运行中';
+        const spend = typeof data.used_usd === 'number' ? data.used_usd.toFixed(4) : '0.0000';
+        const cap = typeof data.cap_usd === 'number' ? ` / $${data.cap_usd.toFixed(2)}` : '';
+        document.getElementById('badge-spend').textContent = `花费 $${spend}${cap}`;
+        document.getElementById('badge-mode').textContent = data.mode_zh || '云端协同';
+
+        const banner = document.getElementById('victory-banner');
+        if (data.victory && data.victory.won) {
+          banner.style.display = 'block';
+          const names = (data.victory.winners || []).map(w => `${w.civ_zh || ''}（${w.leader_zh || ''}）`).join('、');
+          banner.innerHTML = `<strong>第 ${data.victory.turn} 回合 · ${data.victory.victory_zh || '达成胜利'}</strong> — 胜者：${names}`;
+        } else if (data.budget_fallback) {
+          banner.style.display = 'block';
+          banner.style.borderColor = 'rgba(245,158,11,0.5)';
+          banner.style.background = 'rgba(245,158,11,0.12)';
+          banner.textContent = data.budget_fallback;
+        } else {
+          banner.style.display = 'none';
+        }
+
+        const tbody = document.getElementById('civ-tbody');
+        tbody.innerHTML = (data.players || []).map(p => {
+          const pills = (p.victory_pills || []).map(x => `<span class="pill">${x}</span>`).join('');
+          return `<tr>
+            <td><strong>${p.civ_zh || ('文明 ' + p.id)}</strong><div class="muted">${p.leader_zh || ''}</div></td>
+            <td>${p.role_zh || ''}</td>
+            <td>${p.score ?? '-'}</td>
+            <td>${p.science ?? '-'} / ${p.culture ?? '-'}</td>
+            <td>${p.military ?? '-'}</td>
+            <td>${pills || '<span class="muted">-</span>'}</td>
+          </tr>`;
+        }).join('');
+
+        const evWrap = document.getElementById('events-list');
+        const evs = (data.events || []).slice(-80).reverse();
+        evWrap.innerHTML = evs.length ? evs.map(e => `
+          <div class="ev">
+            <span class="muted" style="min-width:48px;">T${e.turn ?? '?'}</span>
+            <strong style="min-width:80px;">${e.civ_zh || ''}</strong>
+            <span>${e.text_zh || ''}</span>
+          </div>`).join('') : '<div class="muted">等待外部 AI 回合记录...</div>';
+      } catch (e) {}
+    }
+    refresh();
+    setInterval(refresh, 1500);
+  </script>
+</body>
+</html>

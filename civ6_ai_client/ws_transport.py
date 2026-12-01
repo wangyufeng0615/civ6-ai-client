@@ -1,0 +1,298 @@
+"""Pure-stdlib RFC 6455 WebSocket client (ws:// and wss://) for Reverse-RPC sessions.
+
+Supports large JSON frames (>1 MB), fragmented frames, ping/pong keepalive, and custom
+auth/BYOK headers kept strictly in memory and never logged to disk.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import socket
+import ssl
+import struct
+import threading
+import urllib.parse
+from typing import Any, Callable
+
+
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+OP_CONT = 0x0
+OP_TEXT = 0x1
+OP_BIN = 0x2
+OP_CLOSE = 0x8
+OP_PING = 0x9
+OP_PONG = 0xA
+
+
+class WebSocketError(RuntimeError):
+    """Raised on WebSocket handshake or framing failures."""
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("WebSocket connection closed by peer")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def encode_client_frame(opcode: int, payload: bytes) -> bytes:
+    fin_op = 0x80 | (opcode & 0x0F)
+    mask_key = os.urandom(4)
+    length = len(payload)
+    header = bytearray([fin_op])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length <= 0xFFFF:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask_key)
+    masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return bytes(header) + masked
+
+
+def read_server_frame(sock: socket.socket) -> tuple[int, bytes, bool]:
+    first, second = _recv_exact(sock, 2)
+    fin = bool(first & 0x80)
+    opcode = first & 0x0F
+    masked = bool(second & 0x80)
+    length = second & 0x7F
+    if length == 126:
+        (length,) = struct.unpack("!H", _recv_exact(sock, 2))
+    elif length == 127:
+        (length,) = struct.unpack("!Q", _recv_exact(sock, 8))
+    if length > 64 * 1024 * 1024:
+        raise WebSocketError(f"Oversized WebSocket frame: {length}")
+    mask_key = _recv_exact(sock, 4) if masked else b""
+    payload = _recv_exact(sock, length) if length else b""
+    if masked:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return opcode, payload, fin
+
+
+class WebSocketClient:
+    """Thread-safe RFC 6455 client supporting ws:// and wss://."""
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 20.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ):
+        self.url = url
+        self.headers = dict(headers or {})
+        self.timeout = float(timeout)
+        self.ssl_context = ssl_context
+        self._sock: socket.socket | None = None
+        self._send_lock = threading.Lock()
+        self._closed = threading.Event()
+        self._connect()
+
+    def _connect(self) -> None:
+        parsed = urllib.parse.urlsplit(self.url)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"ws", "wss"}:
+            raise ValueError(f"Unsupported WebSocket scheme: {parsed.scheme!r}")
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid WebSocket URL: {self.url!r}")
+        port = parsed.port or (443 if scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw = socket.create_connection((host, port), timeout=self.timeout)
+        if scheme == "wss":
+            ctx = self.ssl_context or ssl.create_default_context()
+            sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
+        else:
+            sock = raw
+        sock.settimeout(self.timeout)
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+
+        host_hdr = host if ((scheme == "ws" and port == 80) or (scheme == "wss" and port == 443)) else f"{host}:{port}"
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_hdr}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        for k, v in self.headers.items():
+            if v is not None and str(v):
+                req_lines.append(f"{k}: {v}")
+        req_lines.append("")
+        req_lines.append("")
+        sock.sendall("\r\n".join(req_lines).encode("utf-8"))
+
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise WebSocketError("Server closed connection during WebSocket handshake")
+            buf.extend(chunk)
+            if len(buf) > 65536:
+                sock.close()
+                raise WebSocketError("Oversized HTTP upgrade response")
+
+        head_end = buf.index(b"\r\n\r\n")
+        head_text = bytes(buf[:head_end]).decode("utf-8", errors="replace")
+        extra = bytes(buf[head_end + 4 :])
+        if extra:
+            # Put unparsed WebSocket bytes back behind a simple buffered reader wrapper if needed.
+            sock = _PrefixedSocket(sock, extra)
+
+        lines = head_text.split("\r\n")
+        status_line = lines[0] if lines else ""
+        parts = status_line.split(" ", 2)
+        if len(parts) < 2 or parts[1] != "101":
+            sock.close()
+            raise WebSocketError(f"WebSocket upgrade rejected: {status_line}")
+
+        resp_headers: dict[str, str] = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                hk, hv = ln.split(":", 1)
+                resp_headers[hk.strip().lower()] = hv.strip()
+        if resp_headers.get("sec-websocket-accept") != expected_accept:
+            sock.close()
+            raise WebSocketError("Invalid Sec-WebSocket-Accept header")
+
+        sock.settimeout(None)
+        self._sock = sock
+
+    def send_text(self, text: str) -> None:
+        self._send_raw(OP_TEXT, text.encode("utf-8"))
+
+    def send_json(self, obj: Any) -> None:
+        self.send_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+    def _send_raw(self, opcode: int, payload: bytes) -> None:
+        sock = self._sock
+        if sock is None or self._closed.is_set():
+            raise WebSocketError("WebSocket is closed")
+        frame = encode_client_frame(opcode, payload)
+        with self._send_lock:
+            sock.sendall(frame)
+
+    def recv_message(self) -> str | None:
+        sock = self._sock
+        if sock is None or self._closed.is_set():
+            return None
+        chunks: list[bytes] = []
+        expecting_cont = False
+        while True:
+            opcode, payload, fin = read_server_frame(sock)
+            if opcode == OP_PING:
+                self._send_raw(OP_PONG, payload)
+                continue
+            if opcode == OP_PONG:
+                continue
+            if opcode == OP_CLOSE:
+                try:
+                    self._send_raw(OP_CLOSE, payload[:2])
+                except Exception:
+                    pass
+                self.close()
+                return None
+            if opcode in (OP_TEXT, OP_BIN):
+                chunks = [payload]
+                expecting_cont = not fin
+                if fin:
+                    return payload.decode("utf-8")
+            elif opcode == OP_CONT and expecting_cont:
+                chunks.append(payload)
+                if fin:
+                    return b"".join(chunks).decode("utf-8")
+            else:
+                raise WebSocketError(f"Unexpected WebSocket opcode {opcode}")
+
+    def run_rpc_loop(self, handler: Callable[[str, dict[str, Any]], Any], on_event: Callable[[dict[str, Any]], None] | None = None) -> None:
+        """Serve synchronous Reverse-RPC calls from Cloud Brain until closed."""
+        try:
+            while not self._closed.is_set():
+                raw = self.recv_message()
+                if raw is None:
+                    break
+                msg = json.loads(raw)
+                kind = msg.get("kind")
+                if kind == "event":
+                    if on_event is not None:
+                        on_event(msg.get("payload") or {})
+                    continue
+                if kind == "rpc_request":
+                    req_id = msg.get("id")
+                    method = msg.get("method", "")
+                    params = msg.get("params") or {}
+                    try:
+                        result = handler(method, params)
+                        self.send_json({"kind": "rpc_response", "id": req_id, "ok": True, "result": result})
+                    except Exception as exc:
+                        self.send_json(
+                            {
+                                "kind": "rpc_response",
+                                "id": req_id,
+                                "ok": False,
+                                "error": {"type": type(exc).__name__, "message": str(exc)},
+                            }
+                        )
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        if self._closed.is_set():
+            return
+        self._closed.set()
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class _PrefixedSocket:
+    """Thin socket adapter preserving trailing bytes read during HTTP upgrade."""
+
+    def __init__(self, inner: socket.socket, initial: bytes):
+        self._inner = inner
+        self._buf = bytearray(initial)
+
+    def recv(self, n: int) -> bytes:
+        if self._buf:
+            out = bytes(self._buf[:n])
+            del self._buf[:n]
+            return out
+        return self._inner.recv(n)
+
+    def sendall(self, data: bytes) -> None:
+        self._inner.sendall(data)
+
+    def settimeout(self, t: float | None) -> None:
+        self._inner.settimeout(t)
+
+    def shutdown(self, how: int) -> None:
+        self._inner.shutdown(how)
+
+    def close(self) -> None:
+        self._inner.close()

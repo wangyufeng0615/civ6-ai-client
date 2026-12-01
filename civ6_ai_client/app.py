@@ -75,7 +75,7 @@ class DesktopController:
             except urllib.error.HTTPError as exc:
                 raw_err = exc.read(1024).decode("utf-8", errors="replace")
                 exc.close()
-                raise RuntimeError(f"Token 验证失败 (HTTP {exc.code}): {raw_err}") from None
+                raise RuntimeError(f"邀请码验证失败 (HTTP {exc.code}): {raw_err}") from None
         self.spectator.update_control(account=account, token_configured=bool(tok))
 
         upd = check_for_update(
@@ -144,9 +144,17 @@ class DesktopController:
 
     def handle_action(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/api/settings":
+            clear_token = bool(payload.get("clear_token"))
+            raw_tok = payload.get("token")
+            if clear_token:
+                eff_token = ""
+            elif raw_tok is not None and str(raw_tok).strip():
+                eff_token = str(raw_tok).strip()
+            else:
+                eff_token = str(self.settings.get("token") or "").strip()
             new_cfg = {
                 "server_url": normalize_http_base(str(payload.get("server_url") or self.settings["server_url"])),
-                "token": str(payload.get("token") if "token" in payload else self.settings.get("token", "")).strip(),
+                "token": eff_token,
                 "remember_token": bool(payload.get("remember_token", self.settings.get("remember_token", True))),
                 "map_mode": str(payload.get("map_mode") or self.settings.get("map_mode", "fog")),
             }
@@ -191,7 +199,7 @@ class DesktopController:
         if path == "/api/portal/open":
             tok = str(self.settings.get("token") or "").strip()
             if not tok:
-                raise RuntimeError("请先在上方填写并保存邀请码（Token）")
+                raise RuntimeError("请先在上方填写并保存邀请码")
             base = normalize_http_base(self.settings["server_url"])
             req = urllib.request.Request(
                 f"{base}/v1/player/ticket",
@@ -214,7 +222,7 @@ class DesktopController:
                     pass
                 raise RuntimeError(f"换取战报中心免密登录票据失败（HTTP {exc.code}）：{msg}") from exc
             login_url = str(res.get("login_url") or "")
-            if not login_url.startswith("/"):
+            if not login_url.startswith("/auth/ticket?t=") or any(ord(ch) < 32 or ch.isspace() for ch in login_url):
                 raise RuntimeError("服务端未返回有效登录地址")
             full_url = f"{base}{login_url}"
             webbrowser.open(full_url)
@@ -241,7 +249,7 @@ class DesktopController:
 
             tok = str(self.settings.get("token") or "").strip()
             if not tok:
-                raise RuntimeError("请先在上方填写并保存您的连接 Token")
+                raise RuntimeError("请先在上方填写并保存您的邀请码")
 
             synced = self.sync_server_state()
             upd = synced["update"]
@@ -289,7 +297,8 @@ class DesktopController:
                         self._ws = ws
                     self.spectator.push({"kind": "status", "status_zh": "已连云端大脑"})
                     ws.run_rpc_loop(guard.handle, on_event=self.spectator.push)
-                except (ServerFatalError, WebSocketError, OSError, RuntimeError) as exc:
+                except Exception as exc:
+                    print(f"[ws session error] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
                     self.spectator.push({"kind": "fatal_error", "error_type": type(exc).__name__, "message": str(exc)})
                 finally:
                     if ws is not None:
@@ -301,8 +310,8 @@ class DesktopController:
                     self.spectator.update_control(running=False)
                     try:
                         self.sync_server_state()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"[post-session sync warn] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
             th = threading.Thread(target=_runner, name="civ6-ws-session", daemon=True)
             self._session_thread = th

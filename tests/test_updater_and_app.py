@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
+import re
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,6 +15,7 @@ from unittest import mock
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from civ6_ai_client import __version__
 from civ6_ai_client.app import DesktopController
 from civ6_ai_client.local_spectator import SpectatorState, start_spectator_server
 from civ6_ai_client.native_hooks import register_runtime_profile_overrides, resolve_build_profile
@@ -109,12 +113,18 @@ class UpdaterAndAppTests(unittest.TestCase):
             httpd, _, _ = start_spectator_server("127.0.0.1", 0, st, action_handler=ctrl.handle_action)
             try:
                 port = httpd.server_address[1]
+                csrf = httpd.csrf_token
                 with mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[]):
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/api/game/refresh",
                         method="POST",
                         data=b"{}",
-                        headers={"Content-Type": "application/json"},
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Civ6-CSRF": csrf,
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "Sec-Fetch-Site": "same-origin",
+                        },
                     )
                     with urllib.request.urlopen(req, timeout=2.0) as r:
                         data = json.loads(r.read().decode("utf-8"))
@@ -123,6 +133,177 @@ class UpdaterAndAppTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_version_settings_preserve_token_and_portal_url_guard(self) -> None:
+        self.assertEqual(__version__, "0.2.3")
+        with TemporaryDirectory() as td:
+            cfg_path = Path(td) / "settings.json"
+            initial = {"server_url": "https://example.org", "token": "civ6_saved_token_1", "remember_token": True, "map_mode": "fog"}
+            save_settings(initial, cfg_path)
+            st = SpectatorState(zh_map={})
+            with mock.patch("civ6_ai_client.app.load_settings", return_value=dict(initial)):
+                ctrl = DesktopController(st)
+
+            # Updating map_mode with empty or omitted token must preserve saved token
+            with mock.patch.object(ctrl, "sync_server_state", return_value={"bootstrap": {}, "account": {"label": "ok"}, "update": {}}), \
+                 mock.patch("civ6_ai_client.app.save_settings") as mock_save:
+                ctrl.handle_action("/api/settings", {"map_mode": "terrain", "token": ""})
+                self.assertEqual(ctrl.settings["token"], "civ6_saved_token_1")
+                self.assertEqual(ctrl.settings["map_mode"], "terrain")
+                mock_save.assert_called_once()
+
+                # Explicit clear_token clears token
+                ctrl.handle_action("/api/settings", {"clear_token": True})
+                self.assertEqual(ctrl.settings["token"], "")
+
+            # /api/portal/open rejects non-/auth/ticket?t= login URLs
+            ctrl.settings["token"] = "civ6_saved_token_1"
+
+            class _FakeTicketResp:
+                def __init__(self, payload: dict):
+                    self._raw = json.dumps(payload).encode("utf-8")
+
+                def read(self, _n: int = -1) -> bytes:
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            with mock.patch("urllib.request.urlopen", return_value=_FakeTicketResp({"login_url": "//evil.example/steal"})):
+                with self.assertRaisesRegex(RuntimeError, "有效登录地址"):
+                    ctrl.handle_action("/api/portal/open", {})
+
+            with mock.patch("urllib.request.urlopen", return_value=_FakeTicketResp({"login_url": "/auth/ticket?t=tkt_123"})), \
+                 mock.patch("webbrowser.open") as mock_open:
+                res = ctrl.handle_action("/api/portal/open", {})
+                self.assertTrue(res["ok"])
+                mock_open.assert_called_once_with("https://example.org/auth/ticket?t=tkt_123")
+
+    def test_local_spectator_csrf_dns_rebinding_csp_and_304_revision(self) -> None:
+        st = SpectatorState(zh_map={"CIVILIZATION_ROME": "罗马"})
+        httpd, _, _ = start_spectator_server("127.0.0.1", 0, st, action_handler=lambda p, d: {"ok": True, "path": p, "echo": d})
+        try:
+            port = httpd.server_address[1]
+            csrf = httpd.csrf_token
+            base = f"http://127.0.0.1:{port}"
+
+            # 1. HTML serves per-request CSP nonce + CSRF meta + strict security headers + no-store
+            with urllib.request.urlopen(f"{base}/", timeout=2.0) as r1, urllib.request.urlopen(f"{base}/", timeout=2.0) as r2:
+                self.assertEqual(r1.status, 200)
+                html1 = r1.read().decode("utf-8")
+                html2 = r2.read().decode("utf-8")
+                csp1 = r1.headers.get("Content-Security-Policy", "")
+                csp2 = r2.headers.get("Content-Security-Policy", "")
+                m1 = re.search(r"script-src 'nonce-([^']+)'", csp1)
+                m2 = re.search(r"script-src 'nonce-([^']+)'", csp2)
+                self.assertIsNotNone(m1)
+                self.assertIsNotNone(m2)
+                self.assertNotEqual(m1.group(1), m2.group(1))
+                self.assertNotIn("__CSP_NONCE__", html1)
+                self.assertNotIn("__LOCAL_CSRF__", html1)
+                self.assertIn(f'nonce="{m1.group(1)}"', html1)
+                self.assertIn(f'nonce="{m2.group(1)}"', html2)
+                self.assertIn(f'content="{csrf}"', html1)
+                self.assertIn("default-src 'none'", csp1)
+                self.assertIn("frame-ancestors 'none'", csp1)
+                self.assertEqual(r1.headers.get("X-Frame-Options"), "DENY")
+                self.assertEqual(r1.headers.get("Referrer-Policy"), "no-referrer")
+                self.assertEqual(r1.headers.get("Cache-Control"), "no-store")
+                self.assertIn("camera=()", r1.headers.get("Permissions-Policy", ""))
+
+            # 2. DNS rebinding protection: invalid Host rejected on GET and POST
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+            try:
+                conn.request("GET", "/api/state", headers={"Host": f"evil.example:{port}"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+            finally:
+                conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/game/refresh",
+                    body=b"{}",
+                    headers={
+                        "Host": f"evil.example:{port}",
+                        "Content-Type": "application/json",
+                        "X-Civ6-CSRF": csrf,
+                    },
+                )
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+            finally:
+                conn.close()
+
+            # 3. Cross-site Origin, Sec-Fetch-Site, wrong Content-Type, and missing/bad CSRF rejected
+            bad_cases = [
+                ("GET", "/api/state", None, {"Origin": "https://evil.example"}, 403),
+                ("GET", "/api/state", None, {"Sec-Fetch-Site": "cross-site"}, 403),
+                ("POST", "/api/test", b"{}", {"Content-Type": "text/plain", "X-Civ6-CSRF": csrf}, 415),
+                ("POST", "/api/test", b"{}", {"Content-Type": "application/json"}, 403),
+                ("POST", "/api/test", b"{}", {"Content-Type": "application/json", "X-Civ6-CSRF": "wrong"}, 403),
+                ("POST", "/api/test", b"{}", {"Content-Type": "application/json", "X-Civ6-CSRF": csrf, "Origin": "http://127.0.0.1:9999"}, 403),
+            ]
+            for method, path, body, hdrs, expected_code in bad_cases:
+                req = urllib.request.Request(f"{base}{path}", method=method, data=body, headers=hdrs)
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(req, timeout=2.0)
+                self.assertEqual(cm.exception.code, expected_code, f"Failed for {method} {path} {hdrs}")
+                cm.exception.close()
+
+            # 4. State revision, update_control dedup, ETag & 304 (If-None-Match & ?since_rev=)
+            with urllib.request.urlopen(f"{base}/api/state", timeout=2.0) as r:
+                self.assertEqual(r.status, 200)
+                etag1 = r.headers.get("ETag")
+                d1 = json.loads(r.read().decode("utf-8"))
+                rev1 = d1["rev"]
+                self.assertEqual(etag1, f'"rev-{rev1}"')
+
+            # Identical update_control must NOT bump rev
+            st.update_control(game={"status": "not_running", "turn": None, "game_id": None, "players": []})
+            req_inm = urllib.request.Request(f"{base}/api/state", headers={"If-None-Match": etag1})
+            with self.assertRaises(urllib.error.HTTPError) as cm304:
+                urllib.request.urlopen(req_inm, timeout=2.0)
+            self.assertEqual(cm304.exception.code, 304)
+            cm304.exception.close()
+
+            with self.assertRaises(urllib.error.HTTPError) as cm304_qs:
+                urllib.request.urlopen(f"{base}/api/state?since_rev={rev1}", timeout=2.0)
+            self.assertEqual(cm304_qs.exception.code, 304)
+            cm304_qs.exception.close()
+
+            # Invalid since_rev returns 400
+            for bad_q in ("since_rev=abc", "since_rev=-1"):
+                with self.assertRaises(urllib.error.HTTPError) as cm400:
+                    urllib.request.urlopen(f"{base}/api/state?{bad_q}", timeout=2.0)
+                self.assertEqual(cm400.exception.code, 400)
+                cm400.exception.close()
+
+            # Push mutates state -> bumps rev & unifies human role_zh to "玩家自己"
+            st.push(
+                {
+                    "kind": "scoreboard",
+                    "turn": 1,
+                    "players": [{"id": 0, "civ": "CIVILIZATION_ROME", "is_human": True, "score": 42}],
+                }
+            )
+            req_after = urllib.request.Request(f"{base}/api/state", headers={"If-None-Match": etag1})
+            with urllib.request.urlopen(req_after, timeout=2.0) as r_new:
+                self.assertEqual(r_new.status, 200)
+                d2 = json.loads(r_new.read().decode("utf-8"))
+                self.assertGreater(d2["rev"], rev1)
+                self.assertEqual(r_new.headers.get("ETag"), f'"rev-{d2["rev"]}"')
+                self.assertEqual(d2["players"][0]["role_zh"], "玩家自己")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

@@ -1,9 +1,12 @@
 """Localhost-only pure Chinese spectator dashboard for Civ 6 Cloud AI Companion."""
 from __future__ import annotations
 
+import hmac
 import json
 import re
+import secrets
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -22,13 +25,61 @@ _TOKEN_RE = re.compile(
 )
 
 
+class _CachedTemplate:
+    """Thread-safe HTML file cache invalidated automatically by (mtime_ns, size)."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        self._mtime_ns: int = -1
+        self._size: int = -1
+        self._raw: bytes = b""
+
+    def read_bytes(self) -> bytes:
+        st = self._path.stat()
+        with self._lock:
+            if st.st_mtime_ns != self._mtime_ns or st.st_size != self._size:
+                self._raw = self._path.read_bytes()
+                self._mtime_ns = st.st_mtime_ns
+                self._size = st.st_size
+            return self._raw
+
+
+def _build_local_csp(nonce: str) -> str:
+    return (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    raw = (if_none_match or "").strip()
+    if not raw:
+        return False
+    if raw == "*":
+        return True
+    target = etag.strip()
+    for part in raw.split(","):
+        cand = part.strip()
+        if cand.startswith("W/"):
+            cand = cand[2:].strip()
+        if cand == target:
+            return True
+    return False
+
+
 class SpectatorState:
     """Thread-safe Chinese translator + state store for pushed server spectator events."""
 
     def __init__(self, zh_map: dict[str, str] | None = None):
         self._lock = threading.Lock()
+        self._rev: int = 1
+        self._cached_rev: int = 0
+        self._cached_json: bytes = b""
         self.zh_map = zh_map if zh_map is not None else load_or_build_zh_dict()
         self.state: dict[str, Any] = {
+            "rev": 1,
             "app_name": APP_NAME_ZH,
             "app_version": __version__,
             "server_url": "",
@@ -57,8 +108,14 @@ class SpectatorState:
             "fatal_error": None,
         }
 
+    def _bump_rev_locked(self) -> None:
+        self._rev += 1
+        self.state["rev"] = self._rev
+        self._cached_json = b""
+
     def update_control(self, **fields: Any) -> None:
         with self._lock:
+            changed = False
             for k, v in fields.items():
                 if k == "game" and isinstance(v, dict):
                     translated = []
@@ -67,10 +124,14 @@ class SpectatorState:
                         row.setdefault("civ_zh", self.tr(row.get("civ")) or f"文明 {row.get('id')}")
                         row.setdefault("leader_zh", self.tr(row.get("leader")))
                         translated.append(row)
-                    gcopy = dict(v, players=translated)
-                    self.state["game"] = gcopy
+                    new_val: Any = dict(v, players=translated)
                 else:
-                    self.state[k] = v
+                    new_val = v
+                if k not in self.state or self.state[k] != new_val:
+                    self.state[k] = new_val
+                    changed = True
+            if changed:
+                self._bump_rev_locked()
 
     def reset_session_view(self, status_zh: str = "已就绪") -> None:
         with self._lock:
@@ -86,6 +147,7 @@ class SpectatorState:
             self.state["budget_fallback"] = None
             self.state["fatal_error"] = None
             self.state["status_zh"] = status_zh
+            self._bump_rev_locked()
 
     def tr(self, raw: str | None) -> str:
         if not raw:
@@ -138,7 +200,7 @@ class SpectatorState:
                             "id": p.get("id"),
                             "civ_zh": self.tr(p.get("civ")) or f"文明 {p.get('id')}",
                             "leader_zh": self.tr(p.get("leader")),
-                            "role_zh": "真人" if p.get("is_human") else ("外部 AI" if p.get("is_external_ai") else "原版 AI"),
+                            "role_zh": "玩家自己" if p.get("is_human") else ("外部 AI" if p.get("is_external_ai") else "原版 AI"),
                             "score": p.get("score"),
                             "science": p.get("science"),
                             "culture": p.get("culture"),
@@ -222,6 +284,7 @@ class SpectatorState:
                 )
                 if len(self.state["events"]) > 300:
                     self.state["events"] = self.state["events"][-300:]
+                self._bump_rev_locked()
                 return {"ok": True, "translated": {"summary_zh": summary_zh, "steps_zh": steps_zh}}
             elif kind == "plan_update":
                 civ_zh = self.tr(event.get("civ")) or str(event.get("civ_zh") or f"文明 {event.get('player_id')}")
@@ -259,6 +322,7 @@ class SpectatorState:
                 )
                 if len(self.state["plans"]) > 100:
                     self.state["plans"] = self.state["plans"][-100:]
+                self._bump_rev_locked()
                 return {"ok": True, "translated": tr_plan}
             elif kind == "victory":
                 v = dict(event.get("victory") or {})
@@ -285,11 +349,20 @@ class SpectatorState:
                 emsg = str(event.get("message") or "")
                 self.state["fatal_error"] = f"{etype}: {emsg}" if emsg else etype
                 self.state["status_zh"] = "云端异常（已中止）"
+            self._bump_rev_locked()
             return {"ok": True}
 
-    def snapshot(self) -> dict[str, Any]:
+    def serialized_snapshot(self) -> tuple[int, bytes]:
         with self._lock:
-            return json.loads(json.dumps(self.state, ensure_ascii=False))
+            if self._cached_rev != self._rev or not self._cached_json:
+                self.state["rev"] = self._rev
+                self._cached_json = json.dumps(self.state, ensure_ascii=False).encode("utf-8")
+                self._cached_rev = self._rev
+            return self._rev, self._cached_json
+
+    def snapshot(self) -> dict[str, Any]:
+        _, raw = self.serialized_snapshot()
+        return json.loads(raw.decode("utf-8"))
 
 
 def start_spectator_server(
@@ -299,47 +372,152 @@ def start_spectator_server(
     action_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[ThreadingHTTPServer, SpectatorState, threading.Thread]:
     st = state or SpectatorState()
-    html_bytes = UI_HTML_PATH.read_bytes()
+    html_tpl = _CachedTemplate(UI_HTML_PATH)
+    csrf_token = secrets.token_urlsafe(24)
 
     class Handler(BaseHTTPRequestHandler):
-        def _send_json(self, code: int, obj: Any) -> None:
+        def _bound_port(self) -> int:
+            return int(self.server.server_address[1])
+
+        def _allowed_hosts(self) -> set[str]:
+            p = self._bound_port()
+            hosts = {f"127.0.0.1:{p}", f"localhost:{p}", f"[::1]:{p}"}
+            if p == 80:
+                hosts.update({"127.0.0.1", "localhost", "[::1]"})
+            return hosts
+
+        def _allowed_origins(self) -> set[str]:
+            p = self._bound_port()
+            origins = {f"http://127.0.0.1:{p}", f"http://localhost:{p}", f"http://[::1]:{p}"}
+            if p == 80:
+                origins.update({"http://127.0.0.1", "http://localhost", "http://[::1]"})
+            return origins
+
+        def _send_security_headers(self, *, csp: str | None = None) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            self.send_header("Cache-Control", "no-store")
+            if csp:
+                self.send_header("Content-Security-Policy", csp)
+
+        def _send_json(self, code: int, obj: Any, *, extra_headers: dict[str, str] | None = None) -> None:
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_security_headers()
+            for hk, hv in (extra_headers or {}).items():
+                self.send_header(hk, hv)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def _validate_request(self, *, is_post: bool) -> tuple[int, str] | None:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr not in self._allowed_hosts():
+                return 403, "Invalid Host header"
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs and sfs not in {"same-origin", "none"}:
+                return 403, "Cross-site request blocked"
+            allowed_origins = self._allowed_origins()
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin:
+                if origin not in allowed_origins:
+                    return 403, "Invalid Origin header"
+            elif is_post and self.headers.get("Referer"):
+                rp = urllib.parse.urlsplit((self.headers.get("Referer") or "").strip())
+                ref_origin = f"{rp.scheme.lower()}://{rp.netloc.lower()}" if rp.scheme and rp.netloc else ""
+                if ref_origin not in allowed_origins:
+                    return 403, "Invalid Referer header"
+            if is_post:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    return 415, "Content-Type must be application/json"
+                presented = (self.headers.get("X-Civ6-CSRF") or "").strip()
+                if not presented or not hmac.compare_digest(presented.encode("utf-8"), csrf_token.encode("utf-8")):
+                    return 403, "Invalid or missing X-Civ6-CSRF token"
+            return None
+
         def do_GET(self):  # noqa: N802
-            if self.path in ("/", "/index.html"):
+            err = self._validate_request(is_post=False)
+            if err is not None:
+                self._send_json(err[0], {"ok": False, "error": err[1]})
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path or "/"
+            raw_qs = urllib.parse.parse_qs(parsed.query)
+            qs = {k: v[0] for k, v in raw_qs.items() if v}
+
+            if path in ("/", "/index.html"):
+                nonce = secrets.token_urlsafe(16)
+                body = (
+                    html_tpl.read_bytes()
+                    .replace(b"__CSP_NONCE__", nonce.encode("ascii"))
+                    .replace(b"__LOCAL_CSRF__", csrf_token.encode("ascii"))
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(html_bytes)))
+                self._send_security_headers(csp=_build_local_csp(nonce))
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(html_bytes)
+                self.wfile.write(body)
                 return
-            if self.path == "/api/state":
-                self._send_json(200, st.snapshot())
+
+            if path == "/api/state":
+                since_rev: int | None = None
+                if "since_rev" in qs:
+                    try:
+                        since_rev = int(qs["since_rev"].strip(), 10)
+                        if since_rev < 0:
+                            raise ValueError
+                    except ValueError:
+                        self._send_json(400, {"ok": False, "error": "Invalid since_rev"})
+                        return
+                rev, raw_body = st.serialized_snapshot()
+                etag = f'"rev-{rev}"'
+                if _etag_matches(self.headers.get("If-None-Match") or "", etag) or (
+                    since_rev is not None and since_rev == rev
+                ):
+                    self.send_response(304)
+                    self._send_security_headers()
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self._send_security_headers()
+                self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(raw_body)))
+                self.end_headers()
+                self.wfile.write(raw_body)
                 return
-            self.send_response(404)
-            self.end_headers()
+
+            self._send_json(404, {"ok": False, "error": "Not Found"})
 
         def do_POST(self):  # noqa: N802
-            if action_handler is None or not self.path.startswith("/api/"):
+            err = self._validate_request(is_post=True)
+            if err is not None:
+                self._send_json(err[0], {"ok": False, "error": err[1]})
+                return
+            path = urllib.parse.urlsplit(self.path).path or "/"
+            if action_handler is None or not path.startswith("/api/"):
                 self._send_json(404, {"ok": False, "error": "Unknown route"})
                 return
             try:
-                clen = int(self.headers.get("Content-Length") or 0)
+                clen_raw = self.headers.get("Content-Length")
+                clen = int(clen_raw) if clen_raw is not None else 0
                 if clen < 0 or clen > 65536:
                     self._send_json(413, {"ok": False, "error": "Payload too large"})
                     return
                 raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                if clen > 0 and len(raw) < clen:
+                    self._send_json(400, {"ok": False, "error": "Incomplete request body"})
+                    return
                 payload = json.loads(raw.decode("utf-8")) if raw else {}
                 if not isinstance(payload, dict):
                     raise ValueError("Request body must be a JSON object")
-                res = action_handler(self.path, payload)
+                res = action_handler(path, payload)
                 self._send_json(200, res)
             except Exception as exc:
                 self._send_json(400, {"ok": False, "error": str(exc)})
@@ -353,6 +531,7 @@ def start_spectator_server(
         if int(port) == 0:
             raise
         httpd = ThreadingHTTPServer((host, 0), Handler)
+    httpd.csrf_token = csrf_token  # type: ignore[attr-defined]
     thread = threading.Thread(target=httpd.serve_forever, name="civ6-spectator", daemon=True)
     thread.start()
     return httpd, st, thread

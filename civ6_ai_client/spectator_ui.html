@@ -3,245 +3,1199 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>h2o的文明6外接AI（客户端）</title>
+  <meta name="civ6-csrf" content="__LOCAL_CSRF__" />
+  <title>h2o 文明6外接AI（客户端）</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230284c7'/%3E%3Cpolygon points='16,5 25,10.5 25,21.5 16,27 7,21.5 7,10.5' fill='none' stroke='%23ffffff' stroke-width='2.4'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%23ffffff'/%3E%3C/svg%3E" />
+  <script nonce="__CSP_NONCE__">(function(){try{if(localStorage.getItem('civ6_theme')==='dark')document.documentElement.dataset.theme='dark';}catch(_){}})();</script>
   <style>
     :root {
-      --bg: #0b0f14; --card: #131a22; --card2: #0f161f; --border: #243040;
-      --text: #e6edf3; --muted: #93a4ba; --accent: #38bdf8;
-      --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --purple: #a78bfa; --pink: #f472b6;
+      color-scheme: light;
+      --bg: #f6f8fb;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --surface-hover: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-2: #334155;
+      --muted: #64748b;
+      --shadow-sm: 0 1px 2px rgba(15,23,42,.05);
+      --shadow-md: 0 4px 12px rgba(15,23,42,.08);
+      --accent: #0284c7;
+      --accent-hover: #0369a1;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(2,132,199,.10);
+      --accent-border: rgba(2,132,199,.28);
+      --ok: #16a34a;
+      --ok-soft: #f0fdf4;
+      --ok-text: #15803d;
+      --ok-border: #bbf7d0;
+      --warn: #d97706;
+      --warn-soft: #fffbeb;
+      --warn-text: #b45309;
+      --warn-border: #fde68a;
+      --err: #dc2626;
+      --err-soft: #fef2f2;
+      --err-text: #b91c1c;
+      --err-border: #fecaca;
+      --purple: #7c3aed;
+      --purple-soft: #f5f3ff;
+      --purple-text: #6d28d9;
+      --purple-border: #ddd6fe;
+      --gray-soft: #f1f5f9;
+      --gray-text: #475569;
+      --gray-border: #cbd5e1;
+      --mind-bg: linear-gradient(135deg,#fffdf5 0%,#fffbeb 100%);
+      --mind-border: #f59e0b;
+      --mind-border-subtle: #fde68a;
+      --mind-quote-bg: #ffffff;
+      --mind-quote-text: #1e293b;
+      --mind-headline: #b45309;
+      --mind-grid-bg: rgba(217,119,6,.05);
+      --bar-track: #e2e8f0;
+      --chart-grid: rgba(15,23,42,.08);
+      --chart-axis: #64748b;
+      --tooltip-bg: rgba(15,23,42,.94);
+      --tooltip-text: #f8fafc;
+      --s0: #0284c7;
+      --s1: #d97706;
+      --s2: #16a34a;
+      --s3: #db2777;
+      --s4: #7c3aed;
+      --s5: #dc2626;
+      --s6: #0d9488;
+      --s7: #ca8a04;
     }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); }
-    .wrap { max-width: 1100px; margin: 0 auto; padding: 20px; }
-    .hdr { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-    .title { font-size: 20px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-    .ver { font-size: 12px; color: var(--muted); font-weight: 500; background: var(--card); border: 1px solid var(--border); padding: 2px 8px; border-radius: 999px; }
-    .badges { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .badge { padding: 5px 11px; border-radius: 999px; font-size: 12px; background: var(--card); border: 1px solid var(--border); color: var(--text); }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin-bottom: 14px; }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    input, select { background: #0d141d; color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 13px; }
-    button { background: #1e2a3a; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 13px; cursor: pointer; font-size: 13px; transition: filter .12s; }
-    button:hover:not(:disabled) { filter: brightness(1.12); }
-    button.primary { background: var(--accent); color: #081019; border-color: var(--accent); font-weight: 700; }
-    button.danger { background: rgba(239,68,68,0.18); border-color: rgba(239,68,68,0.55); color: #fecaca; font-weight: 600; }
-    button.chip { padding: 5px 11px; border-radius: 999px; font-size: 12px; background: #101722; }
-    button.chip.active { background: var(--accent); color: #081019; border-color: var(--accent); font-weight: 700; }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .sec-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-    .sec-title { font-size: 15px; font-weight: 700; }
-    .sec-desc { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.5; }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 14px; }
-    .kpi { background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--accent); border-radius: 10px; padding: 13px 15px; }
-    .kpi.amber { border-top-color: var(--warn); }
-    .kpi.green { border-top-color: var(--ok); }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b111a;
+      --surface: #131b26;
+      --surface-2: #0f1621;
+      --surface-hover: #1a2433;
+      --border: #233042;
+      --border-strong: #334155;
+      --text: #e6edf5;
+      --text-2: #cbd5e1;
+      --muted: #94a3b8;
+      --shadow-sm: 0 1px 2px rgba(0,0,0,.35);
+      --shadow-md: 0 6px 18px rgba(0,0,0,.45);
+      --accent: #38bdf8;
+      --accent-hover: #7dd3fc;
+      --accent-fg: #07111d;
+      --accent-soft: rgba(56,189,248,.14);
+      --accent-border: rgba(56,189,248,.32);
+      --ok: #22c55e;
+      --ok-soft: rgba(34,197,94,.14);
+      --ok-text: #86efac;
+      --ok-border: rgba(34,197,94,.34);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245,158,11,.14);
+      --warn-text: #fcd34d;
+      --warn-border: rgba(245,158,11,.36);
+      --err: #ef4444;
+      --err-soft: rgba(239,68,68,.16);
+      --err-text: #fca5a5;
+      --err-border: rgba(239,68,68,.40);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167,139,250,.16);
+      --purple-text: #ddd6fe;
+      --purple-border: rgba(167,139,250,.36);
+      --gray-soft: rgba(148,163,184,.14);
+      --gray-text: #cbd5e1;
+      --gray-border: rgba(148,163,184,.28);
+      --mind-bg: linear-gradient(135deg,#1c1810 0%,#121a25 100%);
+      --mind-border: #f59e0b;
+      --mind-border-subtle: rgba(245,158,11,.35);
+      --mind-quote-bg: rgba(10,14,20,.65);
+      --mind-quote-text: #fef3c7;
+      --mind-headline: #fcd34d;
+      --mind-grid-bg: rgba(0,0,0,.25);
+      --bar-track: #1e293b;
+      --chart-grid: rgba(148,163,184,.14);
+      --chart-axis: #94a3b8;
+      --tooltip-bg: rgba(15,23,42,.96);
+      --tooltip-text: #f8fafc;
+      --s0: #38bdf8;
+      --s1: #fbbf24;
+      --s2: #4ade80;
+      --s3: #f472b6;
+      --s4: #a78bfa;
+      --s5: #fb7185;
+      --s6: #2dd4bf;
+      --s7: #facc15;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color .18s ease, color .18s ease;
+    }
+
+    /* Sticky Top Navigation Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+      transition: background-color .18s ease, border-color .18s ease;
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 10px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+    .brand-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .ver-pill {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+    }
+    .top-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+    }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .status-badge.acct {
+      color: var(--text);
+      font-weight: 600;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .status-dot.live {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px var(--ok-soft);
+      animation: pulse-dot 1.8s ease-in-out infinite;
+    }
+    .status-dot.ok { background: var(--ok); }
+    .status-dot.warn { background: var(--warn); }
+    .status-dot.err { background: var(--err); }
+    .status-dot.blue { background: var(--accent); }
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: .45; transform: scale(.86); }
+    }
+
+    /* Main Container */
+    .wrap {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 18px 20px 44px;
+    }
+
+    /* Controls & Buttons */
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .row-between {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .spacer { flex: 1 1 auto; }
+    button, .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color .14s ease, border-color .14s ease, color .14s ease, box-shadow .14s ease;
+    }
+    button:hover:not(:disabled), .btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      border-color: var(--muted);
+    }
+    button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    button:disabled {
+      opacity: .5;
+      cursor: not-allowed;
+    }
+    button.sm {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 7px;
+    }
+    button.primary {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: var(--accent);
+      font-weight: 600;
+      box-shadow: var(--shadow-sm);
+    }
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+    button.danger {
+      background: var(--err-soft);
+      color: var(--err-text);
+      border-color: var(--err-border);
+      font-weight: 600;
+    }
+    button.danger:hover:not(:disabled) {
+      background: var(--err);
+      color: #ffffff;
+      border-color: var(--err);
+    }
+    button.ghost-danger {
+      color: var(--err-text);
+      border-color: var(--border);
+    }
+    button.ghost-danger:hover:not(:disabled) {
+      background: var(--err-soft);
+      border-color: var(--err-border);
+      color: var(--err-text);
+    }
+    button.chip {
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+    }
+    button.chip:hover:not(:disabled) {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+    button.chip.active {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    .theme-btn svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    input, select {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 8px 11px;
+      font-size: 13px;
+      font-family: inherit;
+      transition: border-color .14s ease, background-color .14s ease;
+    }
+    input:hover, select:hover { border-color: var(--muted); }
+    input:focus, select:focus { background: var(--surface); border-color: var(--accent); }
+    input::placeholder { color: var(--muted); }
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-2);
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow-sm);
+      transition: background-color .18s ease, border-color .18s ease;
+    }
+    .sec-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .sec-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .muted {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .num { font-variant-numeric: tabular-nums; }
+
+    /* Banners */
+    .banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 11px 14px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-size: 13px;
+      border: 1px solid transparent;
+    }
+    .banner.show { display: flex; }
+    .banner.info { background: var(--accent-soft); border-color: var(--accent-border); color: var(--text); }
+    .banner.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn-text); }
+    .banner.err  { background: var(--err-soft); border-color: var(--err-border); color: var(--err-text); }
+    .banner.ok   { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok-text); }
+    .banner-body { flex: 1 1 240px; line-height: 1.5; }
+    .banner-close {
+      padding: 2px 7px;
+      font-size: 14px;
+      line-height: 1.2;
+      border-radius: 6px;
+      background: transparent;
+      border-color: transparent;
+      color: inherit;
+      opacity: .75;
+    }
+    .banner-close:hover:not(:disabled) { opacity: 1; background: rgba(128,128,128,.12); border-color: transparent; }
+
+    /* Pills */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.45;
+      border: 1px solid transparent;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .pill.blue   { background: var(--accent-soft); color: var(--accent-hover); border-color: var(--accent-border); }
+    .pill.amber  { background: var(--warn-soft); color: var(--warn-text); border-color: var(--warn-border); }
+    .pill.green  { background: var(--ok-soft); color: var(--ok-text); border-color: var(--ok-border); }
+    .pill.purple { background: var(--purple-soft); color: var(--purple-text); border-color: var(--purple-border); }
+    .pill.red    { background: var(--err-soft); color: var(--err-text); border-color: var(--err-border); }
+    .pill.gray   { background: var(--gray-soft); color: var(--gray-text); border-color: var(--gray-border); }
+    .pill-wrap { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+
+    /* Settings Form */
+    .grid-cfg {
+      display: grid;
+      grid-template-columns: minmax(210px, 1.35fr) minmax(200px, 1.2fr) minmax(170px, 1fr) auto;
+      gap: 12px;
+      align-items: end;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .grid-cfg[hidden] { display: none; }
+    @media (max-width: 860px) {
+      .grid-cfg { grid-template-columns: 1fr 1fr; }
+    }
+    @media (max-width: 560px) {
+      .grid-cfg { grid-template-columns: 1fr; }
+    }
+
+    /* Lobby & Civ Picker */
+    .game-status-line {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      color: var(--text-2);
+      margin-top: 5px;
+    }
+    .picker-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .civ-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .civ-opt {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 11px 13px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-2);
+      cursor: pointer;
+      user-select: none;
+      transition: border-color .14s ease, background-color .14s ease, box-shadow .14s ease;
+    }
+    .civ-opt:hover:not(.human) {
+      border-color: var(--accent-border);
+      background: var(--surface);
+    }
+    .civ-opt.selected {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: var(--shadow-sm);
+    }
+    .civ-opt.human {
+      opacity: .72;
+      cursor: not-allowed;
+      background: var(--surface-2);
+      border-style: dashed;
+    }
+    .civ-opt input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      margin: 2px 0 0;
+      padding: 0;
+      accent-color: var(--accent);
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .civ-opt.human input[type="checkbox"] { cursor: not-allowed; }
+    .civ-opt-body { flex: 1 1 auto; min-width: 0; }
+    .civ-opt-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .civ-opt-meta {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Live Match Header */
+    .live-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .live-title-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+    .live-title {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    /* KPI Strip */
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    @media (max-width: 880px) {
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 480px) {
+      .kpis { grid-template-columns: 1fr; }
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 3px solid var(--accent);
+      border-radius: 10px;
+      padding: 13px 15px;
+      box-shadow: var(--shadow-sm);
+    }
+    .kpi.green  { border-top-color: var(--ok); }
+    .kpi.amber  { border-top-color: var(--warn); }
     .kpi.purple { border-top-color: var(--purple); }
-    .kpi .k-lbl { font-size: 12px; color: var(--muted); }
-    .kpi .k-val { font-size: 22px; font-weight: 700; margin: 4px 0 2px; }
-    .kpi .k-sub { font-size: 12px; color: var(--muted); }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-    th { color: var(--muted); font-weight: 500; }
-    .bar-bg { width: 100%; max-width: 120px; height: 6px; border-radius: 999px; background: #0c121a; overflow: hidden; margin-top: 4px; border: 1px solid rgba(255,255,255,0.06); }
+    .kpi .k-lbl { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .kpi .k-val { font-size: 21px; font-weight: 700; margin: 4px 0 2px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+    .kpi .k-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+    /* Trend Chart */
+    .chart-shell { position: relative; width: 100%; }
+    .chart-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      margin-bottom: 10px;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-2);
+    }
+    .legend-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .chart-stage { position: relative; width: 100%; }
+    .trend-svg {
+      width: 100%;
+      height: auto;
+      max-height: 300px;
+      display: block;
+      overflow: visible;
+    }
+    .chart-tooltip {
+      position: absolute;
+      top: 8px;
+      left: 0;
+      pointer-events: none;
+      opacity: 0;
+      min-width: 175px;
+      max-width: 240px;
+      padding: 9px 11px;
+      border-radius: 9px;
+      background: var(--tooltip-bg);
+      color: var(--tooltip-text);
+      border: 1px solid rgba(255,255,255,.12);
+      box-shadow: var(--shadow-md);
+      font-size: 12px;
+      z-index: 10;
+      transition: opacity .1s ease;
+    }
+    .chart-tooltip.show { opacity: 1; }
+    .tt-head {
+      font-weight: 700;
+      margin-bottom: 6px;
+      padding-bottom: 5px;
+      border-bottom: 1px solid rgba(255,255,255,.15);
+      font-variant-numeric: tabular-nums;
+    }
+    .tt-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 2px 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .tt-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .bar-fallback-row { margin-bottom: 10px; }
+    .bar-fallback-row:last-child { margin-bottom: 0; }
+    .bar-fallback-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 13px;
+      margin-bottom: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .bar-fallback-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--bar-track);
+      overflow: hidden;
+    }
+    .bar-fallback-fill {
+      height: 100%;
+      border-radius: 999px;
+      min-width: 4px;
+      transition: width .25s ease;
+    }
+
+    /* Comparison Table */
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 620px; }
+    th, td {
+      text-align: left;
+      padding: 10px 9px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-2);
+      white-space: nowrap;
+    }
+    th:first-child { border-radius: 7px 0 0 7px; }
+    th:last-child { border-radius: 0 7px 7px 0; }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: var(--surface-hover); }
+    .bar-bg {
+      width: 100%;
+      max-width: 112px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bar-track);
+      overflow: hidden;
+      margin-top: 4px;
+    }
     .bar-fill { height: 100%; border-radius: 999px; }
-    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; margin: 2px 4px 2px 0; border: 1px solid transparent; }
-    .pill.blue { background: rgba(56,189,248,0.14); color: #7dd3fc; border-color: rgba(56,189,248,0.3); }
-    .pill.amber { background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.35); }
-    .pill.green { background: rgba(34,197,94,0.14); color: #86efac; border-color: rgba(34,197,94,0.32); }
-    .pill.purple { background: rgba(167,139,250,0.16); color: #ddd6fe; border-color: rgba(167,139,250,0.35); }
-    .pill.red { background: rgba(239,68,68,0.15); color: #fecaca; border-color: rgba(239,68,68,0.35); }
-    .pill.gray { background: rgba(148,163,184,0.14); color: #cbd5e1; border-color: rgba(148,163,184,0.25); }
-    .muted { color: var(--muted); font-size: 12px; }
-    .banner { padding: 12px 14px; border-radius: 10px; margin-bottom: 12px; display: none; font-size: 13px; }
-    .civ-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 10px; margin-top: 12px; }
-    .civ-opt { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; cursor: pointer; background: var(--card2); }
-    .civ-opt.human { opacity: 0.55; cursor: not-allowed; }
-    .civ-opt input { margin-top: 3px; }
-    .grid-cfg { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; align-items: end; }
-    label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
-    .mind-card { background: linear-gradient(135deg, #1a1712 0%, #111822 100%); border: 1px solid rgba(245,158,11,0.38); border-left: 4px solid var(--warn); border-radius: 10px; padding: 13px 14px; margin-bottom: 11px; }
-    .mind-quote { margin: 8px 0; padding: 9px 12px; background: rgba(10,14,20,0.72); border-left: 3px solid var(--warn); border-radius: 0 7px 7px 0; font-size: 13.5px; line-height: 1.65; color: #fef3c7; }
-    .mind-details { margin-top: 8px; font-size: 12px; color: var(--muted); }
-    .mind-details summary { cursor: pointer; color: #fcd34d; user-select: none; }
-    .mind-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; padding: 8px; background: rgba(0,0,0,0.25); border-radius: 8px; }
-    .wave-card { background: var(--card2); border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 10px; padding: 11px 13px; margin-bottom: 9px; }
-    .step-list { list-style: none; margin: 7px 0 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
-    .step-row { display: flex; gap: 8px; align-items: baseline; font-size: 13px; line-height: 1.5; }
-    .dist-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: #0c121a; margin: 8px 0; border: 1px solid var(--border); }
-    .chart-wrap { width: 100%; overflow-x: auto; }
+    .yield-pair { display: flex; flex-wrap: wrap; gap: 4px 10px; font-variant-numeric: tabular-nums; }
+
+    /* Civ Filter Bar for Live Dual-System */
+    .civ-filter-bar {
+      display: none;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-bottom: 14px;
+    }
+    .civ-filter-bar.show { display: flex; }
+
+    /* System 2 Leader Mind Cards */
+    .scroll-box {
+      max-height: 460px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .scroll-box.tall { max-height: 520px; }
+    .mind-card {
+      background: var(--mind-bg);
+      border: 1px solid var(--mind-border-subtle);
+      border-left: 4px solid var(--mind-border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+    .mind-card:last-child { margin-bottom: 0; }
+    .mind-headline {
+      color: var(--mind-headline);
+      font-weight: 600;
+    }
+    .mind-quote {
+      margin: 10px 0;
+      padding: 11px 14px;
+      background: var(--mind-quote-bg);
+      border: 1px solid var(--mind-border-subtle);
+      border-left: 3px solid var(--mind-border);
+      border-radius: 0 8px 8px 0;
+      font-size: 14px;
+      line-height: 1.72;
+      color: var(--mind-quote-text);
+    }
+    .mind-details {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: var(--text-2);
+    }
+    .mind-details summary {
+      cursor: pointer;
+      color: var(--mind-headline);
+      font-weight: 600;
+      user-select: none;
+      padding: 2px 0;
+    }
+    .mind-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 9px 14px;
+      margin-top: 8px;
+      padding: 11px 12px;
+      background: var(--mind-grid-bg);
+      border: 1px solid var(--mind-border-subtle);
+      border-radius: 8px;
+      line-height: 1.55;
+    }
+    .mind-grid-item strong { color: var(--text); }
+
+    /* System 1 Tactical Stream */
+    .dist-wrap { margin-bottom: 12px; }
+    .dist-bar {
+      display: flex;
+      height: 10px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bar-track);
+      margin: 6px 0 8px;
+    }
+    .dist-seg { height: 100%; min-width: 2px; }
+    .dist-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+    }
+    .dist-leg-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      color: var(--text-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .dist-swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+    .wave-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 11px 14px;
+      margin-bottom: 9px;
+    }
+    .wave-card:last-child { margin-bottom: 0; }
+    .step-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .step-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      align-items: baseline;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-2);
+    }
+    .step-detail {
+      flex: 1 1 220px;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .more-row {
+      text-align: center;
+      margin-top: 10px;
+    }
+
+    /* Empty States */
+    .empty-box {
+      padding: 18px 14px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px dashed var(--border-strong);
+      border-radius: 9px;
+    }
+
+    /* Modal Dialog */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(15,23,42,.52);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-backdrop.show { display: flex; }
+    .modal-card {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: var(--shadow-md);
+    }
+    .modal-title { font-size: 16px; font-weight: 700; margin-bottom: 8px; }
+    .modal-desc { font-size: 13px; color: var(--text-2); line-height: 1.6; margin-bottom: 16px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    /* Shutdown screen */
+    .shutdown-card {
+      max-width: 520px;
+      margin: 64px auto;
+      text-align: center;
+      padding: 28px 24px;
+    }
+
+    @media (max-width: 640px) {
+      .topbar-inner { padding: 10px 12px; }
+      .wrap { padding: 12px 12px 32px; }
+      .card { padding: 14px; }
+      .top-actions { width: 100%; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="hdr">
-      <div class="title">
-        <span>h2o的文明6外接AI（客户端）</span>
-        <span id="app-ver" class="ver">v0.2.2</span>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+        </span>
+        <span class="brand-title">h2o 文明6外接AI</span>
+        <span id="app-ver" class="ver-pill">v0.2.3</span>
       </div>
-      <div class="badges">
-        <span class="badge" id="badge-acct">尚未填入邀请码</span>
-        <span class="badge" id="badge-status">等待就绪</span>
-        <span class="badge" id="badge-spend">本局算力花费 $0.0000</span>
-        <button onclick="openPortal()" style="padding:5px 11px;font-size:12px;">打开网页版完整战报（含历史对局）↗</button>
-        <button onclick="checkUpdate()" style="padding:5px 11px;font-size:12px;">检查客户端更新</button>
-        <button onclick="shutdownApp()" style="padding:5px 11px;font-size:12px;">安全退出客户端</button>
+      <div class="top-actions">
+        <span class="status-badge" id="badge-status-wrap">
+          <span id="status-dot" class="status-dot"></span>
+          <span id="badge-status">等待连接</span>
+        </span>
+        <span class="status-badge acct" id="badge-acct">未填邀请码</span>
+        <button id="btn-theme" class="sm theme-btn" data-action="toggle-theme" type="button" title="切换浅色或深色主题" aria-label="切换浅色或深色主题"></button>
+        <button id="btn-portal" class="sm" data-action="open-portal" type="button" title="免密打开网页版完整战报（含历史对局）">网页战报 ↗</button>
+        <button id="btn-update" class="sm" data-action="check-update" type="button">检查更新</button>
+        <button id="btn-shutdown" class="sm ghost-danger" data-action="shutdown" type="button">安全退出</button>
       </div>
     </div>
+  </header>
 
-    <div id="ann-banner" class="banner" style="background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.4);"></div>
-    <div id="upd-banner" class="banner" style="background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.5);"></div>
-    <div id="err-banner" class="banner" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.55);color:#fecaca;"></div>
-    <div id="victory-banner" class="banner" style="background:rgba(34,197,94,0.12);border:1px solid rgba(34,197,94,0.4);"></div>
+  <main class="wrap">
+    <div id="ann-banner" class="banner info" role="status"></div>
+    <div id="upd-banner" class="banner warn" role="status"></div>
+    <div id="toast-banner" class="banner ok" role="status"></div>
+    <div id="err-banner" class="banner err" role="alert"></div>
+    <div id="victory-banner" class="banner ok" role="status"></div>
 
-    <div class="card" id="settings-card">
-      <div class="row" style="justify-content:space-between;">
-        <div>
-          <strong>账号与云端连接设置</strong>
-          <span id="cfg-summary" class="muted" style="margin-left:8px;"></span>
-          <div class="sec-desc">填入管理员发给你的邀请码即可连接云端外部大脑，并在网页端战报中心同步保存你的历史对局。</div>
+    <!-- Onboarding & Connection Settings -->
+    <section class="card" id="settings-card">
+      <div class="row-between">
+        <div class="row">
+          <strong class="sec-title">账号与云端连接</strong>
+          <span id="cfg-status-pill" class="pill amber">待配置</span>
+          <span id="cfg-summary" class="muted num"></span>
         </div>
-        <button id="toggle-cfg-btn" onclick="toggleSettings()" style="padding:5px 10px;font-size:12px;">展开 / 修改</button>
+        <button id="toggle-cfg-btn" class="sm" data-action="toggle-settings" type="button">收起</button>
       </div>
-      <div id="settings-form" style="margin-top:12px;">
-        <div class="grid-cfg">
-          <label class="field">接入邀请码（向管理员领取）
-            <input id="inp-token" type="password" placeholder="粘贴你的邀请码（例如 civ6_...）" />
-          </label>
-          <label class="field">云端服务器地址（默认已填好，通常无需修改）
-            <input id="inp-server" placeholder="https://civ6.wangyufeng.org" />
-          </label>
-          <label class="field">人类玩家地图视野设置
-            <select id="inp-map">
-              <option value="fog">保持正常战争迷雾（推荐，原汁原味）</option>
-              <option value="terrain">开局揭示全图地形轮廓</option>
-              <option value="live">全图实时透明视野（观战专用）</option>
-            </select>
-          </label>
-          <div>
-            <button class="primary" onclick="saveSettings()" style="width:100%;">验证邀请码并保存设置</button>
+      <form id="settings-form" class="grid-cfg" novalidate>
+        <label class="field">接入邀请码
+          <input id="inp-token" type="password" autocomplete="off" placeholder="粘贴管理员提供的邀请码（例如 civ6_...）" />
+        </label>
+        <label class="field">云端服务器地址
+          <input id="inp-server" type="url" placeholder="https://civ6.wangyufeng.org" />
+        </label>
+        <label class="field">地图视野模式
+          <select id="inp-map">
+            <option value="fog">正常战争迷雾（推荐）</option>
+            <option value="terrain">揭示全图地形轮廓</option>
+            <option value="live">全图实时视野（观战）</option>
+          </select>
+        </label>
+        <div>
+          <button id="btn-save-settings" class="primary" type="submit" style="width:100%;">验证并保存</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Game Setup & Civ Picker -->
+    <section class="card" id="lobby-card">
+      <div class="row-between">
+        <div>
+          <strong class="sec-title">选择外部 AI 托管文明</strong>
+          <div class="game-status-line">
+            <span id="game-dot" class="status-dot"></span>
+            <span id="game-state-txt">正在检测《文明 6》（DX11）运行状态...</span>
           </div>
         </div>
-      </div>
-    </div>
-
-    <div class="card" id="lobby-card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <strong>选择本局交给外部 AI 托管的电脑文明</strong>
-          <div id="game-state-txt" class="muted" style="margin-top:4px;">正在检测《文明 6》（DX11 版本）运行状态...</div>
-        </div>
         <div class="row">
-          <button id="btn-launch" onclick="launchGame()">一键启动《文明 6》（支持外接托管）</button>
-          <button onclick="refreshGame()">重新读取游戏内文明</button>
+          <button id="btn-launch" class="primary" data-action="launch-game" type="button" style="display:none;">一键启动《文明 6》</button>
+          <button id="btn-refresh-game" data-action="refresh-game" type="button">刷新游戏文明</button>
         </div>
       </div>
 
       <div id="civ-picker-wrap" style="display:none;">
-        <div class="sec-desc">只接管你打勾的电脑对手；你自己所在文明的控制权与游戏进度完全保留。</div>
-        <div class="row" style="margin-top:10px;">
-          <button onclick="pickPreset('top1')">只选当前分数最高的电脑</button>
-          <button onclick="pickPreset('all')">全选所有电脑文明</button>
-          <button onclick="pickPreset('none')">清空所有勾选</button>
-          <span style="flex:1;"></span>
-          <button class="primary" id="btn-start" onclick="startSession()">开始外部 AI 托管对局</button>
+        <div class="picker-bar">
+          <div class="row">
+            <button class="chip" data-preset="top1" type="button">仅选分数最高</button>
+            <button class="chip" data-preset="all" type="button">全选电脑文明</button>
+            <button class="chip" data-preset="none" type="button">清空选择</button>
+            <span id="sel-count" class="pill blue">已选 0 个文明</span>
+          </div>
+          <div class="row">
+            <span id="start-hint" class="muted"></span>
+            <button id="btn-start" class="primary" data-action="start-session" type="button">开始外部 AI 托管</button>
+          </div>
         </div>
         <div id="civ-grid" class="civ-grid"></div>
       </div>
-    </div>
+    </section>
 
+    <!-- Live Match Cockpit -->
     <div id="live-area" style="display:none;">
-      <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-        <div>
-          <strong id="meta-world" style="font-size:16px;">正在对局中</strong>
-          <div class="sec-desc">外部大脑已分为两层协同运作：「系统一」负责每回合内毫秒级快思考高频微操，「系统二」每隔数回合推演长远大局并生成领袖自白。</div>
+      <section class="card">
+        <div class="live-head">
+          <div class="live-title-row">
+            <span id="live-dot" class="status-dot live"></span>
+            <strong id="meta-world" class="live-title">外部 AI 托管对局</strong>
+            <span id="meta-status-pill" class="pill blue">对局中</span>
+          </div>
+          <button id="btn-stop" class="danger" data-action="stop-session" type="button">停止托管（交还原版 AI）</button>
         </div>
-        <button class="danger" onclick="stopSession()">停止外部托管（平滑交还原版 AI）</button>
-      </div>
+      </section>
 
-      <div class="kpis">
-        <div class="kpi"><div class="k-lbl">当前回合与状态</div><div id="kpi-turn" class="k-val">-</div><div id="kpi-status" class="k-sub">-</div></div>
-        <div class="kpi green"><div class="k-lbl">系统一 · 即时微操节奏</div><div id="kpi-s1" class="k-val">-</div><div id="kpi-s1-sub" class="k-sub">-</div></div>
-        <div class="kpi amber"><div class="k-lbl">系统二 · 长远战略密档</div><div id="kpi-s2" class="k-val">-</div><div class="k-sub">定期深度局势推演与外交算计</div></div>
-        <div class="kpi purple"><div class="k-lbl">本局云端算力花费</div><div id="kpi-cost" class="k-val">$0.0000</div><div id="kpi-cost-sub" class="k-sub">-</div></div>
-      </div>
+      <section class="kpis" aria-label="对局关键指标">
+        <div class="kpi">
+          <div class="k-lbl">当前回合</div>
+          <div id="kpi-turn" class="k-val">-</div>
+          <div id="kpi-status" class="k-sub">-</div>
+        </div>
+        <div class="kpi green">
+          <div class="k-lbl">系统一 · 即时微操</div>
+          <div id="kpi-s1" class="k-val">-</div>
+          <div id="kpi-s1-sub" class="k-sub">-</div>
+        </div>
+        <div class="kpi amber">
+          <div class="k-lbl">系统二 · 战略推演</div>
+          <div id="kpi-s2" class="k-val">-</div>
+          <div id="kpi-s2-sub" class="k-sub">长远大局推演与领袖自白</div>
+        </div>
+        <div class="kpi purple">
+          <div class="k-lbl">本局算力花费</div>
+          <div id="kpi-cost" class="k-val">$0.0000</div>
+          <div id="kpi-cost-sub" class="k-sub">-</div>
+        </div>
+      </section>
 
-      <div class="card">
+      <section class="card">
         <div class="sec-head">
-          <div>
-            <div class="sec-title">各文明国力演变趋势图</div>
-            <div class="sec-desc">随着回合推进自动描绘各国势力的强弱起伏，可点击右侧按钮切换查看不同维度。</div>
-          </div>
-          <div class="row" id="chart-tabs">
-            <button class="chip active" data-metric="score" onclick="setMetric('score')">综合总分</button>
-            <button class="chip" data-metric="science" onclick="setMetric('science')">每回合科研产出</button>
-            <button class="chip" data-metric="culture" onclick="setMetric('culture')">每回合文化产出</button>
-            <button class="chip" data-metric="military" onclick="setMetric('military')">军事实力</button>
+          <div class="sec-title">各文明国力演变趋势</div>
+          <div class="row" id="chart-tabs" role="tablist" aria-label="趋势维度切换">
+            <button class="chip active" data-metric="score" type="button" role="tab" aria-selected="true">综合总分</button>
+            <button class="chip" data-metric="science" type="button" role="tab" aria-selected="false">科研产出</button>
+            <button class="chip" data-metric="culture" type="button" role="tab" aria-selected="false">文化产出</button>
+            <button class="chip" data-metric="military" type="button" role="tab" aria-selected="false">军事实力</button>
           </div>
         </div>
-        <div id="trend-chart" class="chart-wrap"></div>
-      </div>
+        <div id="trend-chart" class="chart-shell"></div>
+      </section>
 
-      <div class="card" style="overflow-x:auto;">
+      <section class="card">
         <div class="sec-head">
-          <div>
-            <div class="sec-title">各文明当前局势对比表</div>
-            <div class="sec-desc">进度条对比当场综合总分与军力占比；不同颜色的标签代表各自正在冲刺的胜利方向进度。</div>
-          </div>
+          <div class="sec-title">各文明当前局势对比</div>
         </div>
-        <table>
-          <thead><tr><th>文明与领袖</th><th>当前操盘方</th><th>综合总分</th><th>每回合科研 / 文化</th><th>军事实力</th><th>各类胜利冲刺进度</th></tr></thead>
-          <tbody id="civ-tbody"></tbody>
-        </table>
-      </div>
-
-      <div class="card">
-        <div class="sec-head">
-          <div>
-            <div class="sec-title">系统二 · AI 领袖长远战略与心路密档</div>
-            <div class="sec-desc">由深思熟虑的长远大脑定期生成：记录 AI 领袖此刻最真实的胜负算计、国库留钱原因与准备攻打谁（如担心被提前剧透可点击折叠）。</div>
-          </div>
-          <button id="toggle-plans-btn" onclick="toggleLivePlans()" style="padding:5px 11px;font-size:12px;">隐藏 AI 战略心路（防剧透）</button>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>文明与领袖</th>
+                <th>操盘方</th>
+                <th>综合总分</th>
+                <th>每回合科研 / 文化</th>
+                <th>军事实力</th>
+                <th>胜利冲刺进度</th>
+              </tr>
+            </thead>
+            <tbody id="civ-tbody"></tbody>
+          </table>
         </div>
-        <div id="plans-list" style="max-height:420px;overflow-y:auto;"></div>
-      </div>
+      </section>
 
-      <div class="card">
+      <div id="live-civ-filters" class="civ-filter-bar" aria-label="按托管文明筛选"></div>
+
+      <section class="card">
         <div class="sec-head">
-          <div>
-            <div class="sec-title">系统一 · 即时高频战术决策流</div>
-            <div class="sec-desc">展示外部 AI 在每个回合内分波扫盘决策的速度、同时权衡的事项数，以及实际落地生效的每一笔操作。</div>
+          <div class="sec-title">
+            <span>系统二 · AI 领袖战略与心路密档</span>
+            <span id="plans-count" class="pill amber">0 份</span>
           </div>
+          <button id="toggle-plans-btn" class="sm" data-action="toggle-plans" type="button">隐藏防剧透</button>
+        </div>
+        <div id="plans-list" class="scroll-box"></div>
+      </section>
+
+      <section class="card">
+        <div class="sec-head">
+          <div class="sec-title">
+            <span>系统一 · 即时高频战术决策流</span>
+            <span id="events-count" class="pill blue">0 波</span>
+          </div>
+          <span id="events-cadence" class="pill green" style="display:none;"></span>
         </div>
         <div id="s1-dist"></div>
-        <div id="events-list" style="max-height:480px;overflow-y:auto;margin-top:8px;"></div>
+        <div id="events-list" class="scroll-box tall"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Safe Exit Confirmation Modal (when match is live) -->
+  <div id="exit-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="exit-modal-title">
+    <div class="modal-card">
+      <div id="exit-modal-title" class="modal-title">确认安全退出客户端？</div>
+      <div class="modal-desc">当前正在进行外部 AI 托管对局。退出后会先将电脑文明平滑交还原版 AI 接续，再关闭本地控制台，你的游戏存档不会受到影响。</div>
+      <div class="modal-actions">
+        <button id="btn-cancel-exit" data-action="cancel-exit" type="button">继续托管</button>
+        <button id="btn-confirm-exit" class="danger" data-action="confirm-exit" type="button">确认安全退出</button>
       </div>
     </div>
   </div>
 
-  <script>
-    let cfgOpen = null;
-    let plansOpen = true;
-    let selectedIds = new Set();
-    let latestState = null;
-    let chartMetric = 'score';
+  <script nonce="__CSP_NONCE__">
+  (function () {
+    'use strict';
 
-    const PALETTE = ['#38bdf8', '#f59e0b', '#22c55e', '#f472b6', '#a78bfa', '#fb7185', '#2dd4bf', '#facc15'];
+    const $ = id => document.getElementById(id);
+    const csrfMeta = document.querySelector('meta[name="civ6-csrf"]');
+    const LOCAL_CSRF = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
+
+    const SERIES_VARS = [
+      'var(--s0)', 'var(--s1)', 'var(--s2)', 'var(--s3)',
+      'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)',
+    ];
     const CAT_META = {
-      research: { label: '科研突破', color: '#38bdf8', cls: 'blue' },
-      civic:    { label: '市政人文', color: '#a78bfa', cls: 'purple' },
-      build:    { label: '城市建设', color: '#f59e0b', cls: 'amber' },
-      military: { label: '军事征伐', color: '#ef4444', cls: 'red' },
-      economy:  { label: '经济开发', color: '#22c55e', cls: 'green' },
-      diplomacy:{ label: '外交博弈', color: '#2dd4bf', cls: 'blue' },
-      govern:   { label: '内政治理', color: '#94a3b8', cls: 'gray' },
-      turn_end: { label: '结束回合', color: '#64748b', cls: 'gray' },
+      research:  { label: '科研突破', color: 'var(--s0)',    cls: 'blue' },
+      civic:     { label: '市政人文', color: 'var(--s4)',    cls: 'purple' },
+      build:     { label: '城市建设', color: 'var(--s1)',    cls: 'amber' },
+      military:  { label: '军事征伐', color: 'var(--s5)',    cls: 'red' },
+      economy:   { label: '经济开发', color: 'var(--s2)',    cls: 'green' },
+      diplomacy: { label: '外交博弈', color: 'var(--s6)',    cls: 'blue' },
+      govern:    { label: '内政治理', color: 'var(--muted)', cls: 'gray' },
+      turn_end:  { label: '结束回合', color: 'var(--border-strong)', cls: 'gray' },
     };
-    const WAR_ZH = { DENOUNCE_AND_STAGE: '已谴责并集结部队', READY_TO_STRIKE: '兵临城下准备突袭', ACTIVE_WAR: '正在全面交战' };
-    const METRIC_ZH = { score: '综合总分', science: '每回合科研产出', culture: '每回合文化产出', military: '军事实力' };
+    const WAR_ZH = {
+      DENOUNCE_AND_STAGE: '已谴责并集结部队',
+      READY_TO_STRIKE: '兵临城下准备突袭',
+      ACTIVE_WAR: '正在全面交战',
+    };
+    const METRIC_ZH = {
+      score: '综合总分',
+      science: '每回合科研产出',
+      culture: '每回合文化产出',
+      military: '军事实力',
+    };
+
+    const SUN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>';
+    const MOON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>';
+
+    // UI State
+    let latestState = null;
+    let lastEtag = '';
+    let lastRev = null;
+    let lastFallbackSig = '';
+    let pollTimer = null;
+    let pollInFlight = false;
+    let isShuttingDown = false;
+
+    let cfgOpen = null;
+    let settingsHydrated = false;
+    const dirtyFields = { server: false, map: false };
+
+    let hasInitializedSelection = false;
+    let lastLobbySig = '';
+    const selectedIds = new Set();
+
+    let chartMetric = 'score';
+    let plansOpen = true;
+    let liveCivFilter = null;
+    let visibleEventLimit = 60;
+    const openPlanKeys = new Set();
+
+    let dismissedFatalError = '';
+    let toastTimer = null;
+
+    // Render Memo Signatures (prevent unnecessary DOM mutations)
+    let sigCivGrid = '';
+    let sigChart = '';
+    let sigTable = '';
+    let sigPlans = '';
+    let sigEvents = '';
+    let sigDist = '';
+    let sigCivFilters = '';
+    let chartCtx = null;
 
     function esc(s) {
-      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
+
     function fmtVictoryPath(v) {
       const raw = String(v || '').trim();
       if (!raw) return '';
@@ -257,381 +1211,1190 @@
       }
       return raw;
     }
+
+    function victoryPillCls(txt) {
+      const s = String(txt || '');
+      if (s.includes('航天') || s.includes('宇航')) return 'blue';
+      if (s.includes('游客')) return 'purple';
+      if (s.includes('外交')) return 'green';
+      if (s.includes('宗教')) return 'amber';
+      return 'gray';
+    }
+
+    function stepStatusCls(status, statusZh) {
+      const s = String(status || '').toLowerCase();
+      const z = String(statusZh || '');
+      if (s === 'failed' || s === 'error' || s === 'rejected' || /失败|错误|拒绝|异常/.test(z)) return 'red';
+      if (s === 'skipped' || s === 'noop' || /跳过|无需|忽略/.test(z)) return 'gray';
+      if (s === 'warn' || s === 'warning' || s === 'deferred' || s === 'pending' || /延迟|待|重试|警告/.test(z)) return 'amber';
+      if (s === 'verified' || s === 'ok' || s === 'executed' || s === 'done' || s === '' || /生效|成功|完成|已处理|已验证/.test(z)) return 'green';
+      return 'gray';
+    }
+
+    function normalizeRole(roleZh) {
+      if (roleZh === '真人' || roleZh === '玩家自己') return { text: '玩家自己', cls: 'green' };
+      if (roleZh === '外部 AI') return { text: '外部 AI', cls: 'blue' };
+      return { text: roleZh || '原版 AI', cls: 'gray' };
+    }
+
+    // Theme Management (Light default + Dark toggle, persisted in localStorage)
+    function currentTheme() {
+      return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    }
+
+    function syncThemeButton() {
+      const btn = $('btn-theme');
+      if (!btn) return;
+      const isDark = currentTheme() === 'dark';
+      btn.innerHTML = isDark ? (SUN_SVG + '<span>浅色</span>') : (MOON_SVG + '<span>深色</span>');
+      btn.setAttribute('aria-pressed', isDark ? 'true' : 'false');
+    }
+
+    function setTheme(next) {
+      if (next === 'dark') {
+        document.documentElement.dataset.theme = 'dark';
+      } else {
+        delete document.documentElement.dataset.theme;
+      }
+      try { localStorage.setItem('civ6_theme', next === 'dark' ? 'dark' : 'light'); } catch (_) {}
+      syncThemeButton();
+    }
+
+    // Banners & Feedback
     function showErr(msg) {
-      const el = document.getElementById('err-banner');
-      if (msg) { el.style.display = 'block'; el.textContent = msg; }
-      else { el.style.display = 'none'; }
+      const el = $('err-banner');
+      if (!msg) {
+        el.classList.remove('show');
+        el.innerHTML = '';
+        return;
+      }
+      el.innerHTML = `<span class="banner-body">${esc(msg)}</span><button class="banner-close" data-action="dismiss-error" type="button" aria-label="关闭错误提示">×</button>`;
+      el.classList.add('show');
     }
-    function toggleSettings(force) {
-      cfgOpen = typeof force === 'boolean' ? force : !cfgOpen;
-      document.getElementById('settings-form').style.display = cfgOpen ? 'block' : 'none';
+
+    function showToast(msg, durationMs = 3600) {
+      const el = $('toast-banner');
+      if (toastTimer) { clearTimeout(toastTimer); toastTimer = null; }
+      if (!msg) {
+        el.classList.remove('show');
+        el.innerHTML = '';
+        return;
+      }
+      el.innerHTML = `<span class="banner-body">${esc(msg)}</span><button class="banner-close" data-action="dismiss-toast" type="button" aria-label="关闭提示">×</button>`;
+      el.classList.add('show');
+      if (durationMs > 0) {
+        toastTimer = setTimeout(() => {
+          el.classList.remove('show');
+          toastTimer = null;
+        }, durationMs);
+      }
     }
-    function toggleLivePlans() {
-      plansOpen = !plansOpen;
-      document.getElementById('plans-list').style.display = plansOpen ? 'block' : 'none';
-      document.getElementById('toggle-plans-btn').textContent = plansOpen ? '隐藏 AI 战略心路（防剧透）' : '展开 AI 战略心路';
+
+    // Busy Button Helper
+    async function withBusy(btn, busyText, fn) {
+      if (!btn) return fn();
+      const origHtml = btn.innerHTML;
+      const origDisabled = btn.disabled;
+      btn.disabled = true;
+      btn.textContent = busyText;
+      try {
+        return await fn();
+      } finally {
+        if (document.body.contains(btn)) {
+          btn.innerHTML = origHtml;
+          btn.disabled = origDisabled;
+        }
+      }
     }
-    function setMetric(m) {
-      chartMetric = m;
-      document.querySelectorAll('#chart-tabs button').forEach(b => b.classList.toggle('active', b.dataset.metric === m));
-      if (latestState) renderTrendChart(latestState);
-    }
-    async function postApi(url, body={}) {
+
+    // API Helpers (strict CSRF + JSON headers)
+    async function postApi(url, body = {}) {
       showErr('');
-      const res = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+      const res = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Civ6-CSRF': LOCAL_CSRF,
+        },
+        body: JSON.stringify(body),
+      });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
+      if (!res.ok || data.ok === false) {
+        throw new Error(data.error || ('请求失败（HTTP ' + res.status + '）'));
+      }
       return data;
     }
-    async function openPortal() {
-      try { await postApi('/api/portal/open'); }
-      catch (e) { showErr(e.message); }
+
+    // Settings Visibility & Actions
+    function syncSettingsVisibility() {
+      const form = $('settings-form');
+      const btn = $('toggle-cfg-btn');
+      form.hidden = !cfgOpen;
+      btn.textContent = cfgOpen ? '收起' : '修改设置';
     }
-    async function saveSettings() {
+
+    async function handleSaveSettings(evt) {
+      evt.preventDefault();
+      const btn = $('btn-save-settings');
+      const tokenVal = $('inp-token').value.trim();
+      const serverUrl = $('inp-server').value.trim();
+      const mapMode = $('inp-map').value;
+      const payload = {
+        server_url: serverUrl,
+        map_mode: mapMode,
+        remember_token: true,
+      };
+      if (tokenVal || !(latestState && latestState.token_configured)) {
+        payload.token = tokenVal;
+      }
       try {
-        const token = document.getElementById('inp-token').value.trim();
-        const server_url = document.getElementById('inp-server').value.trim();
-        const map_mode = document.getElementById('inp-map').value;
-        await postApi('/api/settings', { token, server_url, map_mode, remember_token: true });
+        await withBusy(btn, '验证中...', async () => {
+          await postApi('/api/settings', payload);
+        });
+        $('inp-token').value = '';
+        dirtyFields.server = false;
+        dirtyFields.map = false;
         cfgOpen = false;
-        await refresh();
-      } catch (e) { showErr(e.message); }
+        syncSettingsVisibility();
+        showToast('连接配置验证通过，已保存设置。');
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      }
     }
-    async function launchGame() {
-      try { await postApi('/api/game/launch'); await refresh(); }
-      catch (e) { showErr(e.message); }
-    }
-    async function refreshGame() {
-      try { await postApi('/api/game/refresh'); await refresh(); }
-      catch (e) { showErr(e.message); }
-    }
-    async function checkUpdate() {
+
+    async function handleOpenPortal(btn) {
       try {
-        const res = await postApi('/api/update/check');
+        await withBusy(btn, '打开中...', async () => {
+          await postApi('/api/portal/open');
+        });
+        showToast('已在浏览器中免密打开网页战报中心。');
+      } catch (e) {
+        showErr(e.message);
+      }
+    }
+
+    async function handleCheckUpdate(btn) {
+      try {
+        const res = await withBusy(btn, '检查中...', async () => postApi('/api/update/check'));
         if (res.update && !res.update.available) {
-          const b = document.getElementById('upd-banner');
-          b.style.display = 'block';
-          b.textContent = `当前客户端 v${res.update.current_version} 已经是最新版本，无需升级。`;
+          showToast(`当前客户端 v${res.update.current_version} 已是最新版本。`);
+        } else if (res.update && res.update.available) {
+          showToast(`发现新版本 v${res.update.latest_version}，可点击上方横幅一键升级。`, 5000);
         }
-        await refresh();
-      } catch (e) { showErr(e.message); }
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      }
     }
-    async function applyUpdate() {
+
+    async function handleApplyUpdate(btn) {
       try {
-        document.getElementById('upd-banner').textContent = '正在下载新版本并校验密码学签名，完成后会自动重启客户端...';
-        await postApi('/api/update/apply');
-      } catch (e) { showErr(e.message); }
+        await withBusy(btn, '下载更新中...', async () => {
+          showToast('正在下载新版本并校验签名，完成后将自动重启客户端...', 0);
+          await postApi('/api/update/apply');
+        });
+      } catch (e) {
+        showToast('');
+        showErr(e.message);
+      }
     }
-    async function startSession() {
+
+    async function handleLaunchGame(btn) {
       try {
-        const ids = Array.from(selectedIds);
-        await postApi('/api/session/start', { players: ids });
-        await refresh();
-      } catch (e) { showErr(e.message); }
+        await withBusy(btn, '启动中...', async () => {
+          await postApi('/api/game/launch');
+        });
+        showToast('已启动《文明 6》（DX11 外接托管模式），进入单人游戏后会自动识别文明列表。', 5000);
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      }
     }
-    async function stopSession() {
-      try { await postApi('/api/session/stop'); await refresh(); }
-      catch (e) { showErr(e.message); }
+
+    async function handleRefreshGame(btn) {
+      try {
+        await withBusy(btn, '检测中...', async () => {
+          await postApi('/api/game/refresh');
+        });
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      }
     }
-    async function shutdownApp() {
-      try { await postApi('/api/app/shutdown'); document.body.innerHTML = '<div class="wrap"><h2>已安全退出客户端并恢复游戏控制权，可以放心关闭本页面。</h2></div>'; }
-      catch (e) { showErr(e.message); }
+
+    async function handleStartSession(btn) {
+      if (selectedIds.size === 0) {
+        showErr('请至少勾选 1 个电脑文明后再开始托管。');
+        return;
+      }
+      try {
+        await withBusy(btn, '正在连接...', async () => {
+          await postApi('/api/session/start', { players: Array.from(selectedIds) });
+        });
+        showToast('已启动外部 AI 托管对局！');
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      }
     }
+
+    async function handleStopSession(btn) {
+      try {
+        await withBusy(btn, '正在停止...', async () => {
+          await postApi('/api/session/stop');
+        });
+        showToast('已停止外部托管，并将电脑文明平滑交还原版 AI。');
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      }
+    }
+
+    function openExitModal() {
+      $('exit-modal').classList.add('show');
+      $('btn-cancel-exit').focus();
+    }
+
+    function closeExitModal() {
+      $('exit-modal').classList.remove('show');
+    }
+
+    async function performShutdown(btn) {
+      try {
+        isShuttingDown = true;
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        await withBusy(btn, '正在退出...', async () => {
+          await postApi('/api/app/shutdown');
+        });
+        document.body.innerHTML =
+          '<main class="wrap"><section class="card shutdown-card">' +
+          '<h2 style="margin:0 0 10px;font-size:18px;">已安全退出客户端</h2>' +
+          '<p class="muted" style="font-size:13px;margin:0;">游戏控制权已安全恢复，你可以放心关闭此浏览器标签页。</p>' +
+          '</section></main>';
+      } catch (e) {
+        isShuttingDown = false;
+        closeExitModal();
+        showErr(e.message);
+        schedulePoll();
+      }
+    }
+
+    // Lobby Civ Selection
+    function updateStartControls() {
+      const btn = $('btn-start');
+      const hint = $('start-hint');
+      const cnt = $('sel-count');
+      if (!btn || !cnt || !hint) return;
+      const n = selectedIds.size;
+      cnt.textContent = `已选 ${n} 个文明`;
+      cnt.className = n > 0 ? 'pill blue' : 'pill gray';
+      const tokenOk = !!(latestState && latestState.token_configured);
+      if (!tokenOk) {
+        btn.disabled = true;
+        hint.textContent = '请先在上方保存邀请码';
+      } else if (n === 0) {
+        btn.disabled = true;
+        hint.textContent = '请至少勾选 1 个电脑文明';
+      } else {
+        btn.disabled = false;
+        hint.textContent = '';
+      }
+    }
+
     function pickPreset(mode) {
-      const players = ((latestState && latestState.game && latestState.game.players) || []).filter(p => !p.human && p.alive && p.id < 62);
+      const players = ((latestState && latestState.game && latestState.game.players) || [])
+        .filter(p => !p.human && p.alive && p.id < 62);
       selectedIds.clear();
-      if (mode === 'all') players.forEach(p => selectedIds.add(p.id));
-      else if (mode === 'top1' && players.length) {
+      if (mode === 'all') {
+        players.forEach(p => selectedIds.add(p.id));
+      } else if (mode === 'top1' && players.length) {
         const top = [...players].sort((a, b) => (b.score || 0) - (a.score || 0))[0];
         selectedIds.add(top.id);
       }
+      hasInitializedSelection = true;
+      sigCivGrid = '';
       renderCivGrid(latestState);
     }
-    function toggleCiv(id) {
-      if (selectedIds.has(id)) selectedIds.delete(id);
-      else selectedIds.add(id);
+
+    function civGridSignature(visible) {
+      return visible.map(p => `${p.id}:${p.score ?? 0}:${p.human ? 1 : 0}:${selectedIds.has(p.id) ? 1 : 0}`).join('|');
     }
+
     function renderCivGrid(data) {
       const g = (data && data.game) || {};
       const list = g.players || [];
-      const wrap = document.getElementById('civ-picker-wrap');
+      const wrap = $('civ-picker-wrap');
       if (g.status !== 'ingame_ready' || data.running) {
         wrap.style.display = 'none';
+        if (g.status !== 'ingame_ready') {
+          hasInitializedSelection = false;
+          lastLobbySig = '';
+          sigCivGrid = '';
+        }
         return;
       }
       wrap.style.display = 'block';
-      const aiList = list.filter(p => !p.human && p.alive && p.id < 62);
-      if (selectedIds.size === 0 && aiList.length) {
+
+      const visible = list.filter(p => p.id < 62 && p.alive);
+      const aiList = visible.filter(p => !p.human);
+      const lobbySig = `${g.game_id || ''}:${aiList.map(p => p.id).join(',')}`;
+      if (lobbySig !== lastLobbySig) {
+        lastLobbySig = lobbySig;
+        hasInitializedSelection = false;
+        selectedIds.clear();
+      }
+      // Prune stale IDs if a civ died/changed
+      const validAiSet = new Set(aiList.map(p => p.id));
+      for (const id of Array.from(selectedIds)) {
+        if (!validAiSet.has(id)) selectedIds.delete(id);
+      }
+      if (!hasInitializedSelection && aiList.length) {
         const top = [...aiList].sort((a, b) => (b.score || 0) - (a.score || 0))[0];
         selectedIds.add(top.id);
+        hasInitializedSelection = true;
       }
-      document.getElementById('civ-grid').innerHTML = list.filter(p => p.id < 62 && p.alive).map(p => {
+
+      updateStartControls();
+
+      const nextSig = civGridSignature(visible);
+      if (nextSig === sigCivGrid) return;
+      sigCivGrid = nextSig;
+
+      $('civ-grid').innerHTML = visible.map(p => {
         const isH = !!p.human;
-        const chk = (!isH && selectedIds.has(p.id)) ? 'checked' : '';
-        return `<label class="civ-opt ${isH ? 'human' : ''}">
-          <input type="checkbox" ${chk} ${isH ? 'disabled' : ''} onchange="toggleCiv(${p.id})" />
-          <div>
-            <div><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong> <span class="muted">${isH ? '（玩家自己，不可接管）' : ''}</span></div>
-            <div class="muted">${esc(p.leader_zh || '')} · 综合总分 ${p.score ?? 0}</div>
+        const isSel = !isH && selectedIds.has(p.id);
+        const badgeHtml = isH
+          ? '<span class="pill green">玩家自己 · 不可接管</span>'
+          : (isSel ? '<span class="pill blue">外部 AI 托管</span>' : '<span class="pill gray">保持原版 AI</span>');
+        return `<label class="civ-opt ${isH ? 'human' : (isSel ? 'selected' : '')}" data-civ-card="${p.id}">
+          <input type="checkbox" data-civ-id="${p.id}" ${isSel ? 'checked' : ''} ${isH ? 'disabled' : ''} />
+          <div class="civ-opt-body">
+            <div class="civ-opt-top">
+              <strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong>
+              ${badgeHtml}
+            </div>
+            <div class="civ-opt-meta">${esc(p.leader_zh || '未知领袖')} · 综合分 ${p.score ?? 0}</div>
           </div>
         </label>`;
       }).join('');
     }
-    function renderTrendChart(data) {
-      const el = document.getElementById('trend-chart');
+
+    // Trend Chart (Theme-Aware SVG + Interactive Hover Crosshair & Tooltip)
+    function buildHistory(data) {
       let hist = data.scoreboard_history || [];
       if (!hist.length && (data.players || []).length && data.turn != null) {
         hist = [{ turn: data.turn, players: data.players }];
       }
+      return hist;
+    }
+
+    function renderTrendChart(data, force = false) {
+      const el = $('trend-chart');
+      const hist = buildHistory(data);
+      const lastH = hist.length ? hist[hist.length - 1] : null;
+      const nextSig = `${chartMetric}|${hist.length}|${lastH ? lastH.turn : ''}|${lastH ? JSON.stringify(lastH.players || []) : ''}`;
+      if (!force && nextSig === sigChart) return;
+      sigChart = nextSig;
+      chartCtx = null;
+
       if (!hist.length) {
-        el.innerHTML = '<div class="muted">等待首个局势快照写入后展示图表...</div>';
+        el.innerHTML = '<div class="empty-box">等待首个局势快照写入后展示国力演变图</div>';
         return;
       }
+
       const pMap = new Map();
       hist.forEach(h => (h.players || []).forEach(p => {
-        if (!pMap.has(p.id)) pMap.set(p.id, { id: p.id, name: p.civ_zh || ('文明 ' + p.id), role: p.role_zh || '', color: PALETTE[pMap.size % PALETTE.length] });
+        if (!pMap.has(p.id)) {
+          const role = normalizeRole(p.role_zh);
+          pMap.set(p.id, {
+            id: p.id,
+            name: p.civ_zh || ('文明 ' + p.id),
+            role: role.text,
+            color: SERIES_VARS[pMap.size % SERIES_VARS.length],
+          });
+        }
       }));
       const series = Array.from(pMap.values());
-      const legend = `<div class="row" style="margin-bottom:8px;">${series.map(s => `<span style="font-size:12px;display:inline-flex;align-items:center;gap:5px;"><i style="width:10px;height:10px;border-radius:50%;background:${s.color};display:inline-block;"></i>${esc(s.name)}<span class="muted">${s.role ? '（' + esc(s.role) + '）' : ''}</span></span>`).join('')}</div>`;
+      const legendHtml = `<div class="chart-legend">${series.map(s =>
+        `<span class="legend-item"><i class="legend-dot" style="background:${s.color};"></i><span>${esc(s.name)}</span><span class="muted">（${esc(s.role)}）</span></span>`
+      ).join('')}</div>`;
+
+      // Single-turn fallback: horizontal bar comparison
       if (hist.length === 1) {
-        const latest = hist[0].players || [];
-        const maxV = Math.max(1, ...latest.map(p => Number(p[chartMetric] || 0)));
-        const bars = latest.map((p, idx) => {
+        const snap = hist[0];
+        const sorted = [...(snap.players || [])].sort((a, b) => Number(b[chartMetric] || 0) - Number(a[chartMetric] || 0));
+        const maxV = Math.max(1, ...sorted.map(p => Number(p[chartMetric] || 0)));
+        const barsHtml = sorted.map(p => {
           const val = Number(p[chartMetric] || 0);
-          const pct = Math.round((val / maxV) * 100);
-          const col = PALETTE[idx % PALETTE.length];
-          return `<div style="margin-bottom:8px;">
-            <div class="row" style="justify-content:space-between;font-size:12px;margin-bottom:3px;">
-              <span><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong> <span class="muted">${esc(p.role_zh || '')}</span></span>
-              <span>${val}</span>
+          const pct = Math.max(0, Math.min(100, Math.round((val / maxV) * 100)));
+          const meta = pMap.get(p.id) || { color: 'var(--s0)', role: '' };
+          return `<div class="bar-fallback-row">
+            <div class="bar-fallback-head">
+              <span><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong> <span class="muted">${esc(meta.role)}</span></span>
+              <strong class="num">${val}</strong>
             </div>
-            <div style="height:10px;background:#0c121a;border-radius:999px;overflow:hidden;border:1px solid var(--border);">
-              <div style="width:${pct}%;height:100%;background:${col};border-radius:999px;"></div>
-            </div>
+            <div class="bar-fallback-track"><div class="bar-fallback-fill" style="width:${pct}%;background:${meta.color};"></div></div>
           </div>`;
         }).join('');
-        el.innerHTML = legend + `<div class="muted" style="margin-bottom:8px;">当前已有第 ${hist[0].turn} 回合基线对比（第 2 个回合更新后自动绘出折线走势）：</div>` + bars;
+        el.innerHTML = legendHtml +
+          `<div class="muted" style="margin-bottom:10px;">第 ${snap.turn} 回合基准对比 · 第 2 个回合起自动展开走势折线</div>` +
+          barsHtml;
         return;
       }
-      const W = 760, H = 220, PL = 48, PR = 20, PT = 14, PB = 28;
+
+      // Multi-turn responsive SVG line chart (wide viewBox avoids desktop letterboxing)
+      const W = 1040, H = 240, PL = 50, PR = 20, PT = 16, PB = 30;
       const turns = hist.map(h => h.turn);
-      const minT = Math.min(...turns), maxT = Math.max(...turns);
+      const minT = Math.min(...turns);
+      const maxT = Math.max(...turns);
       const allVals = [];
-      hist.forEach(h => (h.players || []).forEach(p => { if (p[chartMetric] != null) allVals.push(Number(p[chartMetric])); }));
-      const maxY = Math.max(10, Math.ceil(Math.max(0, ...allVals) * 1.15));
-      const xOf = t => maxT === minT ? (W - PL - PR) / 2 + PL : PL + ((t - minT) / (maxT - minT)) * (W - PL - PR);
-      const yOf = v => PT + (1 - Math.max(0, Number(v || 0)) / maxY) * (H - PT - PB);
-      let grid = '';
+      hist.forEach(h => (h.players || []).forEach(p => {
+        if (p[chartMetric] != null) allVals.push(Number(p[chartMetric]));
+      }));
+      const rawMax = Math.max(0, ...allVals);
+      const targetY = Math.max(8, rawMax * 1.12);
+      const roughStep = targetY / 4;
+      const mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+      const norm = roughStep / mag;
+      const niceSteps = mag >= 10 ? [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10] : [1, 2, 3, 4, 5, 6, 8, 10];
+      const niceNorm = niceSteps.find(s => norm <= s) || 10;
+      const yStep = Math.max(2, Math.round(niceNorm * mag));
+      const maxY = yStep * 4;
+      const plotW = W - PL - PR;
+      const plotH = H - PT - PB;
+      const xOf = t => (maxT === minT ? PL + plotW / 2 : PL + ((t - minT) / (maxT - minT)) * plotW);
+      const yOf = v => PT + (1 - Math.max(0, Number(v || 0)) / maxY) * plotH;
+
+      let gridSvg = '';
       for (let i = 0; i <= 4; i++) {
-        const yv = Math.round((maxY / 4) * i);
+        const yv = yStep * i;
         const y = yOf(yv).toFixed(1);
-        grid += `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" stroke="rgba(148,163,184,0.14)" stroke-dasharray="3,3" />`;
-        grid += `<text x="${PL - 6}" y="${Number(y) + 4}" text-anchor="end" fill="#8b9bb0" font-size="11">${yv}</text>`;
+        gridSvg += `<line x1="${PL}" y1="${y}" x2="${W - PR}" y2="${y}" stroke="var(--chart-grid)" stroke-dasharray="3,3" />`;
+        gridSvg += `<text x="${PL - 8}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" fill="var(--chart-axis)" font-size="11">${yv}</text>`;
       }
-      const xTicks = turns.length <= 8 ? turns : [turns[0], turns[Math.floor(turns.length / 2)], turns[turns.length - 1]];
-      xTicks.forEach(t => {
-        grid += `<text x="${xOf(t).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#8b9bb0" font-size="11">第${t}回合</text>`;
+
+      // Evenly spaced 5-6 X ticks
+      const tickCount = Math.min(6, turns.length);
+      const tickIdxSet = new Set();
+      if (turns.length <= 6) {
+        turns.forEach((_, idx) => tickIdxSet.add(idx));
+      } else {
+        for (let i = 0; i < tickCount; i++) {
+          tickIdxSet.add(Math.round((i / (tickCount - 1)) * (turns.length - 1)));
+        }
+      }
+      Array.from(tickIdxSet).sort((a, b) => a - b).forEach(idx => {
+        const t = turns[idx];
+        gridSvg += `<text x="${xOf(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--chart-axis)" font-size="11">第${t}回合</text>`;
       });
-      const lines = series.map(s => {
+
+      const showDots = hist.length <= 28;
+      const linesSvg = series.map(s => {
         const pts = [];
         let dots = '';
         hist.forEach(h => {
           const row = (h.players || []).find(p => p.id === s.id);
           if (row && row[chartMetric] != null) {
-            const x = xOf(h.turn).toFixed(1), y = yOf(row[chartMetric]).toFixed(1);
+            const x = xOf(h.turn).toFixed(1);
+            const y = yOf(row[chartMetric]).toFixed(1);
             pts.push(`${x},${y}`);
-            dots += `<circle cx="${x}" cy="${y}" r="3.5" fill="${s.color}"><title>${esc(s.name)} 第${h.turn}回合 ${METRIC_ZH[chartMetric]}：${row[chartMetric]}</title></circle>`;
+            if (showDots) {
+              dots += `<circle cx="${x}" cy="${y}" r="3.2" fill="${s.color}" stroke="var(--surface)" stroke-width="1.5" />`;
+            }
           }
         });
-        return pts.length ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.4" points="${pts.join(' ')}" />` + dots : '';
+        return pts.length
+          ? `<polyline fill="none" stroke="${s.color}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" points="${pts.join(' ')}" />` + dots
+          : '';
       }).join('');
-      el.innerHTML = legend + `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-height:240px;display:block;">${grid}${lines}</svg>`;
+
+      el.innerHTML = legendHtml +
+        `<div class="chart-stage">
+          <svg class="trend-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="各文明${esc(METRIC_ZH[chartMetric])}走势图">
+            ${gridSvg}
+            ${linesSvg}
+            <line class="chart-crosshair" x1="0" y1="${PT}" x2="0" y2="${H - PB}" stroke="var(--chart-axis)" stroke-width="1.2" stroke-dasharray="3,3" opacity="0" />
+            <g class="chart-hover-dots"></g>
+          </svg>
+          <div class="chart-tooltip" aria-hidden="true"></div>
+        </div>`;
+
+      chartCtx = {
+        W, H, PL, PR, PT, PB,
+        hist, series, xOf, yOf,
+        metric: chartMetric,
+      };
     }
-    function renderS1Dist(data) {
-      const el = document.getElementById('s1-dist');
-      const st = data.s1_stats || {};
-      const cats = st.categories || {};
+
+    function handleChartHover(clientX) {
+      if (!chartCtx) return;
+      const stage = document.querySelector('#trend-chart .chart-stage');
+      if (!stage) return;
+      const svg = stage.querySelector('svg');
+      const crosshair = stage.querySelector('.chart-crosshair');
+      const hoverDots = stage.querySelector('.chart-hover-dots');
+      const tooltip = stage.querySelector('.chart-tooltip');
+      if (!svg || !crosshair || !hoverDots || !tooltip) return;
+
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const relX = clientX - rect.left;
+      const svgX = (relX / rect.width) * chartCtx.W;
+      if (svgX < chartCtx.PL - 14 || svgX > chartCtx.W - chartCtx.PR + 14) {
+        hideChartHover();
+        return;
+      }
+
+      let nearest = chartCtx.hist[0];
+      let bestDist = Infinity;
+      for (const h of chartCtx.hist) {
+        const d = Math.abs(chartCtx.xOf(h.turn) - svgX);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = h;
+        }
+      }
+      const snapX = chartCtx.xOf(nearest.turn);
+      crosshair.setAttribute('x1', snapX.toFixed(1));
+      crosshair.setAttribute('x2', snapX.toFixed(1));
+      crosshair.setAttribute('opacity', '1');
+
+      const rows = [];
+      let dotsMarkup = '';
+      for (const s of chartCtx.series) {
+        const row = (nearest.players || []).find(p => p.id === s.id);
+        if (row && row[chartCtx.metric] != null) {
+          const val = Number(row[chartCtx.metric]);
+          const y = chartCtx.yOf(val).toFixed(1);
+          dotsMarkup += `<circle cx="${snapX.toFixed(1)}" cy="${y}" r="5.2" fill="${s.color}" stroke="var(--surface)" stroke-width="2" />`;
+          rows.push({ name: s.name, color: s.color, val });
+        }
+      }
+      hoverDots.innerHTML = dotsMarkup;
+      rows.sort((a, b) => b.val - a.val);
+
+      tooltip.innerHTML = `<div class="tt-head">第 ${nearest.turn} 回合 · ${esc(METRIC_ZH[chartCtx.metric])}</div>` +
+        rows.map(r => `<div class="tt-row"><span class="tt-left"><i class="legend-dot" style="background:${r.color};"></i>${esc(r.name)}</span><strong>${r.val}</strong></div>`).join('');
+      tooltip.classList.add('show');
+
+      const stageRect = stage.getBoundingClientRect();
+      const pxX = (snapX / chartCtx.W) * rect.width;
+      const ttW = tooltip.offsetWidth || 190;
+      let left = pxX + 14;
+      if (left + ttW > stageRect.width - 6) {
+        left = Math.max(6, pxX - ttW - 14);
+      }
+      tooltip.style.left = `${left.toFixed(0)}px`;
+    }
+
+    function hideChartHover() {
+      const stage = document.querySelector('#trend-chart .chart-stage');
+      if (!stage) return;
+      const crosshair = stage.querySelector('.chart-crosshair');
+      const hoverDots = stage.querySelector('.chart-hover-dots');
+      const tooltip = stage.querySelector('.chart-tooltip');
+      if (crosshair) crosshair.setAttribute('opacity', '0');
+      if (hoverDots) hoverDots.innerHTML = '';
+      if (tooltip) tooltip.classList.remove('show');
+    }
+
+    // Comparison Table
+    function renderBoardTable(data) {
+      const rows = data.players || [];
+      const nextSig = JSON.stringify(rows);
+      if (nextSig === sigTable) return;
+      sigTable = nextSig;
+
+      const tbody = $('civ-tbody');
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">等待首个回合局势数据...</td></tr>';
+        return;
+      }
+      const maxScore = Math.max(1, ...rows.map(r => Number(r.score || 0)));
+      const maxMil = Math.max(1, ...rows.map(r => Number(r.military || 0)));
+      tbody.innerHTML = rows.map(p => {
+        const pills = (p.victory_pills || []).map(x => `<span class="pill ${victoryPillCls(x)}">${esc(x)}</span>`).join('');
+        const role = normalizeRole(p.role_zh);
+        const scVal = Number(p.score || 0);
+        const milVal = Number(p.military || 0);
+        const scPct = Math.round((scVal / maxScore) * 100);
+        const milPct = Math.round((milVal / maxMil) * 100);
+        return `<tr>
+          <td><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong><div class="muted">${esc(p.leader_zh || '')}</div></td>
+          <td><span class="pill ${role.cls}">${esc(role.text)}</span></td>
+          <td class="num"><div><strong>${p.score ?? '-'}</strong></div><div class="bar-bg"><div class="bar-fill" style="width:${scPct}%;background:var(--accent);"></div></div></td>
+          <td><div class="yield-pair"><span>科研 <strong>${p.science ?? '-'}</strong></span><span>文化 <strong>${p.culture ?? '-'}</strong></span></div></td>
+          <td class="num"><div>${p.military ?? '-'}</div><div class="bar-bg"><div class="bar-fill" style="width:${milPct}%;background:var(--warn);"></div></div></td>
+          <td><div class="pill-wrap">${pills || '<span class="muted">前期积累中</span>'}</div></td>
+        </tr>`;
+      }).join('');
+    }
+
+    // Live Civ Filter Chips (only displayed when 2+ hosted AI civs have records)
+    function renderLiveCivFilters(data) {
+      const aiMap = new Map();
+      for (const p of (data.players || [])) {
+        if (p.role_zh === '外部 AI' && p.id != null) {
+          aiMap.set(p.id, p.civ_zh || ('文明 ' + p.id));
+        }
+      }
+      for (const pl of (data.plans || [])) {
+        if (pl.player_id != null && !aiMap.has(pl.player_id)) {
+          aiMap.set(pl.player_id, pl.civ_zh || ('文明 ' + pl.player_id));
+        }
+      }
+      for (const ev of (data.events || [])) {
+        if (ev.player_id != null && !aiMap.has(ev.player_id)) {
+          aiMap.set(ev.player_id, ev.civ_zh || ('文明 ' + ev.player_id));
+        }
+      }
+      if (liveCivFilter !== null && !aiMap.has(liveCivFilter)) {
+        liveCivFilter = null;
+      }
+      const el = $('live-civ-filters');
+      if (aiMap.size <= 1) {
+        if (sigCivFilters !== 'hidden') {
+          el.classList.remove('show');
+          el.innerHTML = '';
+          sigCivFilters = 'hidden';
+        }
+        return;
+      }
+      const entries = Array.from(aiMap.entries());
+      const nextSig = `${liveCivFilter}|${entries.map(([id, n]) => id + ':' + n).join(',')}`;
+      if (nextSig === sigCivFilters) return;
+      sigCivFilters = nextSig;
+
+      el.classList.add('show');
+      el.innerHTML = `<span class="muted">筛选托管文明：</span>` +
+        `<button class="chip ${liveCivFilter === null ? 'active' : ''}" data-filter-pid="" type="button">全部文明</button>` +
+        entries.map(([pid, name]) =>
+          `<button class="chip ${liveCivFilter === pid ? 'active' : ''}" data-filter-pid="${pid}" type="button">${esc(name)}</button>`
+        ).join('');
+    }
+
+    // System 2: Leader Monologue Cards (persistent <details> open state)
+    function renderPlans(data, force = false) {
+      const listEl = $('plans-list');
+      listEl.style.display = plansOpen ? 'block' : 'none';
+      $('toggle-plans-btn').textContent = plansOpen ? '隐藏防剧透' : '展开心路密档';
+
+      const allPlans = (data.plans || []).map((pl, idx) => ({ pl, origIdx: idx }));
+      const filtered = liveCivFilter === null
+        ? allPlans
+        : allPlans.filter(item => item.pl.player_id === liveCivFilter);
+
+      $('plans-count').textContent = `${filtered.length} 份`;
+      if (!plansOpen) return;
+
+      const lastItem = filtered.length ? filtered[filtered.length - 1] : null;
+      const nextSig = `${liveCivFilter}|${filtered.length}|${lastItem ? (lastItem.origIdx + ':' + (lastItem.pl.turn ?? '') + ':' + (lastItem.pl.headline_zh || '')) : ''}`;
+      if (!force && nextSig === sigPlans) return;
+      sigPlans = nextSig;
+
+      const prevScroll = listEl.scrollTop;
+      const ordered = [...filtered].reverse();
+      if (!ordered.length) {
+        listEl.innerHTML = '<div class="empty-box">将在首个战略推演节点生成 AI 领袖自白，请稍候</div>';
+        return;
+      }
+
+      listEl.innerHTML = ordered.map(({ pl }) => {
+        const key = `${pl.turn ?? ''}:${pl.player_id ?? ''}:${String(pl.headline_zh || pl.strategy || '').slice(0, 24)}`;
+        const isOpen = openPlanKeys.has(key) ? ' open' : '';
+        const vp = pl.victory_path ? `<span class="pill blue">主攻：${esc(fmtVictoryPath(pl.victory_path))}</span>` : '';
+        const stance = pl.diplomatic_stance ? `<span class="pill purple">外交：${esc(pl.diplomatic_stance)}</span>` : '';
+        const gr = pl.gold_reserve && pl.gold_reserve.amount > 0
+          ? `<span class="pill green">国库预留 ${pl.gold_reserve.amount} 金${pl.gold_reserve.reason ? ' · ' + esc(pl.gold_reserve.reason) : ''}</span>`
+          : '';
+        const wp = pl.war_prep && pl.war_prep.stage && pl.war_prep.stage !== 'NONE'
+          ? `<span class="pill red">军情：${esc(WAR_ZH[pl.war_prep.stage] || pl.war_prep.stage)}${pl.war_prep.note ? ' · ' + esc(pl.war_prep.note) : ''}</span>`
+          : '';
+        const pris = (pl.priorities || []).slice(0, 4).map(x => `<span class="pill amber">${esc(x)}</span>`).join('');
+        const head = pl.headline_zh ? ` — <span class="mind-headline">${esc(pl.headline_zh)}</span>` : '';
+        const hasSub = !!(pl.assessment || pl.research_plan || pl.civic_plan || pl.diplomacy_plan || pl.spending_plan);
+        const subPlan = hasSub ? `
+          <details class="mind-details" data-plan-key="${esc(key)}"${isOpen}>
+            <summary>查看本回合分线部署（局势 / 科研 / 市政 / 资金 / 外交）</summary>
+            <div class="mind-grid">
+              ${pl.assessment ? `<div class="mind-grid-item"><strong>局势评估：</strong>${esc(pl.assessment)}</div>` : ''}
+              ${pl.research_plan ? `<div class="mind-grid-item"><strong>科研规划：</strong>${esc(pl.research_plan)}</div>` : ''}
+              ${pl.civic_plan ? `<div class="mind-grid-item"><strong>市政规划：</strong>${esc(pl.civic_plan)}</div>` : ''}
+              ${pl.spending_plan ? `<div class="mind-grid-item"><strong>资金运用：</strong>${esc(pl.spending_plan)}</div>` : ''}
+              ${pl.diplomacy_plan ? `<div class="mind-grid-item"><strong>外交筹谋：</strong>${esc(pl.diplomacy_plan)}</div>` : ''}
+            </div>
+          </details>` : '';
+
+        return `<article class="mind-card">
+          <div class="row-between">
+            <div><strong>第 ${pl.turn ?? '?'} 回合 · ${esc(pl.civ_zh || '')}${pl.leader_zh ? '（' + esc(pl.leader_zh) + '）' : ''}</strong>${head}</div>
+            <span class="pill amber">系统二 · 战略推演</span>
+          </div>
+          <blockquote class="mind-quote">“${esc(pl.inner_monologue_zh || pl.strategy || '正在推演当前各国局势与下一阶段布局。')}”</blockquote>
+          <div class="pill-wrap">${vp}${stance}${gr}${wp}${pris}</div>
+          ${subPlan}
+        </article>`;
+      }).join('');
+      listEl.scrollTop = prevScroll;
+    }
+
+    // System 1: Category Distribution & Tactical Wave Stream
+    function renderS1Dist(data, filteredEvents) {
+      const el = $('s1-dist');
+      let cats = {};
+      if (liveCivFilter === null) {
+        cats = (data.s1_stats && data.s1_stats.categories) || {};
+      } else {
+        for (const ev of filteredEvents) {
+          for (const st of (ev.steps || [])) {
+            const c = st.category || 'govern';
+            cats[c] = (cats[c] || 0) + 1;
+          }
+        }
+      }
       const entries = Object.entries(cats).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
       const total = entries.reduce((acc, [, n]) => acc + n, 0);
-      if (!total) { el.innerHTML = ''; return; }
+      const nextSig = `${liveCivFilter}|${entries.map(([k, n]) => k + ':' + n).join(',')}`;
+      if (nextSig === sigDist) return;
+      sigDist = nextSig;
+
+      if (!total) {
+        el.innerHTML = '';
+        return;
+      }
       const segs = entries.map(([k, n]) => {
-        const meta = CAT_META[k] || { label: k, color: '#64748b' };
+        const meta = CAT_META[k] || { label: k, color: 'var(--muted)' };
         const pct = ((n / total) * 100).toFixed(1);
-        return `<div title="${meta.label}：${n} 次（占 ${pct}%）" style="width:${pct}%;background:${meta.color};"></div>`;
+        return `<div class="dist-seg" title="${esc(meta.label)}：${n} 次（${pct}%）" style="width:${pct}%;background:${meta.color};"></div>`;
       }).join('');
       const leg = entries.map(([k, n]) => {
-        const meta = CAT_META[k] || { label: k, color: '#64748b' };
-        return `<span style="font-size:12px;display:inline-flex;align-items:center;gap:4px;"><i style="width:8px;height:8px;border-radius:2px;background:${meta.color};display:inline-block;"></i>${meta.label} ${n}次</span>`;
+        const meta = CAT_META[k] || { label: k, color: 'var(--muted)' };
+        return `<span class="dist-leg-item"><i class="dist-swatch" style="background:${meta.color};"></i>${esc(meta.label)} ${n}</span>`;
       }).join('');
-      el.innerHTML = `<div class="muted">系统一动作精力分布（累计执行 ${total} 项微操）：</div><div class="dist-bar">${segs}</div><div class="row">${leg}</div>`;
+      el.innerHTML = `<div class="dist-wrap">
+        <div class="row-between"><span class="muted">微操分类占比</span><span class="muted num">累计 ${total} 项执行</span></div>
+        <div class="dist-bar">${segs}</div>
+        <div class="dist-legend">${leg}</div>
+      </div>`;
     }
-    function victoryPillCls(txt) {
-      if (txt.includes('航天') || txt.includes('宇航')) return 'blue';
-      if (txt.includes('游客')) return 'purple';
-      if (txt.includes('外交')) return 'green';
-      if (txt.includes('宗教')) return 'amber';
-      return 'gray';
+
+    function renderEvents(data, force = false) {
+      const allEvs = data.events || [];
+      const filtered = liveCivFilter === null
+        ? allEvs
+        : allEvs.filter(e => e.player_id === liveCivFilter);
+
+      renderS1Dist(data, filtered);
+
+      const totalActions = filtered.reduce((acc, e) => acc + Number(e.actions_executed ?? (e.steps || []).length), 0);
+      $('events-count').textContent = `${filtered.length} 波 · ${totalActions} 条`;
+      const latVals = filtered.map(e => Number(e.latency_ms || 0)).filter(x => x > 0);
+      const cadenceEl = $('events-cadence');
+      if (latVals.length) {
+        const avg = (latVals.reduce((a, b) => a + b, 0) / latVals.length / 1000).toFixed(2);
+        cadenceEl.textContent = `平均 ${avg} 秒/波`;
+        cadenceEl.style.display = 'inline-flex';
+      } else {
+        cadenceEl.style.display = 'none';
+      }
+
+      const lastEv = filtered.length ? filtered[filtered.length - 1] : null;
+      const nextSig = `${liveCivFilter}|${visibleEventLimit}|${filtered.length}|${lastEv ? (lastEv.turn + ':' + (lastEv.wave ?? '') + ':' + (lastEv.latency_ms ?? '') + ':' + (lastEv.actions_executed ?? '')) : ''}`;
+      if (!force && nextSig === sigEvents) return;
+      sigEvents = nextSig;
+
+      const listEl = $('events-list');
+      const prevScroll = listEl.scrollTop;
+      if (!filtered.length) {
+        listEl.innerHTML = '<div class="empty-box">等待外部 AI 接管首个回合后实时展示高频快思考决策</div>';
+        return;
+      }
+
+      const slice = filtered.slice(-visibleEventLimit).reverse();
+      const hiddenCount = Math.max(0, filtered.length - slice.length);
+
+      const cardsHtml = slice.map(e => {
+        const latMs = Number(e.latency_ms || 0);
+        const latTxt = latMs > 0 ? `耗时 ${(latMs / 1000).toFixed(2)} 秒` : '';
+        const latCls = latMs > 2500 ? 'amber' : 'green';
+        const evalTxt = e.slots_evaluated ? `权衡 ${e.slots_evaluated} 项 → 执行 ${e.actions_executed ?? 0} 条` : '';
+        const confTxt = e.end_turn && e.end_turn_confidence != null ? `收尾把握 ${e.end_turn_confidence}%` : '';
+
+        const stepsHtml = (e.steps && e.steps.length)
+          ? `<ul class="step-list">${e.steps.map(st => {
+              const cm = CAT_META[st.category] || { label: st.cat_zh || '操作', cls: 'gray' };
+              const stCls = stepStatusCls(st.status, st.status_zh);
+              return `<li class="step-row">
+                <span class="pill ${cm.cls}">${esc(st.cat_zh || cm.label)}</span>
+                <span class="step-detail">${esc(st.detail)}</span>
+                <span class="pill ${stCls}">${esc(st.status_zh || '已生效')}</span>
+              </li>`;
+            }).join('')}</ul>`
+          : `<div style="margin-top:6px;font-size:13px;color:var(--text-2);">${esc(e.text_zh || '完成本波战术决策')}</div>`;
+
+        return `<article class="wave-card">
+          <div class="row-between">
+            <div><strong>第 ${e.turn ?? '?'} 回合${e.wave ? ' · 第 ' + e.wave + ' 波' : ''}</strong> · ${esc(e.civ_zh || '')}${e.leader_zh ? '（' + esc(e.leader_zh) + '）' : ''}</div>
+            <div class="pill-wrap">
+              ${latTxt ? `<span class="pill ${latCls}">${latTxt}</span>` : ''}
+              ${evalTxt ? `<span class="pill blue">${evalTxt}</span>` : ''}
+              ${confTxt ? `<span class="pill gray">${confTxt}</span>` : ''}
+            </div>
+          </div>
+          ${stepsHtml}
+        </article>`;
+      }).join('');
+
+      const moreHtml = hiddenCount > 0
+        ? `<div class="more-row"><button class="sm" data-action="more-events" type="button">加载更早记录（剩余 ${hiddenCount} 波）</button></div>`
+        : '';
+
+      listEl.innerHTML = cardsHtml + moreHtml;
+      listEl.scrollTop = prevScroll;
     }
-    async function refresh() {
+
+    // Master Render
+    function renderAll(data) {
+      $('app-ver').textContent = 'v' + (data.app_version || '0.2.3');
+
+      // Hydrate settings inputs safely (never clobber focused/dirty user edits)
+      const sInp = $('inp-server');
+      const mInp = $('inp-map');
+      const tInp = $('inp-token');
+      if (data.server_url && (!settingsHydrated || (!dirtyFields.server && document.activeElement !== sInp))) {
+        sInp.value = data.server_url;
+      }
+      if (data.map_mode && (!settingsHydrated || (!dirtyFields.map && document.activeElement !== mInp))) {
+        if ([...mInp.options].some(o => o.value === data.map_mode)) {
+          mInp.value = data.map_mode;
+        }
+      }
+      tInp.placeholder = data.token_configured
+        ? '已保存邀请码（留空保持不变）'
+        : '粘贴管理员提供的邀请码（例如 civ6_...）';
+      settingsHydrated = true;
+
+      if (cfgOpen === null) cfgOpen = !data.token_configured;
+      syncSettingsVisibility();
+
+      // Top bar badges & status dot
+      const acct = data.account;
+      $('badge-acct').textContent = acct
+        ? `${acct.label || '已登录'} · 余额 $${Number(acct.remaining_usd || 0).toFixed(2)}`
+        : (data.token_configured ? '已配置邀请码' : '未填邀请码');
+
+      const cfgPill = $('cfg-status-pill');
+      if (acct) {
+        cfgPill.textContent = '已连接';
+        cfgPill.className = 'pill green';
+        $('cfg-summary').textContent = `${acct.label || '已激活'} · 总额 $${Number(acct.budget_usd || 0).toFixed(2)} · 已用 $${Number(acct.spent_usd || 0).toFixed(4)}`;
+      } else if (data.token_configured) {
+        cfgPill.textContent = '已填邀请码';
+        cfgPill.className = 'pill blue';
+        $('cfg-summary').textContent = data.server_url || '';
+      } else {
+        cfgPill.textContent = '待配置';
+        cfgPill.className = 'pill amber';
+        $('cfg-summary').textContent = '请填写邀请码连接云端大脑';
+      }
+
+      const statusText = data.status_zh || '等待连接';
+      $('badge-status').textContent = statusText;
+      const sDot = $('status-dot');
+      if (data.fatal_error) sDot.className = 'status-dot err';
+      else if (data.running) sDot.className = 'status-dot live';
+      else if (data.budget_fallback) sDot.className = 'status-dot warn';
+      else if (data.game && data.game.status === 'ingame_ready') sDot.className = 'status-dot ok';
+      else sDot.className = 'status-dot';
+
+      // Banners
+      const ann = data.bootstrap && data.bootstrap.announcement_zh;
+      const annEl = $('ann-banner');
+      if (ann) {
+        annEl.innerHTML = `<span class="banner-body"><strong>平台公告：</strong>${esc(ann)}</span>`;
+        annEl.classList.add('show');
+      } else {
+        annEl.classList.remove('show');
+      }
+
+      const upd = data.update || {};
+      const updEl = $('upd-banner');
+      if (upd.available) {
+        updEl.innerHTML = `<span class="banner-body">发现新版本 <strong>v${esc(upd.latest_version)}</strong>${upd.required ? '（必需更新）' : ''}${upd.release_notes_zh ? '：' + esc(upd.release_notes_zh) : ''}</span>` +
+          `<button class="primary sm" data-action="apply-update" type="button">立即自动更新</button>`;
+        updEl.classList.add('show');
+      } else {
+        updEl.classList.remove('show');
+      }
+
+      if (data.fatal_error && data.fatal_error !== dismissedFatalError) {
+        showErr('云端连接异常：' + data.fatal_error);
+      }
+
+      // Victory / Budget Fallback Banner
+      const vb = $('victory-banner');
+      if (data.victory && data.victory.won) {
+        const names = (data.victory.winners || []).map(w => `${w.civ_zh || ''}${w.leader_zh ? '（' + w.leader_zh + '）' : ''}`).join('、');
+        vb.className = 'banner ok show';
+        vb.innerHTML = `<span class="banner-body"><strong>第 ${data.victory.turn} 回合 · 达成${esc(data.victory.victory_zh || '最终胜利')}</strong> — 胜者：${esc(names)}</span>`;
+      } else if (data.budget_fallback) {
+        vb.className = 'banner warn show';
+        vb.innerHTML = `<span class="banner-body">${esc(data.budget_fallback)}</span>`;
+      } else {
+        vb.className = 'banner ok';
+      }
+
+      // Lobby & Game Status
+      const g = data.game || {};
+      const gMap = {
+        not_running:         { dot: 'warn', txt: '未检测到《文明 6》，请点击右侧「一键启动」（请勿直接从 Steam 启动）' },
+        running_no_tuner:    { dot: 'warn', txt: '《文明 6》已在运行但未开启托管接口，请关闭游戏后改用右侧「一键启动」' },
+        menu:                { dot: 'blue', txt: '《文明 6》已就绪，请在游戏内新开或读取单人存档' },
+        multiplayer_blocked: { dot: 'err',  txt: '检测到多人联机对局：为保证联机公平性，本工具仅支持单人模式' },
+        ingame_ready:        { dot: 'ok',   txt: `已识别单人游戏 · 当前第 ${g.turn ?? '?'} 回合` },
+      };
+      const gInfo = gMap[g.status] || { dot: '', txt: '正在检测《文明 6》（DX11）运行状态...' };
+      $('game-dot').className = 'status-dot ' + gInfo.dot;
+      $('game-state-txt').textContent = gInfo.txt;
+      $('btn-launch').style.display = (g.status === 'not_running') ? 'inline-flex' : 'none';
+      $('lobby-card').style.display = data.running ? 'none' : 'block';
+      renderCivGrid(data);
+
+      // Live Cockpit Visibility
+      const showLive = !!(data.running || (data.events && data.events.length) || (data.plans && data.plans.length) || data.victory || data.budget_fallback);
+      $('live-area').style.display = showLive ? 'block' : 'none';
+      if (!showLive) return;
+
+      // Live Header & KPIs
+      $('live-dot').className = data.running ? 'status-dot live' : (data.victory ? 'status-dot ok' : 'status-dot');
+      $('meta-world').textContent = (data.game_id ? `对局 ${data.game_id}` : '外部 AI 托管对局') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
+      const mPill = $('meta-status-pill');
+      mPill.textContent = statusText;
+      mPill.className = data.running ? 'pill green' : (data.fatal_error ? 'pill red' : 'pill gray');
+      $('btn-stop').style.display = data.running ? 'inline-flex' : 'none';
+
+      const spend = typeof data.used_usd === 'number' ? data.used_usd.toFixed(4) : '0.0000';
+      const s1 = data.s1_stats || {};
+      const waves = s1.waves || 0;
+      const avgSec = waves ? ((s1.total_latency_ms || 0) / waves / 1000).toFixed(2) : null;
+      const plansArr = data.plans || [];
+      const latestPlanTurn = plansArr.length ? plansArr[plansArr.length - 1].turn : null;
+
+      $('kpi-turn').textContent = data.turn ? `第 ${data.turn} 回合` : '等待首回合';
+      $('kpi-status').textContent = statusText;
+      $('kpi-s1').textContent = `${waves} 波 / ${s1.actions || 0} 条`;
+      $('kpi-s1-sub').textContent = avgSec ? `平均每波耗时 ${avgSec} 秒` : '等待首次快思考扫盘';
+      $('kpi-s2').textContent = `${plansArr.length} 份领袖密档`;
+      $('kpi-s2-sub').textContent = latestPlanTurn != null ? `最新于第 ${latestPlanTurn} 回合推演` : '长远局势推演与领袖自白';
+      $('kpi-cost').textContent = `$${spend}`;
+      $('kpi-cost-sub').textContent = typeof data.cap_usd === 'number' ? `本局封顶上限 $${data.cap_usd.toFixed(2)}` : '按账号余额实时扣减';
+
+      renderTrendChart(data);
+      renderBoardTable(data);
+      renderLiveCivFilters(data);
+      renderPlans(data);
+      renderEvents(data);
+    }
+
+    // State Polling with 304 ETag + Visibility Pause
+    async function refresh(force = false) {
+      if (isShuttingDown) return;
+      if (pollInFlight && !force) return;
+      pollInFlight = true;
       try {
-        const res = await fetch('/api/state');
+        const headers = {};
+        if (!force && lastEtag) headers['If-None-Match'] = lastEtag;
+        const url = (!force && !lastEtag && lastRev != null) ? `/api/state?since_rev=${encodeURIComponent(lastRev)}` : '/api/state';
+        const res = await fetch(url, { cache: 'no-store', headers });
+        if (res.status === 304) return;
         if (!res.ok) return;
+        const etag = res.headers.get('ETag');
+        if (etag) lastEtag = etag;
         const data = await res.json();
+        if (!force && typeof data.rev === 'number' && data.rev === lastRev) return;
+        if (typeof data.rev === 'number') {
+          lastRev = data.rev;
+        } else if (!force) {
+          const fallbackSig = JSON.stringify(data);
+          if (fallbackSig === lastFallbackSig) return;
+          lastFallbackSig = fallbackSig;
+        }
         latestState = data;
-        document.getElementById('app-ver').textContent = 'v' + (data.app_version || '0.2.2');
-
-        const sInp = document.getElementById('inp-server');
-        if (!sInp.value && data.server_url) sInp.value = data.server_url;
-        if (cfgOpen === null) cfgOpen = !data.token_configured;
-        document.getElementById('settings-form').style.display = cfgOpen ? 'block' : 'none';
-
-        const acct = data.account;
-        document.getElementById('badge-acct').textContent = acct
-          ? `${acct.label || '已登录'} · 剩余额度 $${Number(acct.remaining_usd || 0).toFixed(2)}`
-          : (data.token_configured ? '已填写邀请码' : '尚未填入邀请码');
-        document.getElementById('cfg-summary').textContent = acct
-          ? `${acct.label || '已激活'}（总额度 $${Number(acct.budget_usd || 0).toFixed(2)}，累计已用 $${Number(acct.spent_usd || 0).toFixed(4)}）`
-          : (data.server_url || '');
-
-        document.getElementById('badge-status').textContent = data.status_zh || '等待中';
-        const spend = typeof data.used_usd === 'number' ? data.used_usd.toFixed(4) : '0.0000';
-        const cap = typeof data.cap_usd === 'number' ? ` / 上限 $${data.cap_usd.toFixed(2)}` : '';
-        document.getElementById('badge-spend').textContent = `本局算力花费 $${spend}${cap}`;
-
-        const ann = data.bootstrap && data.bootstrap.announcement_zh;
-        const annEl = document.getElementById('ann-banner');
-        if (ann) { annEl.style.display = 'block'; annEl.textContent = '平台公告：' + ann; } else { annEl.style.display = 'none'; }
-
-        const upd = data.update || {};
-        const updEl = document.getElementById('upd-banner');
-        if (upd.available) {
-          updEl.style.display = 'flex';
-          updEl.style.justifyContent = 'space-between';
-          updEl.style.alignItems = 'center';
-          updEl.innerHTML = `<span>发现客户端新版本 <strong>v${esc(upd.latest_version)}</strong>${upd.required ? '（必需更新）' : ''}：${esc(upd.release_notes_zh || '体验与界面大幅升级')}</span><button class="primary" onclick="applyUpdate()">立即自动更新客户端</button>`;
-        } else { updEl.style.display = 'none'; }
-
-        if (data.fatal_error) showErr('云端连接异常：' + data.fatal_error);
-
-        const g = data.game || {};
-        const gTxt = {
-          not_running: '未检测到《文明 6》，请点击右侧按钮启动游戏（注意：不要直接从 Steam 点击启动，否则外部接口无法接管）。',
-          running_no_tuner: '检测到《文明 6》已在运行但未开启托管接口，请先关闭游戏后改用右侧「一键启动」。',
-          menu: '《文明 6》已准备就绪，请在游戏内读取单人存档或新开一局单人游戏。',
-          multiplayer_blocked: '检测到多人联机对局：为保证联机公平性，本工具硬性禁止在多人模式中运行。',
-          ingame_ready: `已识别单人游戏 · 当前第 ${g.turn ?? '?'} 回合，请在下方勾选要交给外部 AI 的电脑文明。`,
-        }[g.status] || '正在检测游戏状态...';
-        document.getElementById('game-state-txt').textContent = gTxt;
-        document.getElementById('btn-launch').style.display = (g.status === 'not_running') ? 'inline-block' : 'none';
-        document.getElementById('lobby-card').style.display = data.running ? 'none' : 'block';
-        renderCivGrid(data);
-
-        const showLive = data.running || (data.events && data.events.length) || (data.plans && data.plans.length) || data.victory || data.budget_fallback;
-        document.getElementById('live-area').style.display = showLive ? 'block' : 'none';
-        document.getElementById('meta-world').textContent =
-          (data.game_id ? `当前对局：${data.game_id}` : '外部 AI 托管对局') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
-
-        const s1 = data.s1_stats || {};
-        const waves = s1.waves || 0;
-        const avgSec = waves ? ((s1.total_latency_ms || 0) / waves / 1000).toFixed(2) : '0.00';
-        document.getElementById('kpi-turn').textContent = data.turn ? `第 ${data.turn} 回合` : '等待首回合';
-        document.getElementById('kpi-status').textContent = data.status_zh || '进行中';
-        document.getElementById('kpi-s1').textContent = `${waves} 波 / ${s1.actions || 0} 条指令`;
-        document.getElementById('kpi-s1-sub').textContent = waves ? `平均每次快思考耗时 ${avgSec} 秒` : '等待首次战术扫盘';
-        document.getElementById('kpi-s2').textContent = `${(data.plans || []).length} 份领袖推演`;
-        document.getElementById('kpi-cost').textContent = `$${spend}`;
-        document.getElementById('kpi-cost-sub').textContent = typeof data.cap_usd === 'number' ? `本局封顶上限 $${data.cap_usd.toFixed(2)}` : '按账号总余额实时扣减';
-
-        const vb = document.getElementById('victory-banner');
-        if (data.victory && data.victory.won) {
-          vb.style.display = 'block';
-          const names = (data.victory.winners || []).map(w => `${w.civ_zh || ''}（${w.leader_zh || ''}）`).join('、');
-          vb.innerHTML = `<strong>第 ${data.victory.turn} 回合 · 达成${esc(data.victory.victory_zh || '最终胜利')}</strong> — 最终胜者：${esc(names)}`;
-        } else if (data.budget_fallback) {
-          vb.style.display = 'block';
-          vb.style.borderColor = 'rgba(245,158,11,0.5)';
-          vb.style.background = 'rgba(245,158,11,0.12)';
-          vb.textContent = data.budget_fallback;
-        } else { vb.style.display = 'none'; }
-
-        renderTrendChart(data);
-
-        const rows = data.players || [];
-        const maxScore = Math.max(1, ...rows.map(r => Number(r.score || 0)));
-        const maxMil = Math.max(1, ...rows.map(r => Number(r.military || 0)));
-        document.getElementById('civ-tbody').innerHTML = rows.map(p => {
-          const pills = (p.victory_pills || []).map(x => `<span class="pill ${victoryPillCls(x)}">${esc(x)}</span>`).join('');
-          const roleCls = p.role_zh === '真人' ? 'green' : (p.role_zh === '外部 AI' ? 'blue' : 'gray');
-          const roleTxt = p.role_zh === '真人' ? '玩家自己' : esc(p.role_zh || '');
-          const scPct = Math.round(((Number(p.score || 0)) / maxScore) * 100);
-          const milPct = Math.round(((Number(p.military || 0)) / maxMil) * 100);
-          return `<tr>
-            <td><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong><div class="muted">${esc(p.leader_zh || '')}</div></td>
-            <td><span class="pill ${roleCls}">${roleTxt}</span></td>
-            <td><div><strong>${p.score ?? '-'}</strong></div><div class="bar-bg"><div class="bar-fill" style="width:${scPct}%;background:#38bdf8;"></div></div></td>
-            <td>科研 ${p.science ?? '-'} / 文化 ${p.culture ?? '-'}</td>
-            <td><div>${p.military ?? '-'}</div><div class="bar-bg"><div class="bar-fill" style="width:${milPct}%;background:#f59e0b;"></div></div></td>
-            <td>${pills || '<span class="muted">尚在前期积累</span>'}</td>
-          </tr>`;
-        }).join('');
-
-        const pls = [...(data.plans || [])].reverse();
-        document.getElementById('plans-list').innerHTML = pls.length ? pls.map(pl => {
-          const pris = (pl.priorities || []).slice(0, 4).map(x => `<span class="pill amber">${esc(x)}</span>`).join('');
-          const vp = pl.victory_path ? `<span class="pill blue">主攻方向：${esc(fmtVictoryPath(pl.victory_path))}</span>` : '';
-          const gr = pl.gold_reserve && pl.gold_reserve.amount > 0 ? `<span class="pill green">国库预留 ${pl.gold_reserve.amount} 金：${esc(pl.gold_reserve.reason || '')}</span>` : '';
-          const wp = pl.war_prep && pl.war_prep.stage && pl.war_prep.stage !== 'NONE' ? `<span class="pill red">军情状态：${esc(WAR_ZH[pl.war_prep.stage] || pl.war_prep.stage)}${pl.war_prep.note ? ' · ' + esc(pl.war_prep.note) : ''}</span>` : '';
-          const head = pl.headline_zh ? ` — <span style="color:#fcd34d;">${esc(pl.headline_zh)}</span>` : '';
-          const subPlan = (pl.research_plan || pl.civic_plan || pl.diplomacy_plan || pl.spending_plan) ? `
-            <details class="mind-details">
-              <summary>展开查看该回合具体分线部署（科研 / 市政 / 资金 / 外交）</summary>
-              <div class="mind-grid">
-                ${pl.assessment ? `<div><strong>局势评估：</strong>${esc(pl.assessment)}</div>` : ''}
-                ${pl.research_plan ? `<div><strong>科研规划：</strong>${esc(pl.research_plan)}</div>` : ''}
-                ${pl.civic_plan ? `<div><strong>市政规划：</strong>${esc(pl.civic_plan)}</div>` : ''}
-                ${pl.spending_plan ? `<div><strong>资金运用：</strong>${esc(pl.spending_plan)}</div>` : ''}
-                ${pl.diplomacy_plan ? `<div><strong>外交筹谋：</strong>${esc(pl.diplomacy_plan)}</div>` : ''}
-              </div>
-            </details>` : '';
-          return `<div class="mind-card">
-            <div class="row" style="justify-content:space-between;">
-              <div><strong>第 ${pl.turn ?? '?'} 回合 · ${esc(pl.civ_zh || '')}${pl.leader_zh ? '（' + esc(pl.leader_zh) + '）' : ''}</strong>${head}</div>
-              <span class="pill amber">系统二 · 长远战略推演</span>
-            </div>
-            <div class="mind-quote">“${esc(pl.inner_monologue_zh || pl.strategy || '正在评估当前各国局势与下一阶段布局。')}”</div>
-            <div>${vp}${gr}${wp}${pris}</div>
-            ${subPlan}
-          </div>`;
-        }).join('') : '<div class="muted">将在本局首个战略推演节点生成第一份 AI 领袖自白，请稍候...</div>';
-
-        renderS1Dist(data);
-        const evs = (data.events || []).slice(-60).reverse();
-        document.getElementById('events-list').innerHTML = evs.length ? evs.map(e => {
-          const latTxt = e.latency_ms ? `耗时 ${(e.latency_ms / 1000).toFixed(2)} 秒` : '';
-          const evalTxt = e.slots_evaluated ? `权衡 ${e.slots_evaluated} 项待办 → 下发 ${e.actions_executed ?? 0} 条` : '';
-          const confTxt = e.end_turn && e.end_turn_confidence != null ? `收尾把握 ${e.end_turn_confidence}%` : '';
-          const stepsHtml = (e.steps && e.steps.length)
-            ? `<ul class="step-list">${e.steps.map(st => {
-                const cm = CAT_META[st.category] || { label: st.cat_zh || '操作', cls: 'gray' };
-                return `<li class="step-row"><span class="pill ${cm.cls}">${esc(st.cat_zh || cm.label)}</span><span style="flex:1;">${esc(st.detail)}</span><span class="pill green">${esc(st.status_zh || '已生效')}</span></li>`;
-              }).join('')}</ul>`
-            : `<div style="margin-top:5px;font-size:13px;">${esc(e.text_zh || '完成本波战术动作')}</div>`;
-          return `<div class="wave-card">
-            <div class="row" style="justify-content:space-between;">
-              <div><strong>第 ${e.turn ?? '?'} 回合${e.wave ? ' · 第 ' + e.wave + ' 波快思考' : ''}</strong> · ${esc(e.civ_zh || '')}${e.leader_zh ? '（' + esc(e.leader_zh) + '）' : ''}</div>
-              <div class="row" style="gap:4px;">
-                ${latTxt ? `<span class="pill green">${latTxt}</span>` : ''}
-                ${evalTxt ? `<span class="pill blue">${evalTxt}</span>` : ''}
-                ${confTxt ? `<span class="pill gray">${confTxt}</span>` : ''}
-              </div>
-            </div>
-            ${stepsHtml}
-          </div>`;
-        }).join('') : '<div class="muted">等待外部 AI 接管第一个回合后，这里会实时滚屏展示每一步快思考决策...</div>';
-      } catch (_) {}
+        renderAll(data);
+      } catch (_) {
+        // Keep last good state during transient local disconnect
+      } finally {
+        pollInFlight = false;
+      }
     }
-    refresh();
-    setInterval(refresh, 1500);
+
+    function schedulePoll() {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      if (isShuttingDown || document.hidden) return;
+      pollTimer = setTimeout(async () => {
+        pollTimer = null;
+        await refresh(false);
+        schedulePoll();
+      }, 1500);
+    }
+
+    // Event Delegation & Lifecycle Listeners (Zero Inline Handlers)
+    document.addEventListener('click', evt => {
+      const actionEl = evt.target.closest('[data-action]');
+      if (actionEl) {
+        const act = actionEl.dataset.action;
+        if (act === 'toggle-theme') {
+          setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+        } else if (act === 'open-portal') {
+          handleOpenPortal(actionEl);
+        } else if (act === 'check-update') {
+          handleCheckUpdate(actionEl);
+        } else if (act === 'apply-update') {
+          handleApplyUpdate(actionEl);
+        } else if (act === 'shutdown') {
+          if (latestState && latestState.running) openExitModal();
+          else performShutdown(actionEl);
+        } else if (act === 'cancel-exit') {
+          closeExitModal();
+        } else if (act === 'confirm-exit') {
+          performShutdown(actionEl);
+        } else if (act === 'toggle-settings') {
+          cfgOpen = !cfgOpen;
+          syncSettingsVisibility();
+        } else if (act === 'launch-game') {
+          handleLaunchGame(actionEl);
+        } else if (act === 'refresh-game') {
+          handleRefreshGame(actionEl);
+        } else if (act === 'start-session') {
+          handleStartSession(actionEl);
+        } else if (act === 'stop-session') {
+          handleStopSession(actionEl);
+        } else if (act === 'toggle-plans') {
+          plansOpen = !plansOpen;
+          if (latestState) renderPlans(latestState, true);
+        } else if (act === 'more-events') {
+          visibleEventLimit += 60;
+          if (latestState) renderEvents(latestState, true);
+        } else if (act === 'dismiss-error') {
+          if (latestState && latestState.fatal_error) dismissedFatalError = latestState.fatal_error;
+          showErr('');
+        } else if (act === 'dismiss-toast') {
+          showToast('');
+        }
+        return;
+      }
+
+      const presetEl = evt.target.closest('[data-preset]');
+      if (presetEl) {
+        pickPreset(presetEl.dataset.preset);
+        return;
+      }
+
+      const metricEl = evt.target.closest('[data-metric]');
+      if (metricEl) {
+        chartMetric = metricEl.dataset.metric;
+        document.querySelectorAll('#chart-tabs button').forEach(b => {
+          const active = b.dataset.metric === chartMetric;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        if (latestState) renderTrendChart(latestState, true);
+        return;
+      }
+
+      const filterEl = evt.target.closest('[data-filter-pid]');
+      if (filterEl) {
+        const raw = filterEl.dataset.filterPid;
+        liveCivFilter = raw === '' ? null : Number(raw);
+        if (latestState) {
+          renderLiveCivFilters(latestState);
+          renderPlans(latestState, true);
+          renderEvents(latestState, true);
+        }
+        return;
+      }
+
+      if (evt.target === $('exit-modal')) {
+        closeExitModal();
+      }
+    });
+
+    $('settings-form').addEventListener('submit', handleSaveSettings);
+    $('inp-server').addEventListener('input', () => { dirtyFields.server = true; });
+    $('inp-map').addEventListener('change', () => { dirtyFields.map = true; });
+
+    $('civ-grid').addEventListener('change', evt => {
+      const cb = evt.target.closest('input[type="checkbox"][data-civ-id]');
+      if (!cb || cb.disabled) return;
+      const id = Number(cb.dataset.civId);
+      if (cb.checked) selectedIds.add(id);
+      else selectedIds.delete(id);
+      hasInitializedSelection = true;
+
+      const card = cb.closest('[data-civ-card]');
+      if (card) {
+        card.classList.toggle('selected', cb.checked);
+        const pill = card.querySelector('.pill');
+        if (pill) {
+          pill.className = cb.checked ? 'pill blue' : 'pill gray';
+          pill.textContent = cb.checked ? '外部 AI 托管' : '保持原版 AI';
+        }
+      }
+      const visible = ((latestState && latestState.game && latestState.game.players) || []).filter(p => p.id < 62 && p.alive);
+      sigCivGrid = civGridSignature(visible);
+      updateStartControls();
+    });
+
+    // Preserve <details> open state across polls (toggle does not bubble -> capture=true)
+    $('plans-list').addEventListener('toggle', evt => {
+      const det = evt.target;
+      if (!det || det.tagName !== 'DETAILS') return;
+      const key = det.dataset.planKey;
+      if (!key) return;
+      if (det.open) openPlanKeys.add(key);
+      else openPlanKeys.delete(key);
+    }, true);
+
+    // Chart Hover Interactions
+    const chartEl = $('trend-chart');
+    chartEl.addEventListener('mousemove', evt => handleChartHover(evt.clientX));
+    chartEl.addEventListener('mouseleave', hideChartHover);
+    chartEl.addEventListener('touchmove', evt => {
+      if (evt.touches && evt.touches[0]) handleChartHover(evt.touches[0].clientX);
+    }, { passive: true });
+    chartEl.addEventListener('touchend', hideChartHover);
+
+    // Keyboard Ergonomics
+    document.addEventListener('keydown', evt => {
+      if (evt.key === 'Escape' && $('exit-modal').classList.contains('show')) {
+        closeExitModal();
+      }
+    });
+
+    // Cross-tab Theme Sync
+    window.addEventListener('storage', evt => {
+      if (evt.key === 'civ6_theme') {
+        if (evt.newValue === 'dark') document.documentElement.dataset.theme = 'dark';
+        else delete document.documentElement.dataset.theme;
+        syncThemeButton();
+      }
+    });
+
+    // Pause Polling When Tab Hidden, Refresh Immediately On Resume
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+      } else if (!isShuttingDown) {
+        refresh(false).then(schedulePoll);
+      }
+    });
+
+    // Boot
+    syncThemeButton();
+    refresh(true).then(schedulePoll);
+  })();
   </script>
 </body>
 </html>

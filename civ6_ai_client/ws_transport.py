@@ -81,6 +81,25 @@ def read_server_frame(sock: socket.socket) -> tuple[int, bytes, bool]:
     return opcode, payload, fin
 
 
+def _enable_tcp_keepalive(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except OSError:
+        return
+    if os.name == "nt" and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+        try:
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 30000, 5000))
+        except OSError:
+            pass
+    else:
+        for opt, val in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, opt):
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+                except OSError:
+                    pass
+
+
 class WebSocketClient:
     """Thread-safe RFC 6455 client supporting ws:// and wss://."""
 
@@ -115,70 +134,73 @@ class WebSocketClient:
             path = f"{path}?{parsed.query}"
 
         raw = socket.create_connection((host, port), timeout=self.timeout)
-        if scheme == "wss":
-            ctx = self.ssl_context or ssl.create_default_context()
-            sock: socket.socket = ctx.wrap_socket(raw, server_hostname=host)
-        else:
-            sock = raw
-        sock.settimeout(self.timeout)
+        sock: socket.socket = raw
+        try:
+            _enable_tcp_keepalive(raw)
+            if scheme == "wss":
+                ctx = self.ssl_context or ssl.create_default_context()
+                sock = ctx.wrap_socket(raw, server_hostname=host)
+            sock.settimeout(self.timeout)
 
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        expected_accept = base64.b64encode(
-            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
-        ).decode("ascii")
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            expected_accept = base64.b64encode(
+                hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
 
-        host_hdr = host if ((scheme == "ws" and port == 80) or (scheme == "wss" and port == 443)) else f"{host}:{port}"
-        req_lines = [
-            f"GET {path} HTTP/1.1",
-            f"Host: {host_hdr}",
-            "Upgrade: websocket",
-            "Connection: Upgrade",
-            f"Sec-WebSocket-Key: {key}",
-            "Sec-WebSocket-Version: 13",
-        ]
-        for k, v in self.headers.items():
-            if v is not None and str(v):
-                req_lines.append(f"{k}: {v}")
-        req_lines.append("")
-        req_lines.append("")
-        sock.sendall("\r\n".join(req_lines).encode("utf-8"))
+            host_hdr = host if ((scheme == "ws" and port == 80) or (scheme == "wss" and port == 443)) else f"{host}:{port}"
+            req_lines = [
+                f"GET {path} HTTP/1.1",
+                f"Host: {host_hdr}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for k, v in self.headers.items():
+                if v is not None and str(v):
+                    req_lines.append(f"{k}: {v}")
+            req_lines.append("")
+            req_lines.append("")
+            sock.sendall("\r\n".join(req_lines).encode("utf-8"))
 
-        buf = bytearray()
-        while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
-            if not chunk:
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise WebSocketError("Server closed connection during WebSocket handshake")
+                buf.extend(chunk)
+                if len(buf) > 65536:
+                    raise WebSocketError("Oversized HTTP upgrade response")
+
+            head_end = buf.index(b"\r\n\r\n")
+            head_text = bytes(buf[:head_end]).decode("utf-8", errors="replace")
+            extra = bytes(buf[head_end + 4 :])
+            if extra:
+                # Put unparsed WebSocket bytes back behind a simple buffered reader wrapper if needed.
+                sock = _PrefixedSocket(sock, extra)
+
+            lines = head_text.split("\r\n")
+            status_line = lines[0] if lines else ""
+            parts = status_line.split(" ", 2)
+            if len(parts) < 2 or parts[1] != "101":
+                raise WebSocketError(f"WebSocket upgrade rejected: {status_line}")
+
+            resp_headers: dict[str, str] = {}
+            for ln in lines[1:]:
+                if ":" in ln:
+                    hk, hv = ln.split(":", 1)
+                    resp_headers[hk.strip().lower()] = hv.strip()
+            if resp_headers.get("sec-websocket-accept") != expected_accept:
+                raise WebSocketError("Invalid Sec-WebSocket-Accept header")
+
+            sock.settimeout(None)
+            self._sock = sock
+        except BaseException:
+            try:
                 sock.close()
-                raise WebSocketError("Server closed connection during WebSocket handshake")
-            buf.extend(chunk)
-            if len(buf) > 65536:
-                sock.close()
-                raise WebSocketError("Oversized HTTP upgrade response")
-
-        head_end = buf.index(b"\r\n\r\n")
-        head_text = bytes(buf[:head_end]).decode("utf-8", errors="replace")
-        extra = bytes(buf[head_end + 4 :])
-        if extra:
-            # Put unparsed WebSocket bytes back behind a simple buffered reader wrapper if needed.
-            sock = _PrefixedSocket(sock, extra)
-
-        lines = head_text.split("\r\n")
-        status_line = lines[0] if lines else ""
-        parts = status_line.split(" ", 2)
-        if len(parts) < 2 or parts[1] != "101":
-            sock.close()
-            raise WebSocketError(f"WebSocket upgrade rejected: {status_line}")
-
-        resp_headers: dict[str, str] = {}
-        for ln in lines[1:]:
-            if ":" in ln:
-                hk, hv = ln.split(":", 1)
-                resp_headers[hk.strip().lower()] = hv.strip()
-        if resp_headers.get("sec-websocket-accept") != expected_accept:
-            sock.close()
-            raise WebSocketError("Invalid Sec-WebSocket-Accept header")
-
-        sock.settimeout(None)
-        self._sock = sock
+            except OSError:
+                pass
+            raise
 
     def send_text(self, text: str) -> None:
         self._send_raw(OP_TEXT, text.encode("utf-8"))
@@ -233,7 +255,12 @@ class WebSocketClient:
         """Serve synchronous Reverse-RPC calls from Cloud Brain until closed."""
         try:
             while not self._closed.is_set():
-                raw = self.recv_message()
+                try:
+                    raw = self.recv_message()
+                except (OSError, EOFError):
+                    if self._closed.is_set():
+                        break
+                    raise
                 if raw is None:
                     break
                 msg = json.loads(raw)

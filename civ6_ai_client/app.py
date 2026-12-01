@@ -75,10 +75,12 @@ class DesktopController:
         self.settings = load_settings()
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._probe_lock = threading.Lock()
         self._ws: WebSocketClient | None = None
         self._guard: ClientRPCHandler | None = None
         self._session_thread: threading.Thread | None = None
         self._starting: bool = False
+        self._stop_requested: bool = False
         self._latest_manifest: dict[str, Any] | None = None
         self._launched_at: float | None = None
         self._seen_pids: dict[int, float] = {}
@@ -124,81 +126,82 @@ class DesktopController:
 
     def poll_game_once(self, *, allow_while_starting: bool = False) -> dict[str, Any]:
         """Probe local Steam Civ 6 DX11 + FireTuner status without modifying game state."""
-        with self._lock:
-            if (not allow_while_starting and self._starting) or (
-                self._session_thread is not None and self._session_thread.is_alive()
-            ):
-                return self.spectator.snapshot().get("game", {})
-            launched_at = self._launched_at
-
-        now = time.monotonic()
-        pids = civ6_locator.find_civ6_pids()
-        if not pids:
-            if launched_at is not None and (now - launched_at) < self._LAUNCH_HANDOFF_SECONDS:
-                info = {"status": "launching", "turn": None, "game_id": None, "players": []}
-                self.spectator.update_control(game=info)
-                return info
+        with self._probe_lock:
             with self._lock:
-                self._launched_at = None
-                self._seen_pids.clear()
-                self._tuner_ok_pids.clear()
-            info = {"status": "not_running", "turn": None, "game_id": None, "players": []}
-            self.spectator.update_control(game=info)
-            return info
+                if (not allow_while_starting and self._starting) or (
+                    self._session_thread is not None and self._session_thread.is_alive()
+                ):
+                    return self.spectator.snapshot().get("game", {})
+                launched_at = self._launched_at
 
-        pid_set = set(pids)
-        with self._lock:
-            for pid in list(self._seen_pids):
-                if pid not in pid_set:
-                    self._seen_pids.pop(pid, None)
-            self._tuner_ok_pids.intersection_update(pid_set)
-            for pid in pids:
-                self._seen_pids.setdefault(pid, now)
-            earliest_seen = min(self._seen_pids[pid] for pid in pids)
-            launched_at = self._launched_at
-
-        try:
-            with Tuner() as t:
-                with self._lock:
-                    self._launched_at = None
-                    self._tuner_ok_pids.update(pid_set)
-                states = set(t.states.values())
-                if "InGame" not in states or "GameCore_Tuner" not in states:
-                    info = {"status": "menu", "turn": None, "game_id": None, "players": []}
+            now = time.monotonic()
+            pids = civ6_locator.find_civ6_pids()
+            if not pids:
+                if launched_at is not None and (now - launched_at) < self._LAUNCH_HANDOFF_SECONDS:
+                    info = {"status": "launching", "turn": None, "game_id": None, "players": []}
                     self.spectator.update_control(game=info)
                     return info
-                ctx = game_context(t)
-        except OSError:
+                with self._lock:
+                    self._launched_at = None
+                    self._seen_pids.clear()
+                    self._tuner_ok_pids.clear()
+                info = {"status": "not_running", "turn": None, "game_id": None, "players": []}
+                self.spectator.update_control(game=info)
+                return info
+
+            pid_set = set(pids)
             with self._lock:
-                had_tuner_ok = bool(self._tuner_ok_pids & pid_set)
-            if had_tuner_ok:
-                info = {"status": "loading", "turn": None, "game_id": None, "players": []}
-            elif (launched_at is not None and (now - launched_at) < self._LAUNCH_GRACE_SECONDS) or (
-                (now - earliest_seen) < self._NEW_PID_GRACE_SECONDS
-            ):
-                info = {"status": "launching", "turn": None, "game_id": None, "players": []}
-            else:
-                info = {"status": "running_no_tuner", "turn": None, "game_id": None, "players": []}
-            self.spectator.update_control(game=info)
-            return info
-        except RuntimeError as exc:
-            info = {"status": "menu", "turn": None, "game_id": None, "players": [], "detail": str(exc)}
-            self.spectator.update_control(game=info)
-            return info
+                for pid in list(self._seen_pids):
+                    if pid not in pid_set:
+                        self._seen_pids.pop(pid, None)
+                self._tuner_ok_pids.intersection_update(pid_set)
+                for pid in pids:
+                    self._seen_pids.setdefault(pid, now)
+                earliest_seen = min(self._seen_pids[pid] for pid in pids)
+                launched_at = self._launched_at
 
-        if ctx.get("is_multiplayer") is True:
-            info = {"status": "multiplayer_blocked", "turn": ctx.get("turn"), "game_id": ctx.get("game_id"), "players": []}
+            try:
+                with Tuner() as t:
+                    with self._lock:
+                        self._launched_at = None
+                        self._tuner_ok_pids.update(pid_set)
+                    states = set(t.states.values())
+                    if "InGame" not in states or "GameCore_Tuner" not in states:
+                        info = {"status": "menu", "turn": None, "game_id": None, "players": []}
+                        self.spectator.update_control(game=info)
+                        return info
+                    ctx = game_context(t)
+            except OSError:
+                with self._lock:
+                    had_tuner_ok = bool(self._tuner_ok_pids & pid_set)
+                if had_tuner_ok:
+                    info = {"status": "loading", "turn": None, "game_id": None, "players": []}
+                elif (launched_at is not None and (now - launched_at) < self._LAUNCH_GRACE_SECONDS) or (
+                    (now - earliest_seen) < self._NEW_PID_GRACE_SECONDS
+                ):
+                    info = {"status": "launching", "turn": None, "game_id": None, "players": []}
+                else:
+                    info = {"status": "running_no_tuner", "turn": None, "game_id": None, "players": []}
+                self.spectator.update_control(game=info)
+                return info
+            except RuntimeError as exc:
+                info = {"status": "menu", "turn": None, "game_id": None, "players": [], "detail": str(exc)}
+                self.spectator.update_control(game=info)
+                return info
+
+            if ctx.get("is_multiplayer") is True:
+                info = {"status": "multiplayer_blocked", "turn": ctx.get("turn"), "game_id": ctx.get("game_id"), "players": []}
+                self.spectator.update_control(game=info)
+                return info
+
+            info = {
+                "status": "ingame_ready",
+                "turn": ctx.get("turn"),
+                "game_id": ctx.get("game_id"),
+                "players": list(ctx.get("players") or ()),
+            }
             self.spectator.update_control(game=info)
             return info
-
-        info = {
-            "status": "ingame_ready",
-            "turn": ctx.get("turn"),
-            "game_id": ctx.get("game_id"),
-            "players": list(ctx.get("players") or ()),
-        }
-        self.spectator.update_control(game=info)
-        return info
 
     def start_game_loop_poller(self) -> None:
         def _loop() -> None:
@@ -268,7 +271,9 @@ class DesktopController:
                 self.sync_server_state()
             if not self._latest_manifest:
                 raise RuntimeError("当前已是最新版本，无可用更新包。")
-            apply_update_and_restart(self._latest_manifest, server_url=self.settings["server_url"])
+            self.stop_session()
+            apply_update_and_restart(self._latest_manifest, server_url=self.settings["server_url"], exit_now=False)
+            self.stop_event.set()
             return {"ok": True}
 
         if path == "/api/portal/open":
@@ -382,12 +387,17 @@ class DesktopController:
                 try:
                     ws = WebSocketClient(ws_url, headers=headers)
                     with self._lock:
+                        if self._stop_requested:
+                            return
                         self._ws = ws
                     self.spectator.push({"kind": "status", "status_zh": "已连云端大脑"})
                     ws.run_rpc_loop(guard.handle, on_event=self.spectator.push)
                 except Exception as exc:
-                    print(f"[ws session error] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-                    self.spectator.push({"kind": "fatal_error", "error_type": type(exc).__name__, "message": str(exc)})
+                    with self._lock:
+                        user_stopped = self._stop_requested
+                    if not user_stopped:
+                        print(f"[ws session error] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                        self.spectator.push({"kind": "fatal_error", "error_type": type(exc).__name__, "message": str(exc)})
                 finally:
                     if ws is not None:
                         ws.close()
@@ -403,6 +413,7 @@ class DesktopController:
 
             th = threading.Thread(target=_runner, name="civ6-ws-session", daemon=True)
             with self._lock:
+                self._stop_requested = False
                 self._guard = guard
                 self._session_thread = th
             th.start()
@@ -413,16 +424,19 @@ class DesktopController:
 
     def stop_session(self) -> None:
         with self._lock:
+            self._stop_requested = True
             ws = self._ws
             guard = self._guard
             th = self._session_thread
+            was_active = bool(ws is not None or guard is not None or (th is not None and th.is_alive()))
         if ws is not None:
             ws.close()
+        if th is not None and th.is_alive():
+            th.join(timeout=8.0)
         if guard is not None:
             guard.close()
-        if th is not None and th.is_alive():
-            th.join(timeout=5.0)
-        self.spectator.update_control(running=False, status_zh="已停止托管（已交回原版 AI）")
+        if was_active:
+            self.spectator.update_control(running=False, status_zh="已停止托管（已交回原版 AI）")
 
 
 def main(argv: list[str] | None = None) -> int:

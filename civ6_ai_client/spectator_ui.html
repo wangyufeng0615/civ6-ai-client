@@ -1493,6 +1493,13 @@
           showToast('正在下载新版本并校验签名，完成后将自动重启客户端...', 0);
           await postApi('/api/update/apply');
         });
+        isShuttingDown = true;
+        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        document.body.innerHTML =
+          '<main class="wrap"><section class="card shutdown-card">' +
+          '<h2 style="margin:0 0 10px;font-size:18px;">更新包校验完成，正在自动重启</h2>' +
+          '<p class="muted" style="font-size:13px;margin:0;">几秒后会自动打开新版本控制台，你可以放心关闭此旧标签页。</p>' +
+          '</section></main>';
       } catch (e) {
         showToast('');
         showErr(e.message);
@@ -1527,6 +1534,7 @@
         showErr('请至少勾选 1 个电脑文明后再开始托管。');
         return;
       }
+      dismissedFatalError = '';
       try {
         await withBusy(btn, '正在连接...', async () => {
           const mapMode = $('inp-map') ? $('inp-map').value : undefined;

@@ -523,6 +523,49 @@ class UpdaterAndAppTests(unittest.TestCase):
             self.assertIn("map_mode=live", ws_seen["url"])
             self.assertEqual(ws_seen["headers"].get("Authorization"), "Bearer civ6_tok_live")
             ctrl.stop_session()
+            # Intentional stop must NOT emit a scary fatal_error banner!
+            snap = st.snapshot()
+            self.assertIsNone(snap.get("fatal_error"))
+            self.assertFalse(snap.get("running"))
+
+    def test_native_op_disarm_skips_firetuner_and_updater_flags_clean(self) -> None:
+        from civ6_ai_client.rpc_guard import ClientRPCHandler
+        from civ6_ai_client import updater
+
+        # 1. native.op (disarm/status) must work even when FireTuner is unreachable
+        class _FakeHooks:
+            def __init__(self) -> None:
+                self.disarmed = False
+                self.closed = 0
+
+            def disarm_only(self) -> dict:
+                self.disarmed = True
+                return {"armed": False}
+
+            def close(self) -> None:
+                self.closed += 1
+
+        guard = ClientRPCHandler(tuner_factory=lambda: (_ for _ in ()).throw(ConnectionRefusedError("tuner down")))
+        hooks = _FakeHooks()
+        guard.hooks = hooks
+        res = guard.handle("native.op", {"op": "disarm"})
+        self.assertEqual(res, {"armed": False})
+        self.assertTrue(hooks.disarmed)
+        # close() is idempotent
+        guard.close()
+        guard.close()
+        self.assertEqual(hooks.closed, 1)
+
+        # 2. Updater uses CREATE_NO_WINDOW without DETACHED_PROCESS and waits on parent PID too
+        self.assertIn("CIV6_UPD_PPID", updater._PS_SWAP_SCRIPT)
+        with mock.patch("sys.frozen", True, create=True), \
+             mock.patch("civ6_ai_client.updater.download_verified_update", return_value=Path("fake.new")), \
+             mock.patch("subprocess.Popen") as mock_popen:
+            updater.apply_update_and_restart({"version": "0.0.2"}, server_url="https://civ6.wangyufeng.org", exit_now=False)
+            mock_popen.assert_called_once()
+            flags = mock_popen.call_args.kwargs.get("creationflags", 0)
+            self.assertTrue(flags & 0x08000000, "CREATE_NO_WINDOW must be set")
+            self.assertFalse(flags & 0x00000008, "DETACHED_PROCESS must NOT be combined with CREATE_NO_WINDOW")
 
 
 if __name__ == "__main__":

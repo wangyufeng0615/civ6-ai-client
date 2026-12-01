@@ -9,6 +9,7 @@ Guarantees the remote Cloud Brain server can NEVER:
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from civ6_ai_client import civ6_locator, local_executors, local_queries
@@ -94,6 +95,7 @@ class ClientRPCHandler:
         self.hooks: Any = None
         self._tuner: Tuner | None = None
         self._human_player: int | None = None
+        self._close_lock = threading.Lock()
 
     def _get_tuner(self) -> Tuner:
         if self._tuner is None:
@@ -140,6 +142,42 @@ class ClientRPCHandler:
             raise
 
     def _dispatch(self, name: str, args: dict[str, Any]) -> Any:
+        # Handle pure in-memory Frida ops BEFORE touching FireTuner so disarm/status never fail if FireTuner dropped.
+        if name == "native.op":
+            if self.hooks is None:
+                raise RuntimeError("Native hooks are not armed")
+            op = str(args.get("op") or "")
+            if op not in ALLOWED_NATIVE_OPS:
+                raise RPCGuardError(f"Blocked native sub-op: {op!r}")
+            if op == "status":
+                return self.hooks.status()
+            if op == "pending_congress":
+                return self.hooks.pending_congress()
+            if op == "congress_receipt":
+                return self.hooks.congress_receipt()
+            if op == "finish_congress_request":
+                self.hooks.finish_congress_request()
+                return {"ok": True}
+            if op == "pending_diplomacy":
+                return self.hooks.pending_diplomacy()
+            if op == "pending_deals":
+                return self.hooks.pending_deals()
+            if op == "offered_deal_quotes":
+                return self.hooks.offered_deal_quotes()
+            if op == "release":
+                player = int(args["player"])
+                if player == self._human_player:
+                    raise RPCGuardError("Refusing to release human player")
+                self.hooks.release(player, int(args["generation"]))
+                return {"ok": True}
+            if op == "clear_grant":
+                self.hooks.clear_grant()
+                return {"ok": True}
+            if op == "disarm":
+                return self.hooks.disarm_only()
+            if op == "diplomacy_types_by_hash":
+                return {str(k): v for k, v in self.hooks.diplomacy_types_by_hash.items()}
+
         t = self._get_tuner()
 
         if name == "game.context":
@@ -207,41 +245,6 @@ class ClientRPCHandler:
                 "native_build": self.native_build,
                 "diplomacy_types_by_hash": {str(k): v for k, v in self.hooks.diplomacy_types_by_hash.items()},
             }
-
-        if name == "native.op":
-            if self.hooks is None:
-                raise RuntimeError("Native hooks are not armed")
-            op = str(args.get("op") or "")
-            if op not in ALLOWED_NATIVE_OPS:
-                raise RPCGuardError(f"Blocked native sub-op: {op!r}")
-            if op == "status":
-                return self.hooks.status()
-            if op == "pending_congress":
-                return self.hooks.pending_congress()
-            if op == "congress_receipt":
-                return self.hooks.congress_receipt()
-            if op == "finish_congress_request":
-                self.hooks.finish_congress_request()
-                return {"ok": True}
-            if op == "pending_diplomacy":
-                return self.hooks.pending_diplomacy()
-            if op == "pending_deals":
-                return self.hooks.pending_deals()
-            if op == "offered_deal_quotes":
-                return self.hooks.offered_deal_quotes()
-            if op == "release":
-                player = int(args["player"])
-                if player == self._human_player:
-                    raise RPCGuardError("Refusing to release human player")
-                self.hooks.release(player, int(args["generation"]))
-                return {"ok": True}
-            if op == "clear_grant":
-                self.hooks.clear_grant()
-                return {"ok": True}
-            if op == "disarm":
-                return self.hooks.disarm_only()
-            if op == "diplomacy_types_by_hash":
-                return {str(k): v for k, v in self.hooks.diplomacy_types_by_hash.items()}
 
         if name == "snapshot.observe":
             player = int(args["player"])
@@ -321,9 +324,11 @@ class ClientRPCHandler:
         raise RPCGuardError(f"Unhandled RPC method: {name!r}")
 
     def close(self) -> None:
-        try:
-            if self.hooks is not None:
-                self.hooks.close()
-        finally:
+        with self._close_lock:
+            hooks = self.hooks
             self.hooks = None
-            self._reset_tuner()
+            try:
+                if hooks is not None:
+                    hooks.close()
+            finally:
+                self._reset_tuner()

@@ -146,7 +146,7 @@ class SpectatorState:
                         retranslated.append(row)
                 self.state["game"] = dict(g, players=retranslated)
             self._bump_rev_locked()
-        self._cached_json = b""
+            self._cached_json = b""
 
     def update_control(self, **fields: Any) -> None:
         with self._lock:
@@ -188,13 +188,14 @@ class SpectatorState:
         if not raw:
             return ""
         s = str(raw)
-        if s in self.zh_map:
-            return self.zh_map[s]
+        zm = self.zh_map
+        if s in zm:
+            return zm[s]
         if s.startswith("CIVILIZATION_"):
             alt = s.removeprefix("CIVILIZATION_")
-            if alt in self.zh_map:
-                return self.zh_map[alt]
-        return _TOKEN_RE.sub(lambda m: self.zh_map.get(m.group(0), m.group(0)), s)
+            if alt in zm:
+                return zm[alt]
+        return _TOKEN_RE.sub(lambda m: zm.get(m.group(0), m.group(0)), s)
 
     def push(self, event: dict[str, Any]) -> dict[str, Any]:
         kind = str(event.get("kind") or "")

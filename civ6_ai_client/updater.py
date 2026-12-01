@@ -174,29 +174,45 @@ def download_verified_update(
 _PS_SWAP_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $pidVal = [int]$env:CIV6_UPD_PID
+$ppidVal = [int]$env:CIV6_UPD_PPID
 $target = $env:CIV6_UPD_TARGET
 $staged = $env:CIV6_UPD_STAGED
 $backup = $env:CIV6_UPD_BACKUP
+$stem = [System.IO.Path]::GetFileNameWithoutExtension($target)
 for ($i = 0; $i -lt 60; $i++) {
-    if (-not (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)) { break }
+    $childAlive = $null -ne (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)
+    $parentProc = if ($ppidVal -gt 0) { Get-Process -Id $ppidVal -ErrorAction SilentlyContinue } else { $null }
+    $parentAlive = ($null -ne $parentProc) -and ($parentProc.ProcessName -eq $stem)
+    if (-not $childAlive -and -not $parentAlive) { break }
     Start-Sleep -Milliseconds 500
 }
 if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
-try {
-    Move-Item -LiteralPath $target -Destination $backup -Force
-    Move-Item -LiteralPath $staged -Destination $target -Force
-    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-} catch {
-    if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {
-        Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+$swapped = $false
+for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    try {
+        Move-Item -LiteralPath $target -Destination $backup -Force
+        Move-Item -LiteralPath $staged -Destination $target -Force
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        $swapped = $true
+        break
+    } catch {
+        if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {
+            Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 500
     }
-    exit 1
 }
+if (-not $swapped) { exit 1 }
 Start-Process -FilePath $target
 """
 
 
-def apply_update_and_restart(manifest: dict[str, Any], *, server_url: str | None = None) -> None:
+def apply_update_and_restart(
+    manifest: dict[str, Any],
+    *,
+    server_url: str | None = None,
+    exit_now: bool = True,
+) -> None:
     """Download, verify, atomically swap the frozen Windows executable (Unicode-safe), and relaunch."""
     if not getattr(sys, "frozen", False):
         raise RuntimeError("当前为源码运行模式，无法自动覆盖 .exe；请直接拉取最新源码运行。")
@@ -210,13 +226,16 @@ def apply_update_and_restart(manifest: dict[str, Any], *, server_url: str | None
     encoded = base64.b64encode(_PS_SWAP_SCRIPT.encode("utf-16le")).decode("ascii")
     env = dict(os.environ)
     env["CIV6_UPD_PID"] = str(os.getpid())
+    env["CIV6_UPD_PPID"] = str(os.getppid()) if hasattr(os, "getppid") else "0"
     env["CIV6_UPD_TARGET"] = str(target_exe)
     env["CIV6_UPD_STAGED"] = str(staged)
     env["CIV6_UPD_BACKUP"] = str(backup_exe)
-    flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
+    # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (never combine with DETACHED_PROCESS, which ignores CREATE_NO_WINDOW)
+    flags = 0x08000000 | 0x00000200 if os.name == "nt" else 0
     subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
         env=env,
         creationflags=flags,
     )
-    os._exit(0)
+    if exit_now:
+        os._exit(0)

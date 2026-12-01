@@ -78,6 +78,7 @@ class DesktopController:
         self._ws: WebSocketClient | None = None
         self._guard: ClientRPCHandler | None = None
         self._session_thread: threading.Thread | None = None
+        self._starting: bool = False
         self._latest_manifest: dict[str, Any] | None = None
         self._launched_at: float | None = None
         self._seen_pids: dict[int, float] = {}
@@ -121,10 +122,12 @@ class DesktopController:
         )
         return {"bootstrap": cfg, "account": account, "update": {k: v for k, v in upd.items() if k != "manifest"}}
 
-    def poll_game_once(self) -> dict[str, Any]:
+    def poll_game_once(self, *, allow_while_starting: bool = False) -> dict[str, Any]:
         """Probe local Steam Civ 6 DX11 + FireTuner status without modifying game state."""
         with self._lock:
-            if self._session_thread is not None and self._session_thread.is_alive():
+            if (not allow_while_starting and self._starting) or (
+                self._session_thread is not None and self._session_thread.is_alive()
+            ):
                 return self.spectator.snapshot().get("game", {})
             launched_at = self._launched_at
 
@@ -316,9 +319,11 @@ class DesktopController:
 
     def start_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            if self._session_thread is not None and self._session_thread.is_alive():
+            if self._starting or (self._session_thread is not None and self._session_thread.is_alive()):
                 raise RuntimeError("当前已有托管会话正在运行")
+            self._starting = True
 
+        try:
             tok = str(self.settings.get("token") or "").strip()
             if not tok:
                 raise RuntimeError("请先在上方填写并保存您的邀请码")
@@ -340,26 +345,37 @@ class DesktopController:
                 if not players_spec:
                     raise ValueError("请指定要托管的文明")
 
-            game = self.poll_game_once()
+            game = self.poll_game_once(allow_while_starting=True)
             if game.get("status") != "ingame_ready":
                 raise RuntimeError("请先进入单人游戏局内地图，再开始托管")
 
             cfg = synced["bootstrap"] or {}
+            map_mode = str(
+                payload.get("map_mode")
+                or self.settings.get("map_mode")
+                or cfg.get("default_map_mode")
+                or "fog"
+            ).strip()
+            if map_mode not in {"fog", "terrain", "live", "none"}:
+                raise ValueError(f"Invalid map_mode: {map_mode!r}")
+
             base_http = normalize_http_base(self.settings["server_url"])
             parsed = urllib.parse.urlsplit(base_http)
             ws_scheme = "wss" if parsed.scheme == "https" else "ws"
             q = {
                 "players": players_spec,
-                "map_mode": str(payload.get("map_mode") or self.settings.get("map_mode") or cfg.get("default_map_mode") or "fog"),
+                "map_mode": map_mode,
                 "client_version": __version__,
             }
             ws_url = urllib.parse.urlunsplit((ws_scheme, parsed.netloc, "/v1/session", urllib.parse.urlencode(q), ""))
             headers = {"Authorization": f"Bearer {tok}"}
 
             self.spectator.reset_session_view("正在连接云端大脑...")
-            self.spectator.update_control(running=True, selected_players=players_val if isinstance(players_val, list) else [players_spec])
+            self.spectator.update_control(
+                running=True,
+                selected_players=players_val if isinstance(players_val, list) else [players_spec],
+            )
             guard = ClientRPCHandler(spectator=self.spectator, native_build=CURRENT_STEAM_BUILD, allow_test_human=False)
-            self._guard = guard
 
             def _runner() -> None:
                 ws = None
@@ -386,9 +402,14 @@ class DesktopController:
                         print(f"[post-session sync warn] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
             th = threading.Thread(target=_runner, name="civ6-ws-session", daemon=True)
-            self._session_thread = th
+            with self._lock:
+                self._guard = guard
+                self._session_thread = th
             th.start()
             return {"ok": True}
+        finally:
+            with self._lock:
+                self._starting = False
 
     def stop_session(self) -> None:
         with self._lock:

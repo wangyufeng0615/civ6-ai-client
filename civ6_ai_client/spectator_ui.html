@@ -1529,7 +1529,8 @@
       }
       try {
         await withBusy(btn, '正在连接...', async () => {
-          await postApi('/api/session/start', { players: Array.from(selectedIds) });
+          const mapMode = $('inp-map') ? $('inp-map').value : undefined;
+          await postApi('/api/session/start', { players: Array.from(selectedIds), map_mode: mapMode });
         });
         showToast('已启动外部 AI 托管对局！');
         await refresh(true);

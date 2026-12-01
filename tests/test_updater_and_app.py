@@ -458,6 +458,72 @@ class UpdaterAndAppTests(unittest.TestCase):
              mock.patch("civ6_ai_client.app.Tuner", side_effect=TimeoutError("map loading freeze")):
             self.assertEqual(ctrl.poll_game_once()["status"], "loading")
 
+    def test_start_session_no_deadlock_and_passes_map_mode(self) -> None:
+        import threading
+
+        st = SpectatorState(zh_map={})
+        with mock.patch(
+            "civ6_ai_client.app.load_settings",
+            return_value={
+                "server_url": "https://civ6.wangyufeng.org",
+                "token": "civ6_tok_live",
+                "remember_token": True,
+                "map_mode": "live",
+            },
+        ):
+            ctrl = DesktopController(st)
+
+        ws_seen: dict = {}
+        ws_started = threading.Event()
+        ws_release = threading.Event()
+
+        class _FakeTunerInGame:
+            states = {1: "InGame", 2: "GameCore_Tuner"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeWS:
+            def __init__(self, url: str, headers: dict | None = None):
+                ws_seen["url"] = url
+                ws_seen["headers"] = dict(headers or {})
+                ws_started.set()
+
+            def run_rpc_loop(self, _handler, on_event=None):
+                ws_release.wait(timeout=3.0)
+
+            def close(self):
+                ws_release.set()
+
+        fake_ctx = {
+            "is_multiplayer": False,
+            "turn": 1,
+            "game_id": "test-g1",
+            "players": [
+                {"id": 0, "human": True, "alive": True},
+                {"id": 1, "human": False, "alive": True},
+                {"id": 2, "human": False, "alive": True},
+            ],
+        }
+        with mock.patch.object(
+            ctrl,
+            "sync_server_state",
+            return_value={"bootstrap": {"default_map_mode": "fog"}, "account": {"label": "ok"}, "update": {"required": False}},
+        ), mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[1234]), \
+            mock.patch("civ6_ai_client.app.Tuner", return_value=_FakeTunerInGame()), \
+            mock.patch("civ6_ai_client.app.game_context", return_value=fake_ctx), \
+            mock.patch("civ6_ai_client.app.WebSocketClient", _FakeWS):
+            res = ctrl.handle_action("/api/session/start", {"players": [1, 2], "map_mode": "live"})
+            self.assertTrue(res["ok"])
+            self.assertTrue(ws_started.wait(timeout=2.0), "WebSocket session thread did not start")
+            self.assertIn("players=1%2C2", ws_seen["url"])
+            self.assertIn("map_mode=live", ws_seen["url"])
+            self.assertEqual(ws_seen["headers"].get("Authorization"), "Bearer civ6_tok_live")
+            ctrl.stop_session()
+
 
 if __name__ == "__main__":
     unittest.main()

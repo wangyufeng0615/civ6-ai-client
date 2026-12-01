@@ -1,0 +1,336 @@
+"""Desktop browser-console entrypoint for h2o的文明6外接AI（客户端）."""
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import webbrowser
+from typing import Any
+
+from civ6_ai_client import APP_NAME_ZH, __version__, civ6_locator
+from civ6_ai_client.local_queries import game_context
+from civ6_ai_client.local_spectator import SpectatorState, start_spectator_server
+from civ6_ai_client.native_hooks import CURRENT_STEAM_BUILD, register_runtime_profile_overrides
+from civ6_ai_client.rpc_guard import ClientRPCHandler
+from civ6_ai_client.settings import load_settings, save_settings, settings_dir
+from civ6_ai_client.tuner import Tuner
+from civ6_ai_client.updater import (
+    apply_update_and_restart,
+    check_for_update,
+    fetch_json,
+    normalize_http_base,
+)
+from civ6_ai_client.ws_transport import ServerFatalError, WebSocketClient, WebSocketError
+
+
+def _setup_frozen_logging() -> None:
+    if sys.stdout is None or sys.stderr is None:
+        log_dir = settings_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        fh = (log_dir / "client.log").open("a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = fh
+        if sys.stderr is None:
+            sys.stderr = fh
+
+
+class DesktopController:
+    """Thread-safe controller backing the localhost Chinese player console UI."""
+
+    def __init__(self, spectator: SpectatorState) -> None:
+        self.spectator = spectator
+        self.settings = load_settings()
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._ws: WebSocketClient | None = None
+        self._guard: ClientRPCHandler | None = None
+        self._session_thread: threading.Thread | None = None
+        self._latest_manifest: dict[str, Any] | None = None
+        self.spectator.update_control(
+            server_url=self.settings["server_url"],
+            token_configured=bool(self.settings.get("token")),
+            remember_token=bool(self.settings.get("remember_token", True)),
+            map_mode=str(self.settings.get("map_mode") or "fog"),
+        )
+
+    def sync_server_state(self) -> dict[str, Any]:
+        """Fetch /v1/bootstrap, /v1/me (when token set), and /v1/update/manifest.json."""
+        base = normalize_http_base(self.settings["server_url"])
+        boot = fetch_json(f"{base}/v1/bootstrap", timeout=8.0)
+        cfg = boot.get("config") if isinstance(boot.get("config"), dict) else {}
+        register_runtime_profile_overrides(cfg.get("native_profiles_override"))
+        self.spectator.update_control(bootstrap=cfg)
+
+        tok = str(self.settings.get("token") or "").strip()
+        account: dict[str, Any] | None = None
+        if tok:
+            try:
+                me = fetch_json(f"{base}/v1/me", headers={"Authorization": f"Bearer {tok}"}, timeout=8.0)
+                account = me.get("account") if isinstance(me, dict) else None
+            except urllib.error.HTTPError as exc:
+                raw_err = exc.read(1024).decode("utf-8", errors="replace")
+                exc.close()
+                raise RuntimeError(f"Token 验证失败 (HTTP {exc.code}): {raw_err}") from None
+        self.spectator.update_control(account=account, token_configured=bool(tok))
+
+        upd = check_for_update(
+            base,
+            current_version=__version__,
+            min_client_version=cfg.get("min_client_version"),
+            timeout=8.0,
+        )
+        self._latest_manifest = upd.get("manifest")
+        self.spectator.update_control(
+            update={k: v for k, v in upd.items() if k != "manifest"},
+        )
+        return {"bootstrap": cfg, "account": account, "update": {k: v for k, v in upd.items() if k != "manifest"}}
+
+    def poll_game_once(self) -> dict[str, Any]:
+        """Probe local Steam Civ 6 DX11 + FireTuner status without modifying game state."""
+        with self._lock:
+            if self._session_thread is not None and self._session_thread.is_alive():
+                return self.spectator.snapshot().get("game", {})
+        pids = civ6_locator.find_civ6_pids()
+        if not pids:
+            info = {"status": "not_running", "turn": None, "game_id": None, "players": []}
+            self.spectator.update_control(game=info)
+            return info
+        try:
+            with Tuner() as t:
+                states = set(t.states.values())
+                if "InGame" not in states or "GameCore_Tuner" not in states:
+                    info = {"status": "menu", "turn": None, "game_id": None, "players": []}
+                    self.spectator.update_control(game=info)
+                    return info
+                ctx = game_context(t)
+        except OSError:
+            info = {"status": "running_no_tuner", "turn": None, "game_id": None, "players": []}
+            self.spectator.update_control(game=info)
+            return info
+        except RuntimeError as exc:
+            info = {"status": "menu", "turn": None, "game_id": None, "players": [], "detail": str(exc)}
+            self.spectator.update_control(game=info)
+            return info
+
+        if ctx.get("is_multiplayer") is True:
+            info = {"status": "multiplayer_blocked", "turn": ctx.get("turn"), "game_id": ctx.get("game_id"), "players": []}
+            self.spectator.update_control(game=info)
+            return info
+
+        info = {
+            "status": "ingame_ready",
+            "turn": ctx.get("turn"),
+            "game_id": ctx.get("game_id"),
+            "players": list(ctx.get("players") or ()),
+        }
+        self.spectator.update_control(game=info)
+        return info
+
+    def start_game_loop_poller(self) -> None:
+        def _loop() -> None:
+            while not self.stop_event.is_set():
+                try:
+                    self.poll_game_once()
+                except Exception as exc:
+                    print(f"[game poll warn] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                self.stop_event.wait(2.5)
+
+        threading.Thread(target=_loop, name="civ6-game-poll", daemon=True).start()
+
+    def handle_action(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if path == "/api/settings":
+            new_cfg = {
+                "server_url": normalize_http_base(str(payload.get("server_url") or self.settings["server_url"])),
+                "token": str(payload.get("token") if "token" in payload else self.settings.get("token", "")).strip(),
+                "remember_token": bool(payload.get("remember_token", self.settings.get("remember_token", True))),
+                "map_mode": str(payload.get("map_mode") or self.settings.get("map_mode", "fog")),
+            }
+            if new_cfg["map_mode"] not in {"fog", "terrain", "live", "none"}:
+                raise ValueError("Invalid map_mode")
+            old = dict(self.settings)
+            self.settings = new_cfg
+            try:
+                synced = self.sync_server_state()
+            except Exception:
+                self.settings = old
+                raise
+            save_settings(new_cfg)
+            self.spectator.update_control(
+                server_url=new_cfg["server_url"],
+                token_configured=bool(new_cfg["token"]),
+                remember_token=new_cfg["remember_token"],
+                map_mode=new_cfg["map_mode"],
+            )
+            return {"ok": True, **synced}
+
+        if path == "/api/game/launch":
+            if civ6_locator.find_civ6_pids():
+                raise RuntimeError("检测到《文明 6》已在运行；如果是从 Steam 直接点开的，请先关闭后再点击一键启动。")
+            proc = civ6_locator.launch_civ6_dx11("127.0.0.2")
+            return {"ok": True, "pid": proc.pid}
+
+        if path == "/api/game/refresh":
+            return {"ok": True, "game": self.poll_game_once()}
+
+        if path == "/api/update/check":
+            return {"ok": True, **self.sync_server_state()}
+
+        if path == "/api/update/apply":
+            if not self._latest_manifest:
+                self.sync_server_state()
+            if not self._latest_manifest:
+                raise RuntimeError("当前已是最新版本，无可用更新包。")
+            apply_update_and_restart(self._latest_manifest, server_url=self.settings["server_url"])
+            return {"ok": True}
+
+        if path == "/api/session/start":
+            return self.start_session(payload)
+
+        if path == "/api/session/stop":
+            self.stop_session()
+            return {"ok": True}
+
+        if path == "/api/app/shutdown":
+            self.stop_session()
+            self.stop_event.set()
+            return {"ok": True}
+
+        raise ValueError(f"Unsupported endpoint: {path}")
+
+    def start_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._session_thread is not None and self._session_thread.is_alive():
+                raise RuntimeError("当前已有托管会话正在运行")
+
+            tok = str(self.settings.get("token") or "").strip()
+            if not tok:
+                raise RuntimeError("请先在上方填写并保存您的连接 Token")
+
+            synced = self.sync_server_state()
+            upd = synced["update"]
+            if upd.get("required"):
+                raise RuntimeError(
+                    f"服务端要求最低客户端版本 v{synced['bootstrap'].get('min_client_version')}，请先点击“立即更新”。"
+                )
+
+            players_val = payload.get("players")
+            if isinstance(players_val, list):
+                if not players_val:
+                    raise ValueError("请至少勾选 1 个要托管的电脑文明")
+                players_spec = ",".join(str(int(x)) for x in players_val)
+            else:
+                players_spec = str(players_val or "rival").strip()
+                if not players_spec:
+                    raise ValueError("请指定要托管的文明")
+
+            game = self.poll_game_once()
+            if game.get("status") != "ingame_ready":
+                raise RuntimeError("请先进入单人游戏局内地图，再开始托管")
+
+            cfg = synced["bootstrap"] or {}
+            base_http = normalize_http_base(self.settings["server_url"])
+            parsed = urllib.parse.urlsplit(base_http)
+            ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+            q = {
+                "players": players_spec,
+                "map_mode": str(payload.get("map_mode") or self.settings.get("map_mode") or cfg.get("default_map_mode") or "fog"),
+                "client_version": __version__,
+            }
+            ws_url = urllib.parse.urlunsplit((ws_scheme, parsed.netloc, "/v1/session", urllib.parse.urlencode(q), ""))
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            self.spectator.reset_session_view("正在连接云端大脑...")
+            self.spectator.update_control(running=True, selected_players=players_val if isinstance(players_val, list) else [players_spec])
+            guard = ClientRPCHandler(spectator=self.spectator, native_build=CURRENT_STEAM_BUILD, allow_test_human=False)
+            self._guard = guard
+
+            def _runner() -> None:
+                ws = None
+                try:
+                    ws = WebSocketClient(ws_url, headers=headers)
+                    with self._lock:
+                        self._ws = ws
+                    self.spectator.push({"kind": "status", "status_zh": "已连云端大脑"})
+                    ws.run_rpc_loop(guard.handle, on_event=self.spectator.push)
+                except (ServerFatalError, WebSocketError, OSError, RuntimeError) as exc:
+                    self.spectator.push({"kind": "fatal_error", "error_type": type(exc).__name__, "message": str(exc)})
+                finally:
+                    if ws is not None:
+                        ws.close()
+                    guard.close()
+                    with self._lock:
+                        self._ws = None
+                        self._guard = None
+                    self.spectator.update_control(running=False)
+                    try:
+                        self.sync_server_state()
+                    except Exception:
+                        pass
+
+            th = threading.Thread(target=_runner, name="civ6-ws-session", daemon=True)
+            self._session_thread = th
+            th.start()
+            return {"ok": True}
+
+    def stop_session(self) -> None:
+        with self._lock:
+            ws = self._ws
+            guard = self._guard
+            th = self._session_thread
+        if ws is not None:
+            ws.close()
+        if guard is not None:
+            guard.close()
+        if th is not None and th.is_alive():
+            th.join(timeout=5.0)
+        self.spectator.update_control(running=False, status_zh="已停止托管（已交回原版 AI）")
+
+
+def main(argv: list[str] | None = None) -> int:
+    _setup_frozen_logging()
+    ap = argparse.ArgumentParser(description=APP_NAME_ZH)
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true")
+    args = ap.parse_args(argv)
+
+    spectator = SpectatorState()
+    ctrl = DesktopController(spectator)
+    httpd, _, _ = start_spectator_server("127.0.0.1", args.port, spectator, action_handler=ctrl.handle_action)
+    actual_port = httpd.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}/"
+
+    # Non-blocking initial server sync + live game poller
+    threading.Thread(target=lambda: _safe_init_sync(ctrl), daemon=True).start()
+    ctrl.start_game_loop_poller()
+
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception as exc:
+            print(f"[看板警告] 自动打开浏览器失败 ({type(exc).__name__}): {exc}", file=sys.stderr, flush=True)
+    print(f"[{APP_NAME_ZH}] 控制台已就绪：{url}", flush=True)
+
+    try:
+        while not ctrl.stop_event.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctrl.stop_session()
+        httpd.shutdown()
+        httpd.server_close()
+    return 0
+
+
+def _safe_init_sync(ctrl: DesktopController) -> None:
+    try:
+        ctrl.sync_server_state()
+    except Exception as exc:
+        ctrl.spectator.update_control(status_zh=f"连接云端失败：{exc}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

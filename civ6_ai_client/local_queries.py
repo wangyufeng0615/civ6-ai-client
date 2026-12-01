@@ -14,10 +14,11 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from civ6_ai_client import package_root
 from civ6_ai_client.tuner import Tuner
 
 
-LUA_DIR = Path(__file__).resolve().parent / "lua_ops"
+LUA_DIR = package_root() / "lua_ops"
 _CACHE_LOCK = threading.Lock()
 _LAST_PROPERTY_RAW: dict[tuple[str, str], tuple[str | None, str | None]] = {}
 _HALF_CAS_MIN_BYTES = 4096

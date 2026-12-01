@@ -14,16 +14,35 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from civ6_ai_client import package_root
 from civ6_ai_client.tuner import Tuner
 
 
-HOOKS_DIR = Path(__file__).resolve().parent / "hooks"
+HOOKS_DIR = package_root() / "hooks"
 BUILD_PROFILES = {
     "steam-26407122": HOOKS_DIR / "profiles" / "steam-26407122.json",
     "steam-26595377": HOOKS_DIR / "profiles" / "steam-26595377.json",
 }
 CURRENT_STEAM_BUILD = "steam-26595377"
 STEAM_BUILDS = ("steam-26407122", "steam-26595377")
+_RUNTIME_PROFILE_OVERRIDES: dict[str, dict[str, Any]] = {}
+
+
+def register_runtime_profile_overrides(overrides: dict[str, Any] | None) -> None:
+    """Merge server-pushed Civ 6 build profiles without rebuilding the client binary."""
+    if not isinstance(overrides, dict):
+        return
+    for build_name, prof in overrides.items():
+        if isinstance(build_name, str) and build_name.strip() and isinstance(prof, dict):
+            _RUNTIME_PROFILE_OVERRIDES[build_name.strip()] = dict(prof)
+
+
+def resolve_build_profile(native_build: str) -> dict[str, Any]:
+    if native_build in _RUNTIME_PROFILE_OVERRIDES:
+        return dict(_RUNTIME_PROFILE_OVERRIDES[native_build])
+    if native_build in BUILD_PROFILES:
+        return json.loads(BUILD_PROFILES[native_build].read_text(encoding="utf-8"))
+    raise ValueError(f"Unsupported Steam Civ 6 build profile: {native_build!r}")
 
 ADDRESS_LITERAL = re.compile(r"0x[0-9a-f]{5,}")
 CHECK_PAIR = re.compile(r"(0x[0-9a-f]{5,})(\s*,\s*')([0-9a-f]*)(')")
@@ -113,7 +132,7 @@ class NativeHooks:
         self.session = None
         self.script = None
 
-        expected = json.loads(BUILD_PROFILES[native_build].read_text(encoding="utf-8"))
+        expected = resolve_build_profile(native_build)
         self.session = frida.attach(int(pid))
         self.session.on("detached", self._detached)
         try:
@@ -136,10 +155,11 @@ class NativeHooks:
                         context="InGame",
                     )
 
+            is_known_build = native_build in set(STEAM_BUILDS) | set(_RUNTIME_PROFILE_OVERRIDES)
             source = "'use strict';\nconst civaiPlayerOperationReturn=" + str(expected.get("player_operation_return_rva", 0x1B8A4A)) + ";\n"
-            source += "const civaiHoldGreatPersonAwards=" + json.dumps(native_build in STEAM_BUILDS) + ";\n"
+            source += "const civaiHoldGreatPersonAwards=" + json.dumps(is_known_build) + ";\n"
             source += "const civaiTraceGreatPersonAward=" + json.dumps(os.environ.get("CIVAI_TRACE_GP") == "1") + ";\n"
-            source += "const civaiHoldReligionChoices=" + json.dumps(native_build in STEAM_BUILDS) + ";\n"
+            source += "const civaiHoldReligionChoices=" + json.dumps(is_known_build) + ";\n"
             source += (HOOKS_DIR / "native_control.js").read_text(encoding="utf-8")
             if self.diplomacy:
                 source += "\n" + (HOOKS_DIR / "native_diplomacy.js").read_text(encoding="utf-8")

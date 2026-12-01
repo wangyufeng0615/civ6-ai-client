@@ -6,12 +6,13 @@ import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from civ6_ai_client import APP_NAME_ZH, __version__, package_root
 from civ6_ai_client.civ6_locator import load_or_build_zh_dict
 
 
-UI_HTML_PATH = Path(__file__).resolve().parent / "spectator_ui.html"
+UI_HTML_PATH = package_root() / "spectator_ui.html"
 _TOKEN_RE = re.compile(
     r"\b(?:CIVILIZATION|LEADER|TECH|CIVIC|UNIT|BUILDING|DISTRICT|PROJECT|GOVERNMENT|POLICY|"
     r"GOVERNOR|IMPROVEMENT|BELIEF|RESOURCE|ERA|GREAT_PERSON_INDIVIDUAL|GREATWORK|VICTORY|"
@@ -28,6 +29,18 @@ class SpectatorState:
         self._lock = threading.Lock()
         self.zh_map = zh_map if zh_map is not None else load_or_build_zh_dict()
         self.state: dict[str, Any] = {
+            "app_name": APP_NAME_ZH,
+            "app_version": __version__,
+            "server_url": "",
+            "token_configured": False,
+            "remember_token": True,
+            "map_mode": "fog",
+            "account": None,
+            "bootstrap": None,
+            "update": {"available": False, "required": False, "current_version": __version__, "latest_version": __version__},
+            "game": {"status": "not_running", "turn": None, "game_id": None, "players": []},
+            "running": False,
+            "selected_players": [],
             "game_id": None,
             "turn": None,
             "status_zh": "等待连接",
@@ -40,6 +53,33 @@ class SpectatorState:
             "budget_fallback": None,
             "fatal_error": None,
         }
+
+    def update_control(self, **fields: Any) -> None:
+        with self._lock:
+            for k, v in fields.items():
+                if k == "game" and isinstance(v, dict):
+                    translated = []
+                    for p in v.get("players") or ():
+                        row = dict(p)
+                        row.setdefault("civ_zh", self.tr(row.get("civ")) or f"文明 {row.get('id')}")
+                        row.setdefault("leader_zh", self.tr(row.get("leader")))
+                        translated.append(row)
+                    gcopy = dict(v, players=translated)
+                    self.state["game"] = gcopy
+                else:
+                    self.state[k] = v
+
+    def reset_session_view(self, status_zh: str = "已就绪") -> None:
+        with self._lock:
+            self.state["turn"] = None
+            self.state["used_usd"] = 0.0
+            self.state["cap_usd"] = None
+            self.state["players"] = []
+            self.state["events"] = []
+            self.state["victory"] = None
+            self.state["budget_fallback"] = None
+            self.state["fatal_error"] = None
+            self.state["status_zh"] = status_zh
 
     def tr(self, raw: str | None) -> str:
         if not raw:
@@ -153,34 +193,63 @@ def start_spectator_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     state: SpectatorState | None = None,
+    action_handler: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> tuple[ThreadingHTTPServer, SpectatorState, threading.Thread]:
     st = state or SpectatorState()
     html_bytes = UI_HTML_PATH.read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
+        def _send_json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):  # noqa: N802
             if self.path in ("/", "/index.html"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(html_bytes)))
                 self.end_headers()
                 self.wfile.write(html_bytes)
                 return
             if self.path == "/api/state":
-                body = json.dumps(st.snapshot(), ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_json(200, st.snapshot())
                 return
             self.send_response(404)
             self.end_headers()
 
+        def do_POST(self):  # noqa: N802
+            if action_handler is None or not self.path.startswith("/api/"):
+                self._send_json(404, {"ok": False, "error": "Unknown route"})
+                return
+            try:
+                clen = int(self.headers.get("Content-Length") or 0)
+                if clen < 0 or clen > 65536:
+                    self._send_json(413, {"ok": False, "error": "Payload too large"})
+                    return
+                raw = self.rfile.read(clen) if clen > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Request body must be a JSON object")
+                res = action_handler(self.path, payload)
+                self._send_json(200, res)
+            except Exception as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    httpd = ThreadingHTTPServer((host, int(port)), Handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    try:
+        httpd = ThreadingHTTPServer((host, int(port)), Handler)
+    except OSError:
+        if int(port) == 0:
+            raise
+        httpd = ThreadingHTTPServer((host, 0), Handler)
+    thread = threading.Thread(target=httpd.serve_forever, name="civ6-spectator", daemon=True)
     thread.start()
     return httpd, st, thread

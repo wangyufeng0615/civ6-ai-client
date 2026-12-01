@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from civ6_ai_client import package_root
+from civ6_ai_client.asset_loader import read_asset_text
 from civ6_ai_client.tuner import Tuner
 
 
@@ -379,7 +380,7 @@ end"""
 
 
 def lua_text(name: str) -> str:
-    return (LUA_DIR / name).read_text(encoding="utf-8")
+    return read_asset_text(f"lua_ops/{name}")
 
 
 def lua_string(value: Any) -> str:

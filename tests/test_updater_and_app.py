@@ -135,7 +135,7 @@ class UpdaterAndAppTests(unittest.TestCase):
                 httpd.server_close()
 
     def test_version_settings_preserve_token_and_portal_url_guard(self) -> None:
-        self.assertEqual(__version__, "0.2.3")
+        self.assertEqual(__version__, "0.0.1")
         with TemporaryDirectory() as td:
             cfg_path = Path(td) / "settings.json"
             initial = {"server_url": "https://example.org", "token": "civ6_saved_token_1", "remember_token": True, "map_mode": "fog"}
@@ -304,6 +304,88 @@ class UpdaterAndAppTests(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_dpapi_token_encryption_vault_and_updater_https_hardening(self) -> None:
+        import os
+        import tempfile
+        import time
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives import serialization
+        from civ6_ai_client.asset_loader import seal_assets_to_module, unpack_vault_bytes
+        from civ6_ai_client.settings import load_settings, save_settings
+        from civ6_ai_client.updater import apply_update_and_restart, canonical_manifest_bytes, download_verified_update
+
+        # 1. Windows DPAPI encrypts saved invite code on disk and migrates legacy plaintext
+        with tempfile.TemporaryDirectory() as td:
+            cfg_p = Path(td) / "settings.json"
+            save_settings({"token": "civ6_my_secret_invite", "remember_token": True}, path=cfg_p)
+            raw_text = cfg_p.read_text(encoding="utf-8")
+            if os.name == "nt":
+                self.assertNotIn("civ6_my_secret_invite", raw_text)
+                self.assertIn("dpapi:", raw_text)
+            loaded = load_settings(path=cfg_p)
+            self.assertEqual(loaded["token"], "civ6_my_secret_invite")
+
+            # Legacy plaintext migration
+            if os.name == "nt":
+                cfg_p.write_text(json.dumps({"token": "civ6_legacy_plain", "remember_token": True}), encoding="utf-8")
+                migrated = load_settings(path=cfg_p)
+                self.assertEqual(migrated["token"], "civ6_legacy_plain")
+                self.assertNotIn("civ6_legacy_plain", cfg_p.read_text(encoding="utf-8"))
+                self.assertIn("dpapi:", cfg_p.read_text(encoding="utf-8"))
+
+        # 2. AES-256-GCM asset vault hides plaintext & detects tampering
+        src = seal_assets_to_module(
+            {
+                "hooks/demo.js": b"// secret comment\nconst offset = 0x1234;\n",
+                "lua_ops/demo.lua": b"-- lua comment\nlocal x = 1\n",
+                "hooks/profiles/p.json": b'{\n  "rva": 42\n}\n',
+            }
+        )
+        self.assertNotIn("secret comment", src)
+        self.assertNotIn("0x1234", src)
+        self.assertNotIn("lua comment", src)
+        ns: dict = {}
+        exec(src, ns)  # noqa: S102
+        unpacked = ns["decrypt_all"]()
+        self.assertEqual(unpacked["hooks/demo.js"], b"const offset = 0x1234;\n")
+        self.assertEqual(unpacked["lua_ops/demo.lua"], b"local x = 1\n")
+        self.assertEqual(unpacked["hooks/profiles/p.json"], b'{"rva":42}')
+        # Tampered ciphertext fails authentication tag check
+        tampered = bytes([ns["_P"][0] ^ 0xFF]) + ns["_P"][1:]
+        with self.assertRaises(InvalidTag):
+            unpack_vault_bytes(ns["_A"], ns["_B"], ns["_C"], ns["_D"], ns["_N"], tampered)
+
+        # 3. Updater rejects remote HTTP downgrade & version downgrade
+        priv = Ed25519PrivateKey.generate()
+        pub_b64 = base64.b64encode(
+            priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        ).decode("ascii")
+        bad_mf = {
+            "version": "0.0.2",
+            "min_required_version": "0.0.1",
+            "url": "http://evil.example/app.exe",
+            "sha256": "a" * 64,
+            "size": 100,
+            "release_notes_zh": "x",
+        }
+        bad_mf["signature"] = base64.b64encode(priv.sign(canonical_manifest_bytes(bad_mf))).decode("ascii")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaisesRegex(ValueError, "HTTPS"):
+                download_verified_update(bad_mf, Path(td) / "app.exe", public_key_b64=pub_b64)
+
+        with mock.patch("sys.frozen", True, create=True):
+            with self.assertRaisesRegex(ValueError, "降级"):
+                apply_update_and_restart({"version": "0.0.0"})
+
+        # 4. Async zh_dict boots immediately without blocking
+        with mock.patch("civ6_ai_client.local_spectator.load_or_build_zh_dict", return_value={"CIVILIZATION_ROME": "罗马"}):
+            st_async = SpectatorState(async_zh_load=True)
+            for _ in range(50):
+                if st_async.tr("CIVILIZATION_ROME") == "罗马":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(st_async.tr("CIVILIZATION_ROME"), "罗马")
 
 
 if __name__ == "__main__":

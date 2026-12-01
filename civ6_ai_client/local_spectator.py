@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from civ6_ai_client import APP_NAME_ZH, __version__, package_root
-from civ6_ai_client.civ6_locator import load_or_build_zh_dict
+from civ6_ai_client.asset_loader import has_protected_bundle, read_asset_bytes
+from civ6_ai_client.civ6_locator import _UI_ACTION_ZH, load_or_build_zh_dict
 
 
 UI_HTML_PATH = package_root() / "spectator_ui.html"
@@ -26,16 +27,22 @@ _TOKEN_RE = re.compile(
 
 
 class _CachedTemplate:
-    """Thread-safe HTML file cache invalidated automatically by (mtime_ns, size)."""
+    """Thread-safe HTML cache (in-memory vault when compiled, mtime-invalidated in source mode)."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, asset_rel: str = "spectator_ui.html") -> None:
         self._path = path
+        self._asset_rel = asset_rel
         self._lock = threading.Lock()
         self._mtime_ns: int = -1
         self._size: int = -1
         self._raw: bytes = b""
 
     def read_bytes(self) -> bytes:
+        if has_protected_bundle():
+            with self._lock:
+                if not self._raw:
+                    self._raw = read_asset_bytes(self._asset_rel)
+                return self._raw
         st = self._path.stat()
         with self._lock:
             if st.st_mtime_ns != self._mtime_ns or st.st_size != self._size:
@@ -72,12 +79,19 @@ def _etag_matches(if_none_match: str, etag: str) -> bool:
 class SpectatorState:
     """Thread-safe Chinese translator + state store for pushed server spectator events."""
 
-    def __init__(self, zh_map: dict[str, str] | None = None):
+    def __init__(self, zh_map: dict[str, str] | None = None, *, async_zh_load: bool = False):
         self._lock = threading.Lock()
         self._rev: int = 1
         self._cached_rev: int = 0
         self._cached_json: bytes = b""
-        self.zh_map = zh_map if zh_map is not None else load_or_build_zh_dict()
+        start_async = False
+        if zh_map is not None:
+            self.zh_map = zh_map
+        elif async_zh_load:
+            self.zh_map = dict(_UI_ACTION_ZH)
+            start_async = True
+        else:
+            self.zh_map = load_or_build_zh_dict()
         self.state: dict[str, Any] = {
             "rev": 1,
             "app_name": APP_NAME_ZH,
@@ -107,10 +121,31 @@ class SpectatorState:
             "budget_fallback": None,
             "fatal_error": None,
         }
+        if start_async:
+            threading.Thread(target=self._load_zh_async, name="civ6-zh-dict", daemon=True).start()
 
     def _bump_rev_locked(self) -> None:
         self._rev += 1
         self.state["rev"] = self._rev
+
+    def _load_zh_async(self) -> None:
+        try:
+            loaded = load_or_build_zh_dict()
+        except Exception:
+            return
+        with self._lock:
+            self.zh_map = loaded
+            g = self.state.get("game")
+            if isinstance(g, dict) and isinstance(g.get("players"), list):
+                retranslated = []
+                for p in g["players"]:
+                    if isinstance(p, dict):
+                        row = dict(p)
+                        row["civ_zh"] = self.tr(row.get("civ")) or f"文明 {row.get('id')}"
+                        row["leader_zh"] = self.tr(row.get("leader"))
+                        retranslated.append(row)
+                self.state["game"] = dict(g, players=retranslated)
+            self._bump_rev_locked()
         self._cached_json = b""
 
     def update_control(self, **fields: Any) -> None:

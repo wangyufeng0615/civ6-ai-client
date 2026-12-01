@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import os
 import sys
 import threading
 import time
@@ -28,15 +30,37 @@ from civ6_ai_client.updater import (
 from civ6_ai_client.ws_transport import ServerFatalError, WebSocketClient, WebSocketError
 
 
+_MAX_LOG_BYTES = 2 * 1024 * 1024
+_KEEP_LOG_BYTES = 256 * 1024
+
+
 def _setup_frozen_logging() -> None:
     if sys.stdout is None or sys.stderr is None:
         log_dir = settings_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
-        fh = (log_dir / "client.log").open("a", encoding="utf-8", buffering=1)
+        log_file = log_dir / "client.log"
+        try:
+            if log_file.is_file() and log_file.stat().st_size > _MAX_LOG_BYTES:
+                tail = log_file.read_bytes()[-_KEEP_LOG_BYTES:]
+                log_file.write_bytes(tail)
+        except OSError:
+            pass
+        fh = log_file.open("a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
             sys.stdout = fh
         if sys.stderr is None:
             sys.stderr = fh
+
+
+def _acquire_single_instance_mutex(port: int) -> tuple[Any, bool]:
+    """Return `(handle, already_running)` using a per-user Windows named mutex."""
+    if os.name != "nt" or port <= 0:
+        return None, False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    name = f"Local\\H2OCiv6AIClient_Port_{int(port)}"
+    handle = k32.CreateMutexW(None, False, name)
+    err = ctypes.get_last_error()
+    return handle, bool(handle and err == 183)
 
 
 class DesktopController:
@@ -339,7 +363,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args(argv)
 
-    spectator = SpectatorState()
+    mutex_handle, already_running = _acquire_single_instance_mutex(args.port)
+    if already_running:
+        if not args.no_browser:
+            try:
+                webbrowser.open(f"http://127.0.0.1:{args.port}/")
+            except Exception:
+                pass
+        return 0
+
+    spectator = SpectatorState(async_zh_load=True)
     ctrl = DesktopController(spectator)
     httpd, _, _ = start_spectator_server("127.0.0.1", args.port, spectator, action_handler=ctrl.handle_action)
     actual_port = httpd.server_address[1]
@@ -365,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
         ctrl.stop_session()
         httpd.shutdown()
         httpd.server_close()
+        if mutex_handle and os.name == "nt":
+            try:
+                ctypes.windll.kernel32.CloseHandle(mutex_handle)
+            except Exception:
+                pass
     return 0
 
 

@@ -119,6 +119,10 @@ def check_for_update(
     }
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    return str(host or "").strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
 def download_verified_update(
     manifest: dict[str, Any],
     dest_path: Path,
@@ -133,8 +137,11 @@ def download_verified_update(
         dl_url = normalize_http_base(server_url) + raw_url
     else:
         dl_url = raw_url
-    if not dl_url.startswith(("https://", "http://")):
-        raise ValueError(f"Invalid update download URL: {dl_url!r}")
+    parsed = urllib.parse.urlsplit(dl_url)
+    if parsed.scheme == "http" and _is_loopback_host(parsed.hostname):
+        pass
+    elif parsed.scheme != "https":
+        raise ValueError(f"Update download must use HTTPS (got {dl_url!r})")
 
     expected_sha = str(manifest.get("sha256") or "").strip().lower()
     expected_size = int(manifest.get("size") or 0)
@@ -147,9 +154,11 @@ def download_verified_update(
     try:
         with urllib.request.urlopen(dl_url, timeout=timeout) as resp, staging.open("wb") as out:
             while chunk := resp.read(65536):
+                total += len(chunk)
+                if total > expected_size:
+                    raise ValueError(f"Downloaded stream exceeded declared size {expected_size}")
                 out.write(chunk)
                 hasher.update(chunk)
-                total += len(chunk)
         if total != expected_size:
             raise ValueError(f"Downloaded size mismatch: got {total}, expected {expected_size}")
         got_sha = hasher.hexdigest().lower()
@@ -162,39 +171,52 @@ def download_verified_update(
         raise
 
 
+_PS_SWAP_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$pidVal = [int]$env:CIV6_UPD_PID
+$target = $env:CIV6_UPD_TARGET
+$staged = $env:CIV6_UPD_STAGED
+$backup = $env:CIV6_UPD_BACKUP
+for ($i = 0; $i -lt 60; $i++) {
+    if (-not (Get-Process -Id $pidVal -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+}
+if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }
+try {
+    Move-Item -LiteralPath $target -Destination $backup -Force
+    Move-Item -LiteralPath $staged -Destination $target -Force
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+} catch {
+    if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {
+        Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+    }
+    exit 1
+}
+Start-Process -FilePath $target
+"""
+
+
 def apply_update_and_restart(manifest: dict[str, Any], *, server_url: str | None = None) -> None:
-    """Download, verify, atomically swap the frozen Windows executable, and relaunch."""
+    """Download, verify, atomically swap the frozen Windows executable (Unicode-safe), and relaunch."""
     if not getattr(sys, "frozen", False):
         raise RuntimeError("当前为源码运行模式，无法自动覆盖 .exe；请直接拉取最新源码运行。")
+    target_ver = str(manifest.get("version") or "").strip()
+    if parse_semver(target_ver) < parse_semver(__version__):
+        raise ValueError(f"拒绝降级安装旧版本 v{target_ver}（当前 v{__version__}）")
     target_exe = Path(sys.executable).resolve()
     staged = download_verified_update(manifest, target_exe, server_url=server_url)
     backup_exe = target_exe.with_name(target_exe.name + ".bak")
-    pid = os.getpid()
 
-    bat = (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f":wait_exit\r\n"
-        f"tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n"
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >NUL\r\n"
-        "  goto wait_exit\r\n"
-        ")\r\n"
-        f"if exist \"{backup_exe}\" del /f /q \"{backup_exe}\"\r\n"
-        f"move /y \"{target_exe}\" \"{backup_exe}\" >NUL\r\n"
-        "if errorlevel 1 exit /b 1\r\n"
-        f"move /y \"{staged}\" \"{target_exe}\" >NUL\r\n"
-        "if errorlevel 1 (\r\n"
-        f"  move /y \"{backup_exe}\" \"{target_exe}\" >NUL\r\n"
-        "  exit /b 1\r\n"
-        ")\r\n"
-        f"del /f /q \"{backup_exe}\" >NUL 2>&1\r\n"
-        f"start \"\" \"{target_exe}\"\r\n"
-        "del \"%~f0\" >NUL 2>&1\r\n"
-    )
-    fd, cmd_path = tempfile.mkstemp(prefix="civ6ai-update-", suffix=".cmd")
-    os.close(fd)
-    Path(cmd_path).write_text(bat, encoding="utf-8")
+    encoded = base64.b64encode(_PS_SWAP_SCRIPT.encode("utf-16le")).decode("ascii")
+    env = dict(os.environ)
+    env["CIV6_UPD_PID"] = str(os.getpid())
+    env["CIV6_UPD_TARGET"] = str(target_exe)
+    env["CIV6_UPD_STAGED"] = str(staged)
+    env["CIV6_UPD_BACKUP"] = str(backup_exe)
     flags = 0x00000008 | 0x08000000  # DETACHED_PROCESS | CREATE_NO_WINDOW
-    subprocess.Popen(["cmd.exe", "/c", cmd_path], creationflags=flags)
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+        env=env,
+        creationflags=flags,
+    )
     os._exit(0)

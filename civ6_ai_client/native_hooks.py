@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from civ6_ai_client import package_root
+from civ6_ai_client.asset_loader import read_asset_text
 from civ6_ai_client.tuner import Tuner
 
 
@@ -41,7 +42,7 @@ def resolve_build_profile(native_build: str) -> dict[str, Any]:
     if native_build in _RUNTIME_PROFILE_OVERRIDES:
         return dict(_RUNTIME_PROFILE_OVERRIDES[native_build])
     if native_build in BUILD_PROFILES:
-        return json.loads(BUILD_PROFILES[native_build].read_text(encoding="utf-8"))
+        return json.loads(read_asset_text(f"hooks/profiles/{native_build}.json"))
     raise ValueError(f"Unsupported Steam Civ 6 build profile: {native_build!r}")
 
 ADDRESS_LITERAL = re.compile(r"0x[0-9a-f]{5,}")
@@ -108,7 +109,7 @@ class NativeHooks:
     ):
         if deals and not diplomacy:
             raise ValueError("External deal transport requires diplomacy mode")
-        if native_build not in BUILD_PROFILES:
+        if native_build not in BUILD_PROFILES and native_build not in _RUNTIME_PROFILE_OVERRIDES:
             raise ValueError(f"Unsupported native build profile: {native_build!r}")
         import frida  # type: ignore
 
@@ -160,13 +161,13 @@ class NativeHooks:
             source += "const civaiHoldGreatPersonAwards=" + json.dumps(is_known_build) + ";\n"
             source += "const civaiTraceGreatPersonAward=" + json.dumps(os.environ.get("CIVAI_TRACE_GP") == "1") + ";\n"
             source += "const civaiHoldReligionChoices=" + json.dumps(is_known_build) + ";\n"
-            source += (HOOKS_DIR / "native_control.js").read_text(encoding="utf-8")
+            source += read_asset_text("hooks/native_control.js")
             if self.diplomacy:
-                source += "\n" + (HOOKS_DIR / "native_diplomacy.js").read_text(encoding="utf-8")
+                source += "\n" + read_asset_text("hooks/native_diplomacy.js")
             if self.deals:
-                source += "\n" + (HOOKS_DIR / "native_deals.js").read_text(encoding="utf-8")
+                source += "\n" + read_asset_text("hooks/native_deals.js")
             if self.world_congress:
-                source += "\n" + (HOOKS_DIR / "native_congress.js").read_text(encoding="utf-8")
+                source += "\n" + read_asset_text("hooks/native_congress.js")
             source = remap_source(source, expected)
             self.profile_info["script_sha256"] = hashlib.sha256(source.encode("utf-8")).hexdigest()
 

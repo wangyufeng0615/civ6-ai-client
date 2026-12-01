@@ -35,6 +35,8 @@
     .civ-opt { border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; gap: 10px; align-items: flex-start; cursor: pointer; background: #0f161f; }
     .civ-opt.human { opacity: 0.55; cursor: not-allowed; }
     .civ-opt input { margin-top: 3px; }
+    .grid-cfg { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; align-items: end; }
+    label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
   </style>
 </head>
 <body>
@@ -67,15 +69,23 @@
         <button id="toggle-cfg-btn" onclick="toggleSettings()" style="padding:5px 10px;font-size:12px;">展开 / 修改</button>
       </div>
       <div id="settings-form" style="margin-top:12px;">
-        <div class="row">
-          <input id="inp-token" type="password" placeholder="粘贴管理员发给你的接入 Token（civ6_...）" style="flex:2;min-width:220px;" />
-          <input id="inp-server" placeholder="云端地址" style="flex:1;min-width:190px;" />
-          <select id="inp-map" title="默认地图视野">
-            <option value="fog">战争迷雾（推荐）</option>
-            <option value="terrain">仅揭示地形</option>
-            <option value="live">全图实时视野</option>
-          </select>
-          <button class="primary" onclick="saveSettings()">验证并保存</button>
+        <div class="grid-cfg">
+          <label class="field">接入邀请码（Token）
+            <input id="inp-token" type="password" placeholder="粘贴管理员发给你的邀请码（civ6_...）" />
+          </label>
+          <label class="field">云端服务器地址（默认无需修改）
+            <input id="inp-server" placeholder="https://civ6.wangyufeng.org" />
+          </label>
+          <label class="field">玩家地图视野
+            <select id="inp-map">
+              <option value="fog">保持正常战争迷雾（推荐）</option>
+              <option value="terrain">开局显示全图地形</option>
+              <option value="live">全图实时视野（观战模式）</option>
+            </select>
+          </label>
+          <div>
+            <button class="primary" onclick="saveSettings()" style="width:100%;">验证口令并保存</button>
+          </div>
         </div>
       </div>
     </div>
@@ -116,7 +126,7 @@
       <div class="card">
         <div style="font-weight:600;margin-bottom:8px;">各文明实时局势</div>
         <table>
-          <thead><tr><th>文明 / 领袖</th><th>操控方</th><th>分数</th><th>科技 / 文化</th><th>军事力</th><th>胜利进度</th></tr></thead>
+          <thead><tr><th>文明与领袖</th><th>谁在操作</th><th>总分</th><th>科研 / 文化（每回合）</th><th>军事实力</th><th>胜利进度</th></tr></thead>
           <tbody id="civ-tbody"></tbody>
         </table>
       </div>

@@ -10,54 +10,54 @@
   <style>
     :root {
       color-scheme: light;
-      --bg: #f6f8fb;
+      --bg: #fafafa;
       --surface: #ffffff;
-      --surface-2: #f8fafc;
-      --surface-hover: #f1f5f9;
-      --border: #e2e8f0;
-      --border-strong: #cbd5e1;
-      --text: #0f172a;
-      --text-2: #334155;
-      --muted: #64748b;
-      --shadow-sm: 0 1px 2px rgba(15,23,42,.05);
-      --shadow-md: 0 4px 12px rgba(15,23,42,.08);
-      --accent: #0284c7;
-      --accent-hover: #0369a1;
+      --surface-2: #f5f6f8;
+      --surface-hover: #eef0f3;
+      --border: #e5e7eb;
+      --border-strong: #d1d5db;
+      --text: #111827;
+      --text-2: #374151;
+      --muted: #6b7280;
+      --shadow-sm: none;
+      --shadow-md: 0 4px 12px rgba(17,24,39,.08);
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
       --accent-fg: #ffffff;
-      --accent-soft: rgba(2,132,199,.10);
-      --accent-border: rgba(2,132,199,.28);
+      --accent-soft: #eff6ff;
+      --accent-border: #bfdbfe;
       --ok: #16a34a;
       --ok-soft: #f0fdf4;
-      --ok-text: #15803d;
-      --ok-border: #bbf7d0;
+      --ok-text: #166534;
+      --ok-border: #dcfce7;
       --warn: #d97706;
       --warn-soft: #fffbeb;
-      --warn-text: #b45309;
-      --warn-border: #fde68a;
+      --warn-text: #92400e;
+      --warn-border: #fef3c7;
       --err: #dc2626;
       --err-soft: #fef2f2;
-      --err-text: #b91c1c;
-      --err-border: #fecaca;
-      --purple: #7c3aed;
+      --err-text: #991b1b;
+      --err-border: #fee2e2;
+      --purple: #6d28d9;
       --purple-soft: #f5f3ff;
-      --purple-text: #6d28d9;
-      --purple-border: #ddd6fe;
-      --gray-soft: #f1f5f9;
-      --gray-text: #475569;
-      --gray-border: #cbd5e1;
-      --mind-bg: linear-gradient(135deg,#fffdf5 0%,#fffbeb 100%);
-      --mind-border: #f59e0b;
-      --mind-border-subtle: #fde68a;
+      --purple-text: #5b21b6;
+      --purple-border: #ede9fe;
+      --gray-soft: #f3f4f6;
+      --gray-text: #4b5563;
+      --gray-border: #e5e7eb;
+      --mind-bg: #f9fafb;
+      --mind-border: #9ca3af;
+      --mind-border-subtle: #e5e7eb;
       --mind-quote-bg: #ffffff;
-      --mind-quote-text: #1e293b;
-      --mind-headline: #b45309;
-      --mind-grid-bg: rgba(217,119,6,.05);
-      --bar-track: #e2e8f0;
-      --chart-grid: rgba(15,23,42,.08);
-      --chart-axis: #64748b;
-      --tooltip-bg: rgba(15,23,42,.94);
-      --tooltip-text: #f8fafc;
-      --s0: #0284c7;
+      --mind-quote-text: #1f2937;
+      --mind-headline: #374151;
+      --mind-grid-bg: #ffffff;
+      --bar-track: #e5e7eb;
+      --chart-grid: rgba(17,24,39,.07);
+      --chart-axis: #6b7280;
+      --tooltip-bg: rgba(17,24,39,.94);
+      --tooltip-text: #f9fafb;
+      --s0: #2563eb;
       --s1: #d97706;
       --s2: #16a34a;
       --s3: #db2777;
@@ -68,54 +68,54 @@
     }
     :root[data-theme="dark"] {
       color-scheme: dark;
-      --bg: #0b111a;
-      --surface: #131b26;
-      --surface-2: #0f1621;
-      --surface-hover: #1a2433;
-      --border: #233042;
-      --border-strong: #334155;
-      --text: #e6edf5;
+      --bg: #111318;
+      --surface: #181b22;
+      --surface-2: #1e222b;
+      --surface-hover: #252a35;
+      --border: #2a303c;
+      --border-strong: #3b4252;
+      --text: #eceff4;
       --text-2: #cbd5e1;
       --muted: #94a3b8;
-      --shadow-sm: 0 1px 2px rgba(0,0,0,.35);
+      --shadow-sm: none;
       --shadow-md: 0 6px 18px rgba(0,0,0,.45);
-      --accent: #38bdf8;
-      --accent-hover: #7dd3fc;
-      --accent-fg: #07111d;
-      --accent-soft: rgba(56,189,248,.14);
-      --accent-border: rgba(56,189,248,.32);
+      --accent: #60a5fa;
+      --accent-hover: #93c5fd;
+      --accent-fg: #0b111d;
+      --accent-soft: rgba(96,165,250,.12);
+      --accent-border: rgba(96,165,250,.28);
       --ok: #22c55e;
-      --ok-soft: rgba(34,197,94,.14);
+      --ok-soft: rgba(34,197,94,.12);
       --ok-text: #86efac;
-      --ok-border: rgba(34,197,94,.34);
+      --ok-border: rgba(34,197,94,.26);
       --warn: #f59e0b;
-      --warn-soft: rgba(245,158,11,.14);
+      --warn-soft: rgba(245,158,11,.12);
       --warn-text: #fcd34d;
-      --warn-border: rgba(245,158,11,.36);
+      --warn-border: rgba(245,158,11,.28);
       --err: #ef4444;
-      --err-soft: rgba(239,68,68,.16);
+      --err-soft: rgba(239,68,68,.14);
       --err-text: #fca5a5;
-      --err-border: rgba(239,68,68,.40);
+      --err-border: rgba(239,68,68,.30);
       --purple: #a78bfa;
-      --purple-soft: rgba(167,139,250,.16);
+      --purple-soft: rgba(167,139,250,.12);
       --purple-text: #ddd6fe;
-      --purple-border: rgba(167,139,250,.36);
-      --gray-soft: rgba(148,163,184,.14);
+      --purple-border: rgba(167,139,250,.28);
+      --gray-soft: rgba(148,163,184,.12);
       --gray-text: #cbd5e1;
-      --gray-border: rgba(148,163,184,.28);
-      --mind-bg: linear-gradient(135deg,#1c1810 0%,#121a25 100%);
-      --mind-border: #f59e0b;
-      --mind-border-subtle: rgba(245,158,11,.35);
-      --mind-quote-bg: rgba(10,14,20,.65);
-      --mind-quote-text: #fef3c7;
-      --mind-headline: #fcd34d;
-      --mind-grid-bg: rgba(0,0,0,.25);
-      --bar-track: #1e293b;
-      --chart-grid: rgba(148,163,184,.14);
+      --gray-border: rgba(148,163,184,.22);
+      --mind-bg: #1c2029;
+      --mind-border: #4b5563;
+      --mind-border-subtle: #2a303c;
+      --mind-quote-bg: #151820;
+      --mind-quote-text: #e5e7eb;
+      --mind-headline: #d1d5db;
+      --mind-grid-bg: #151820;
+      --bar-track: #272d3a;
+      --chart-grid: rgba(148,163,184,.12);
       --chart-axis: #94a3b8;
       --tooltip-bg: rgba(15,23,42,.96);
       --tooltip-text: #f8fafc;
-      --s0: #38bdf8;
+      --s0: #60a5fa;
       --s1: #fbbf24;
       --s2: #4ade80;
       --s3: #f472b6;
@@ -163,12 +163,12 @@
       min-width: 0;
     }
     .brand-icon {
-      width: 28px;
-      height: 28px;
-      border-radius: 8px;
-      background: var(--accent-soft);
-      border: 1px solid var(--accent-border);
-      color: var(--accent);
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text-2);
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -222,8 +222,7 @@
     }
     .status-dot.live {
       background: var(--ok);
-      box-shadow: 0 0 0 3px var(--ok-soft);
-      animation: pulse-dot 1.8s ease-in-out infinite;
+      animation: pulse-dot 2s ease-in-out infinite;
     }
     .status-dot.ok { background: var(--ok); }
     .status-dot.warn { background: var(--warn); }
@@ -479,7 +478,84 @@
       gap: 7px;
       font-size: 13px;
       color: var(--text-2);
-      margin-top: 5px;
+      margin-top: 6px;
+    }
+    .setup-steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    @media (max-width: 720px) {
+      .setup-steps { grid-template-columns: 1fr; }
+    }
+    .step-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+    .step-item.active {
+      background: var(--surface);
+      border-color: var(--accent-border);
+      color: var(--text);
+    }
+    .step-item.done {
+      background: var(--surface-2);
+      border-color: var(--border);
+      color: var(--text-2);
+    }
+    .step-num {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      border: 1px solid var(--border-strong);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+      color: var(--muted);
+      background: var(--surface);
+    }
+    .step-item.active .step-num {
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--accent-fg);
+    }
+    .step-item.done .step-num {
+      border-color: var(--ok);
+      background: var(--ok-soft);
+      color: var(--ok-text);
+    }
+    .step-title {
+      font-size: 13px;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+    .step-desc {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+      line-height: 1.45;
+    }
+    .civ-wait-box {
+      margin-top: 12px;
+      padding: 14px 16px;
+      border: 1px dashed var(--border-strong);
+      border-radius: 8px;
+      background: var(--surface-2);
+      font-size: 13px;
+      color: var(--text-2);
+      line-height: 1.55;
     }
     .picker-bar {
       display: flex;
@@ -584,14 +660,10 @@
     .kpi {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-top: 3px solid var(--accent);
       border-radius: 10px;
       padding: 13px 15px;
-      box-shadow: var(--shadow-sm);
     }
-    .kpi.green  { border-top-color: var(--ok); }
-    .kpi.amber  { border-top-color: var(--warn); }
-    .kpi.purple { border-top-color: var(--purple); }
+    .kpi.green, .kpi.amber, .kpi.purple { border-color: var(--border); }
     .kpi .k-lbl { font-size: 12px; font-weight: 600; color: var(--muted); }
     .kpi .k-val { font-size: 21px; font-weight: 700; margin: 4px 0 2px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
     .kpi .k-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -744,7 +816,6 @@
     .mind-card {
       background: var(--mind-bg);
       border: 1px solid var(--mind-border-subtle);
-      border-left: 4px solid var(--mind-border);
       border-radius: 10px;
       padding: 14px 16px;
       margin-bottom: 12px;
@@ -823,7 +894,6 @@
     .wave-card {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-left: 4px solid var(--accent);
       border-radius: 10px;
       padding: 11px 14px;
       margin-bottom: 9px;
@@ -976,7 +1046,7 @@
     <section class="card" id="lobby-card">
       <div class="row-between">
         <div>
-          <strong class="sec-title">选择外部 AI 托管文明</strong>
+          <strong class="sec-title">启动游戏并选择托管文明</strong>
           <div class="game-status-line">
             <span id="game-dot" class="status-dot"></span>
             <span id="game-state-txt">正在检测《文明 6》（DX11）运行状态...</span>
@@ -984,8 +1054,36 @@
         </div>
         <div class="row">
           <button id="btn-launch" class="primary" data-action="launch-game" type="button" style="display:none;">一键启动《文明 6》</button>
-          <button id="btn-refresh-game" data-action="refresh-game" type="button">刷新游戏文明</button>
+          <button id="btn-refresh-game" data-action="refresh-game" type="button">刷新状态</button>
         </div>
+      </div>
+
+      <div id="setup-steps" class="setup-steps" aria-label="接入步骤">
+        <div id="setup-step-1" class="step-item active">
+          <span class="step-num">1</span>
+          <div>
+            <div class="step-title">启动《文明 6》</div>
+            <div class="step-desc">点右上角「一键启动」，不要直接从 Steam 打开</div>
+          </div>
+        </div>
+        <div id="setup-step-2" class="step-item">
+          <span class="step-num">2</span>
+          <div>
+            <div class="step-title">进入单人存档地图</div>
+            <div class="step-desc">在游戏里开新局或读档，进入地图画面</div>
+          </div>
+        </div>
+        <div id="setup-step-3" class="step-item">
+          <span class="step-num">3</span>
+          <div>
+            <div class="step-title">勾选电脑文明并开始</div>
+            <div class="step-desc">进入地图后下方会自动列出电脑文明供勾选</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="civ-wait-box" class="civ-wait-box">
+        启动《文明 6》并进入单人存档地图后，本局所有电脑文明会自动显示在这里供勾选。
       </div>
 
       <div id="civ-picker-wrap" style="display:none;">
@@ -2149,17 +2247,74 @@
       // Lobby & Game Status
       const g = data.game || {};
       const gMap = {
-        not_running:         { dot: 'warn', txt: '未检测到《文明 6》，请点击右侧「一键启动」（请勿直接从 Steam 启动）' },
-        running_no_tuner:    { dot: 'warn', txt: '《文明 6》已在运行但未开启托管接口，请关闭游戏后改用右侧「一键启动」' },
-        menu:                { dot: 'blue', txt: '《文明 6》已就绪，请在游戏内新开或读取单人存档' },
-        multiplayer_blocked: { dot: 'err',  txt: '检测到多人联机对局：为保证联机公平性，本工具仅支持单人模式' },
-        ingame_ready:        { dot: 'ok',   txt: `已识别单人游戏 · 当前第 ${g.turn ?? '?'} 回合` },
+        not_running: {
+          dot: 'warn',
+          txt: '未启动《文明 6》，请点击右上角「一键启动《文明 6》」',
+          wait: '启动《文明 6》并进入单人存档地图后，本局所有电脑文明会自动显示在这里供勾选。',
+          step: 1,
+        },
+        launching: {
+          dot: 'blue',
+          txt: '正在启动《文明 6》，等待游戏初始化就绪（通常需要 15–45 秒）...',
+          wait: '《文明 6》正在启动中，请稍候。打开游戏后进入单人存档地图，下方会自动出现可选的电脑文明。',
+          step: 1,
+        },
+        loading: {
+          dot: 'blue',
+          txt: '《文明 6》正在加载存档或切换画面，请稍候...',
+          wait: '正在等待游戏加载完成，进入地图画面后会自动读取本局的电脑文明列表。',
+          step: 2,
+        },
+        running_no_tuner: {
+          dot: 'warn',
+          txt: '检测到《文明 6》已运行，但不是通过本客户端启动的，暂时无法接管',
+          wait: '请先关闭当前《文明 6》，再点右上角「一键启动《文明 6》」重新打开，进入单人存档后即可在这里勾选文明。',
+          step: 1,
+        },
+        menu: {
+          dot: 'blue',
+          txt: '《文明 6》已就绪，请在游戏内新开单人游戏或读取存档进入地图',
+          wait: '已连接到游戏主菜单。请在游戏里点「单人游戏」开新局或读档，进入地图画面后这里会自动列出所有电脑文明供勾选。',
+          step: 2,
+        },
+        multiplayer_blocked: {
+          dot: 'err',
+          txt: '检测到多人联机对局：为保证联机公平性，本工具仅支持单人模式',
+          wait: '当前为多人联机模式，外部 AI 托管仅支持单人游戏。请返回主菜单切换单人存档。',
+          step: 2,
+        },
+        ingame_ready: {
+          dot: 'ok',
+          txt: `已识别单人游戏 · 当前第 ${g.turn ?? '?'} 回合，请在下方勾选要托管的电脑文明`,
+          wait: '',
+          step: 3,
+        },
       };
-      const gInfo = gMap[g.status] || { dot: '', txt: '正在检测《文明 6》（DX11）运行状态...' };
+      const gInfo = gMap[g.status] || {
+        dot: '',
+        txt: '正在检测《文明 6》（DX11）运行状态...',
+        wait: '正在检测本地游戏状态，进入单人存档地图后会自动显示可选的电脑文明。',
+        step: 1,
+      };
       $('game-dot').className = 'status-dot ' + gInfo.dot;
       $('game-state-txt').textContent = gInfo.txt;
       $('btn-launch').style.display = (g.status === 'not_running') ? 'inline-flex' : 'none';
       $('lobby-card').style.display = data.running ? 'none' : 'block';
+
+      for (let i = 1; i <= 3; i++) {
+        const stepEl = $('setup-step-' + i);
+        if (!stepEl) continue;
+        const numEl = stepEl.querySelector('.step-num');
+        stepEl.classList.toggle('done', i < gInfo.step);
+        stepEl.classList.toggle('active', i === gInfo.step);
+        if (numEl) numEl.textContent = i < gInfo.step ? '✓' : String(i);
+      }
+      const waitBox = $('civ-wait-box');
+      if (waitBox) {
+        const showWait = !data.running && g.status !== 'ingame_ready';
+        waitBox.style.display = showWait ? 'block' : 'none';
+        if (showWait) waitBox.textContent = gInfo.wait;
+      }
       renderCivGrid(data);
 
       // Live Cockpit Visibility

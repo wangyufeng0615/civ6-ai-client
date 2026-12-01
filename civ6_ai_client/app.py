@@ -66,6 +66,10 @@ def _acquire_single_instance_mutex(port: int) -> tuple[Any, bool]:
 class DesktopController:
     """Thread-safe controller backing the localhost Chinese player console UI."""
 
+    _LAUNCH_GRACE_SECONDS = 90.0
+    _NEW_PID_GRACE_SECONDS = 45.0
+    _LAUNCH_HANDOFF_SECONDS = 15.0
+
     def __init__(self, spectator: SpectatorState) -> None:
         self.spectator = spectator
         self.settings = load_settings()
@@ -75,6 +79,9 @@ class DesktopController:
         self._guard: ClientRPCHandler | None = None
         self._session_thread: threading.Thread | None = None
         self._latest_manifest: dict[str, Any] | None = None
+        self._launched_at: float | None = None
+        self._seen_pids: dict[int, float] = {}
+        self._tuner_ok_pids: set[int] = set()
         self.spectator.update_control(
             server_url=self.settings["server_url"],
             token_configured=bool(self.settings.get("token")),
@@ -119,13 +126,39 @@ class DesktopController:
         with self._lock:
             if self._session_thread is not None and self._session_thread.is_alive():
                 return self.spectator.snapshot().get("game", {})
+            launched_at = self._launched_at
+
+        now = time.monotonic()
         pids = civ6_locator.find_civ6_pids()
         if not pids:
+            if launched_at is not None and (now - launched_at) < self._LAUNCH_HANDOFF_SECONDS:
+                info = {"status": "launching", "turn": None, "game_id": None, "players": []}
+                self.spectator.update_control(game=info)
+                return info
+            with self._lock:
+                self._launched_at = None
+                self._seen_pids.clear()
+                self._tuner_ok_pids.clear()
             info = {"status": "not_running", "turn": None, "game_id": None, "players": []}
             self.spectator.update_control(game=info)
             return info
+
+        pid_set = set(pids)
+        with self._lock:
+            for pid in list(self._seen_pids):
+                if pid not in pid_set:
+                    self._seen_pids.pop(pid, None)
+            self._tuner_ok_pids.intersection_update(pid_set)
+            for pid in pids:
+                self._seen_pids.setdefault(pid, now)
+            earliest_seen = min(self._seen_pids[pid] for pid in pids)
+            launched_at = self._launched_at
+
         try:
             with Tuner() as t:
+                with self._lock:
+                    self._launched_at = None
+                    self._tuner_ok_pids.update(pid_set)
                 states = set(t.states.values())
                 if "InGame" not in states or "GameCore_Tuner" not in states:
                     info = {"status": "menu", "turn": None, "game_id": None, "players": []}
@@ -133,7 +166,16 @@ class DesktopController:
                     return info
                 ctx = game_context(t)
         except OSError:
-            info = {"status": "running_no_tuner", "turn": None, "game_id": None, "players": []}
+            with self._lock:
+                had_tuner_ok = bool(self._tuner_ok_pids & pid_set)
+            if had_tuner_ok:
+                info = {"status": "loading", "turn": None, "game_id": None, "players": []}
+            elif (launched_at is not None and (now - launched_at) < self._LAUNCH_GRACE_SECONDS) or (
+                (now - earliest_seen) < self._NEW_PID_GRACE_SECONDS
+            ):
+                info = {"status": "launching", "turn": None, "game_id": None, "players": []}
+            else:
+                info = {"status": "running_no_tuner", "turn": None, "game_id": None, "players": []}
             self.spectator.update_control(game=info)
             return info
         except RuntimeError as exc:
@@ -204,6 +246,12 @@ class DesktopController:
             if civ6_locator.find_civ6_pids():
                 raise RuntimeError("检测到《文明 6》已在运行；如果是从 Steam 直接点开的，请先关闭后再点击一键启动。")
             proc = civ6_locator.launch_civ6_dx11("127.0.0.2")
+            now = time.monotonic()
+            with self._lock:
+                self._launched_at = now
+                if proc.pid:
+                    self._seen_pids[proc.pid] = now
+            self.spectator.update_control(game={"status": "launching", "turn": None, "game_id": None, "players": []})
             return {"ok": True, "pid": proc.pid}
 
         if path == "/api/game/refresh":

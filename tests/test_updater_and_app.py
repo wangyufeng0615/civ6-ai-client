@@ -387,6 +387,77 @@ class UpdaterAndAppTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(st_async.tr("CIVILIZATION_ROME"), "罗马")
 
+    def test_win32_process_scan_no_subprocess_and_launch_grace_states(self) -> None:
+        from civ6_ai_client import civ6_locator
+
+        # 1. find_civ6_pids never spawns tasklist / subprocess (prevents CMD flashing in GUI exe)
+        with mock.patch("subprocess.check_output", side_effect=AssertionError("must not spawn tasklist")):
+            pids = civ6_locator.find_civ6_pids()
+            self.assertIsInstance(pids, list)
+            self.assertTrue(all(isinstance(p, int) for p in pids))
+
+        # 2. Launch grace window + map-loading grace state prevent false running_no_tuner alarms
+        st = SpectatorState(zh_map={})
+        with mock.patch(
+            "civ6_ai_client.app.load_settings",
+            return_value={"server_url": "https://example.org", "token": "civ6_tok", "remember_token": True, "map_mode": "fog"},
+        ):
+            ctrl = DesktopController(st)
+
+        fake_now = [1000.0]
+
+        class _FakeProc:
+            pid = 4242
+
+        class _FakeTunerMenu:
+            states = {1: "MainMenu"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("civ6_ai_client.app.time.monotonic", side_effect=lambda: fake_now[0]), \
+             mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[]), \
+             mock.patch("civ6_ai_client.civ6_locator.launch_civ6_dx11", return_value=_FakeProc()):
+            res = ctrl.handle_action("/api/game/launch", {})
+            self.assertTrue(res["ok"])
+            self.assertEqual(st.snapshot()["game"]["status"], "launching")
+
+        # Steam handoff momentary empty PID within 15s -> stays launching
+        fake_now[0] = 1005.0
+        with mock.patch("civ6_ai_client.app.time.monotonic", side_effect=lambda: fake_now[0]), \
+             mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[]):
+            self.assertEqual(ctrl.poll_game_once()["status"], "launching")
+
+        # Process spawned, FireTuner not open yet at +20s -> launching (NOT running_no_tuner)
+        fake_now[0] = 1020.0
+        with mock.patch("civ6_ai_client.app.time.monotonic", side_effect=lambda: fake_now[0]), \
+             mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[4242]), \
+             mock.patch("civ6_ai_client.app.Tuner", side_effect=ConnectionRefusedError("booting")):
+            self.assertEqual(ctrl.poll_game_once()["status"], "launching")
+
+        # Past 90s launch grace with still no FireTuner -> running_no_tuner
+        fake_now[0] = 1100.0
+        with mock.patch("civ6_ai_client.app.time.monotonic", side_effect=lambda: fake_now[0]), \
+             mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[4242]), \
+             mock.patch("civ6_ai_client.app.Tuner", side_effect=ConnectionRefusedError("no tuner")):
+            self.assertEqual(ctrl.poll_game_once()["status"], "running_no_tuner")
+
+        # Once FireTuner succeeds (menu), subsequent TimeoutError during map load -> loading
+        fake_now[0] = 1105.0
+        with mock.patch("civ6_ai_client.app.time.monotonic", side_effect=lambda: fake_now[0]), \
+             mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[4242]), \
+             mock.patch("civ6_ai_client.app.Tuner", return_value=_FakeTunerMenu()):
+            self.assertEqual(ctrl.poll_game_once()["status"], "menu")
+
+        fake_now[0] = 1110.0
+        with mock.patch("civ6_ai_client.app.time.monotonic", side_effect=lambda: fake_now[0]), \
+             mock.patch("civ6_ai_client.civ6_locator.find_civ6_pids", return_value=[4242]), \
+             mock.patch("civ6_ai_client.app.Tuner", side_effect=TimeoutError("map loading freeze")):
+            self.assertEqual(ctrl.poll_game_once()["status"], "loading")
+
 
 if __name__ == "__main__":
     unittest.main()

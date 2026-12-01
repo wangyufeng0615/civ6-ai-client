@@ -5,6 +5,7 @@ extracted directly on the user's machine from their installed Steam Civilization
 """
 from __future__ import annotations
 
+import ctypes
 import glob
 import hashlib
 import json
@@ -138,24 +139,64 @@ def find_civ6_exe() -> Path | None:
     return None
 
 
+_TH32CS_SNAPPROCESS = 0x00000002
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_KERNEL32_SNAPSHOT: Any = None
+
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+
+def _get_kernel32_snapshot() -> Any:
+    global _KERNEL32_SNAPSHOT
+    if _KERNEL32_SNAPSHOT is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        _KERNEL32_SNAPSHOT = k32
+    return _KERNEL32_SNAPSHOT
+
+
 def find_civ6_pids() -> list[int]:
-    """Return running CivilizationVI.exe DX11 PIDs on Windows."""
+    """Return running CivilizationVI.exe DX11 PIDs on Windows via Win32 Toolhelp32 (zero subprocesses)."""
     if os.name != "nt":
         return []
-    out = subprocess.check_output(
-        ["tasklist", "/FI", "IMAGENAME eq CivilizationVI.exe", "/FO", "CSV", "/NH"],
-        text=True,
-        encoding="utf-8",
-        errors="ignore",
-    )
+    k32 = _get_kernel32_snapshot()
+    snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _INVALID_HANDLE_VALUE:
+        raise OSError(f"CreateToolhelp32Snapshot failed (Win32 error {ctypes.get_last_error()})")
     pids: list[int] = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line or line.startswith("INFO:"):
-            continue
-        parts = [c.strip().strip('"') for c in line.split(",")]
-        if len(parts) >= 2 and parts[1].isdigit():
-            pids.append(int(parts[1]))
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == "civilizationvi.exe":
+                pids.append(int(entry.th32ProcessID))
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
     return pids
 
 

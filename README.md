@@ -1,31 +1,28 @@
-# Civ 6 Cloud AI Companion — MIT Auditable Thin Client
+# h2o 文明6外接 AI 客户端 (Native Rust Windows Thin Client)
 
-> Audit what runs on your PC: this local thin client **only** attaches Frida to verified single-player Civilization VI DX11 (`Steam 26595377`) and exposes a strict fail-closed RPC whitelist + local Chinese spectator UI (`http://127.0.0.1:8765`). All LLM prompts, compression codecs, multi-wave menus, and strategic planning live exclusively on the remote Cloud Brain server.
+> 本客户端现已采用 **Rust 原生桌面端**重构（独立 Edge WebView2 窗口 + Windows 系统托盘 + 零黑框弹窗 + 编译期 AES-256-GCM 内存资源库 + DPAPI 本地凭据加密），仅负责本地单人《文明 6》DX11 通信与受控执行；所有 AI 决策、战略规划、Prompt 与计费逻辑均运行在云端 `civ6-ai-server`。
 
-## Security & Control Boundaries
+## 核心特性与安全边界
 
-- **Transparent local plumbing (`rpc_guard.py`)**: Every remote RPC method and sub-operation is strictly allowlisted — the server **cannot** execute arbitrary Lua/JS (`eval`/`exec` blocked), **cannot** attach to multiplayer games, **cannot** control the detected local human player (`human_player_id`), and **cannot** overwrite unmarked saves.
-- **Fail-closed binary verification (`civ6_locator.py`, `native_hooks.py`)**: Dynamically locates Steam Civ 6 DX11 from Windows Registry / `libraryfolders.vdf` (or `CIV6_EXE`) and verifies SHA-256 + pinned code bytes before loading any Frida interceptor.
-- **No bundled game text**: Localized Chinese strings for the localhost spectator UI are extracted directly from the player's own local Steam Civilization VI installation at startup.
-- **Instant vanilla restore**: Pressing `Ctrl+C` or dropping the WebSocket immediately disarms Frida hooks and restores vanilla AI cleanly without crashing your game.
+- **原生桌面软件体验**：独立 Edge WebView2 主窗口与 Windows 系统托盘（点击 `×` 最小化到托盘防误杀对局，右键支持一键唤起、停止托管、打开网页战报与安全退出），单实例防多开并自动唤起已有窗口，冷启动 < 100 ms，零 `%TEMP%\_MEI*` 解压污染。
+- **防逆向与凭据保护**：
+  - `rust-client/build.rs` 在编译期将全部 15 个运行资源（Frida JS Hook、版本 Profile JSON、Lua 脚本、前端模板）去注释压缩并加密封装进 AES-256-GCM 内存库，明文永不落盘。
+  - 本地保存的邀请码使用 Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`）加密存储于 `%LOCALAPPDATA%\h2o-civ6-ai\settings.json`。
+  - 自动更新校验离线 Ed25519 签名与流式 SHA-256，仅允许 HTTPS 下载并拒绝降级。
+- **Fail-Closed 本地防火墙 (`rust-client/src/rpc_guard.rs`)**：严格 17 个白名单 RPC 方法，硬拒绝任意 Lua/JS/Shell 执行，硬屏蔽多人联机与玩家本人席位，并确保断开连接或退出时立即释放原生 Hook 交回原版 AI。
+- **无内置游戏版权文本**：所有中文文明/科技/建筑名均通过 Windows 内置 `winsqlite3.dll` 直接读取玩家本地 Steam《文明 6》缓存。
 
-## Quickstart
-
-```powershell
-pip install -r requirements.txt
-
-# 1. Rival Mode with Managed Invite Token (zero LLM keys needed locally)
-python -B -m civ6_ai_client.cli --server ws://127.0.0.1:8787/v1/session --token YOUR_INVITE_TOKEN --players rival
-
-# 2. Stateless BYOK Mode (API key sent in WS headers and held only in Cloud Brain RAM)
-python -B -m civ6_ai_client.cli --server wss://your-brain.example/v1/session --byok-gemini-key YOUR_KEY --players rival:2 --budget-usd 5.0
-```
-
-Open `http://127.0.0.1:8765` while playing to watch external AI civilizations' decisions, diplomatic deals, and 5-victory countdowns live in Chinese.
-
-## Tests
+## 开发与测试
 
 ```powershell
-node --check civ6_ai_client\hooks\native_control.js
-python -B -m unittest discover -s tests -v
+# 运行 Rust 单元测试与集成测试
+cd rust-client
+cargo test
+
+# 运行跨语言契约与真实服务端端到端测试
+cd ..
+python -m unittest discover -s tests -v
+
+# 编译正式发布版并签发 manifest.json
+python scripts/build_release.py
 ```

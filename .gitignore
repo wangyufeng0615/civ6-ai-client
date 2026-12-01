@@ -9,3 +9,5 @@ build/
 *.spec
 *.egg-info/
 .env
+rust-client/target/
+rust-client/.cargo/config.toml

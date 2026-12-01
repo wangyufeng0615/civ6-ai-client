@@ -1,0 +1,819 @@
+//! Fail-closed local RPC firewall for the thin client.
+//!
+//! Guarantees the remote Cloud Brain server can NEVER:
+//! - Execute arbitrary Lua/JS/shell code (`eval`, `exec`, `run_lua`, `shell`, file I/O)
+//! - Attach to multiplayer games
+//! - Control the local human player seat
+//! - Write outside explicit `CIVAI_*` save properties or unmarked test saves
+//! - Trigger test human auto-advance unless explicitly opted in locally
+
+use serde_json::{json, Map, Value};
+use std::sync::Mutex;
+
+use crate::civ6_locator;
+use crate::local_executors;
+use crate::local_queries::{self, req_i32, req_i64, req_str};
+use crate::local_spectator::SpectatorState;
+use crate::native_hooks::{NativeHooks, NativeHooksApi, CURRENT_STEAM_BUILD};
+use crate::tuner::{Tuner, TunerExec};
+
+pub const ALLOWED_RPC_METHODS: &[&str] = &[
+    "game.context",
+    "game.mark_session",
+    "game.victory_status",
+    "game.scoreboard",
+    "game.human_session",
+    "native.arm",
+    "native.op",
+    "snapshot.observe",
+    "snapshot.query",
+    "action.preflight",
+    "action.execute",
+    "action.execute_wave",
+    "diplo.execute",
+    "memory.get",
+    "memory.cas_set",
+    "spectator.push",
+    "test.human_op",
+];
+
+pub const FORBIDDEN_RPC_METHODS: &[&str] = &[
+    "eval",
+    "exec",
+    "run_lua",
+    "execute_lua",
+    "shell",
+    "subprocess",
+    "read_file",
+    "write_file",
+    "set_local_player",
+    "switch_human",
+];
+
+pub const ALLOWED_NATIVE_OPS: &[&str] = &[
+    "status",
+    "pending_congress",
+    "congress_receipt",
+    "finish_congress_request",
+    "pending_diplomacy",
+    "pending_deals",
+    "offered_deal_quotes",
+    "release",
+    "clear_grant",
+    "disarm",
+    "diplomacy_types_by_hash",
+];
+
+pub type RpcResult = Result<Value, (String, String)>;
+pub type TunerFactory = Box<dyn Fn() -> Result<Box<dyn TunerExec>, String> + Send + Sync>;
+pub type HooksFactory = Box<
+    dyn Fn(u32, Vec<i32>, i32, bool, bool, bool, &str) -> Result<Box<dyn NativeHooksApi>, String>
+        + Send
+        + Sync,
+>;
+
+fn guard_err(msg: impl Into<String>) -> (String, String) {
+    ("RPCGuardError".to_string(), msg.into())
+}
+
+fn val_err(msg: impl Into<String>) -> (String, String) {
+    ("ValueError".to_string(), msg.into())
+}
+
+fn rt_err(msg: impl Into<String>) -> (String, String) {
+    ("RuntimeError".to_string(), msg.into())
+}
+
+fn classify_err(msg: String) -> (String, String) {
+    if msg.contains("Forbidden save property")
+        || msg.contains("must be an integer")
+        || msg.contains("must be a string")
+        || msg.contains("Invalid ")
+        || msg.contains("CivAI_")
+        || msg.contains("Unknown ")
+    {
+        val_err(msg)
+    } else {
+        rt_err(msg)
+    }
+}
+
+struct RpcInner {
+    hooks: Option<Box<dyn NativeHooksApi>>,
+    tuner: Option<Box<dyn TunerExec>>,
+    human_player: Option<i32>,
+}
+
+pub struct ClientRPCHandler {
+    pub spectator: Option<SpectatorState>,
+    pub native_build: String,
+    pub allow_test_human: bool,
+    tuner_factory: TunerFactory,
+    hooks_factory: HooksFactory,
+    inner: Mutex<RpcInner>,
+}
+
+impl ClientRPCHandler {
+    pub fn new(
+        spectator: Option<SpectatorState>,
+        native_build: Option<&str>,
+        allow_test_human: bool,
+    ) -> Self {
+        Self::with_factories(
+            spectator,
+            native_build.unwrap_or(CURRENT_STEAM_BUILD),
+            allow_test_human,
+            Box::new(|| {
+                let t = Tuner::connect_default()?;
+                Ok(Box::new(t) as Box<dyn TunerExec>)
+            }),
+            Box::new(|pid, players, human, dip, deals, wc, build| {
+                let h = NativeHooks::arm(pid, players, human, dip, deals, wc, build)?;
+                Ok(Box::new(h) as Box<dyn NativeHooksApi>)
+            }),
+        )
+    }
+
+    pub fn with_factories(
+        spectator: Option<SpectatorState>,
+        native_build: &str,
+        allow_test_human: bool,
+        tuner_factory: TunerFactory,
+        hooks_factory: HooksFactory,
+    ) -> Self {
+        Self {
+            spectator,
+            native_build: native_build.to_string(),
+            allow_test_human,
+            tuner_factory,
+            hooks_factory,
+            inner: Mutex::new(RpcInner {
+                hooks: None,
+                tuner: None,
+                human_player: None,
+            }),
+        }
+    }
+
+    pub fn set_hooks_for_test(&self, hooks: Box<dyn NativeHooksApi>) {
+        self.inner.lock().unwrap().hooks = Some(hooks);
+    }
+
+    fn ensure_tuner<'a>(&self, st: &'a mut RpcInner) -> Result<&'a mut dyn TunerExec, (String, String)> {
+        if st.tuner.is_none() {
+            let t = (self.tuner_factory)().map_err(rt_err)?;
+            st.tuner = Some(t);
+        }
+        Ok(st.tuner.as_mut().unwrap().as_mut())
+    }
+
+    fn assert_single_player_and_nonhuman(
+        &self,
+        st: &mut RpcInner,
+        player: Option<i32>,
+    ) -> Result<Value, (String, String)> {
+        let ctx = {
+            let t = self.ensure_tuner(st)?;
+            local_queries::game_context(t).map_err(|e| {
+                if e.contains("socket") || e.contains("timed out") || e.contains("FireTuner") {
+                    // Reset broken tuner socket on transport failure
+                }
+                rt_err(e)
+            })?
+        };
+        if ctx.get("is_multiplayer").and_then(|v| v.as_bool()) == Some(true) {
+            return Err(guard_err(
+                "Multiplayer games are hard-blocked by thin-client policy",
+            ));
+        }
+        let human = ctx
+            .get("human")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| guard_err("Missing explicit local human player"))? as i32;
+        st.human_player = Some(human);
+        if let Some(p) = player {
+            if p == human {
+                return Err(guard_err(format!("Refusing RPC targeting human player {human}")));
+            }
+        }
+        Ok(ctx)
+    }
+
+    pub fn handle(&self, method: &str, params: &Value) -> RpcResult {
+        let name = method.trim();
+        let empty = json!({});
+        let args = if params.is_object() { params } else { &empty };
+
+        if FORBIDDEN_RPC_METHODS.contains(&name) || !ALLOWED_RPC_METHODS.contains(&name) {
+            return Err(guard_err(format!(
+                "Blocked RPC method (not in allowlist): {name:?}"
+            )));
+        }
+
+        if name == "spectator.push" {
+            let Some(ref spec) = self.spectator else {
+                return Ok(json!({"ok": false}));
+            };
+            let ev = args.get("event").cloned().unwrap_or_else(|| json!({}));
+            return Ok(spec.push(&ev));
+        }
+
+        let mut st = self.inner.lock().unwrap();
+        let res = self.dispatch(&mut st, name, args);
+        if let Err((_, ref msg)) = res {
+            if msg.contains("FireTuner socket")
+                || msg.contains("FireTuner timed out")
+                || msg.contains("FireTuner send")
+                || msg.contains("FireTuner connect")
+            {
+                st.tuner = None;
+            }
+        }
+        res
+    }
+
+    fn dispatch(&self, st: &mut RpcInner, name: &str, args: &Value) -> RpcResult {
+        // Pure in-memory Frida ops BEFORE touching FireTuner so disarm/status never fail if FireTuner dropped.
+        if name == "native.op" {
+            let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            if !ALLOWED_NATIVE_OPS.contains(&op) {
+                return Err(guard_err(format!("Blocked native sub-op: {op:?}")));
+            }
+            let human_cached = st.human_player;
+            let Some(ref mut hooks) = st.hooks else {
+                return Err(rt_err("Native hooks are not armed"));
+            };
+            return match op {
+                "status" => hooks.status().map_err(rt_err),
+                "pending_congress" => hooks.pending_congress().map_err(rt_err),
+                "congress_receipt" => hooks.congress_receipt().map_err(rt_err),
+                "finish_congress_request" => {
+                    hooks.finish_congress_request().map_err(rt_err)?;
+                    Ok(json!({"ok": true}))
+                }
+                "pending_diplomacy" => hooks.pending_diplomacy().map_err(rt_err),
+                "pending_deals" => hooks.pending_deals().map_err(rt_err),
+                "offered_deal_quotes" => hooks.offered_deal_quotes().map_err(rt_err),
+                "release" => {
+                    let player = req_i32(args.get("player"), "player").map_err(val_err)?;
+                    if Some(player) == human_cached {
+                        return Err(guard_err("Refusing to release human player"));
+                    }
+                    let generation = req_i64(args.get("generation"), "generation").map_err(val_err)?;
+                    hooks.release(player, generation).map_err(rt_err)?;
+                    Ok(json!({"ok": true}))
+                }
+                "clear_grant" => {
+                    hooks.clear_grant().map_err(rt_err)?;
+                    Ok(json!({"ok": true}))
+                }
+                "disarm" => hooks.disarm_only().map_err(rt_err),
+                "diplomacy_types_by_hash" => {
+                    let mut m = Map::new();
+                    for (k, v) in hooks.diplomacy_types_by_hash() {
+                        m.insert(k.to_string(), Value::String(v.clone()));
+                    }
+                    Ok(Value::Object(m))
+                }
+                _ => Err(guard_err(format!("Blocked native sub-op: {op:?}"))),
+            };
+        }
+
+        match name {
+            "game.context" => self.assert_single_player_and_nonhuman(st, None),
+
+            "game.mark_session" => {
+                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                let gid = req_str(args.get("game_id"), "game_id").map_err(val_err)?;
+                let map_mode = args
+                    .get("map_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("live");
+                let quick_anim = args
+                    .get("quick_anim")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let t = self.ensure_tuner(st)?;
+                let mut res = local_queries::mark_session(t, gid, map_mode, quick_anim)
+                    .map_err(classify_err)?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("turn".into(), ctx.get("turn").cloned().unwrap_or(Value::Null));
+                    obj.insert("human".into(), ctx.get("human").cloned().unwrap_or(Value::Null));
+                    obj.insert(
+                        "players".into(),
+                        ctx.get("players").cloned().unwrap_or_else(|| json!([])),
+                    );
+                }
+                Ok(res)
+            }
+
+            "game.victory_status" => {
+                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                let human = ctx["human"].as_i64().unwrap() as i32;
+                let ctrl: Vec<i32> = args
+                    .get("controlled_players")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().map(|n| n as i32))
+                            .filter(|&p| p != human)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let t = self.ensure_tuner(st)?;
+                local_queries::detect_game_victory(t, &ctrl, human).map_err(classify_err)
+            }
+
+            "game.scoreboard" => {
+                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                let human = ctx["human"].as_i64().unwrap() as i32;
+                let ctrl: Vec<i32> = args
+                    .get("controlled_players")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().map(|n| n as i32))
+                            .filter(|&p| p != human)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let t = self.ensure_tuner(st)?;
+                let mut rows = local_queries::scoreboard_stats(t, &ctrl, human).map_err(classify_err)?;
+                if let (Some(ref spec), Some(arr)) = (&self.spectator, rows.as_array_mut()) {
+                    for row in arr {
+                        if let Some(obj) = row.as_object_mut() {
+                            if !obj.contains_key("civ_zh") {
+                                let cz = spec.tr(obj.get("civ").and_then(|v| v.as_str()));
+                                let id_s = obj.get("id").map(|v| v.to_string()).unwrap_or_default();
+                                obj.insert(
+                                    "civ_zh".into(),
+                                    json!(if cz.is_empty() { format!("文明 {id_s}") } else { cz }),
+                                );
+                            }
+                            if !obj.contains_key("leader_zh") {
+                                let lz = spec.tr(obj.get("leader").and_then(|v| v.as_str()));
+                                obj.insert("leader_zh".into(), json!(lz));
+                            }
+                        }
+                    }
+                }
+                Ok(rows)
+            }
+
+            "game.human_session" => {
+                self.assert_single_player_and_nonhuman(st, None)?;
+                let t = self.ensure_tuner(st)?;
+                local_queries::human_side_status(t).map_err(classify_err)
+            }
+
+            "native.arm" => {
+                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                let human = ctx["human"].as_i64().unwrap() as i32;
+                let players: Vec<i32> = args
+                    .get("players")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().map(|n| n as i32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if players.is_empty()
+                    || players.iter().any(|&p| p == human || !(0..62).contains(&p))
+                {
+                    return Err(guard_err("Invalid AI target list for native.arm"));
+                }
+                if let Some(mut old) = st.hooks.take() {
+                    old.close();
+                }
+                // Release cached FireTuner socket so NativeHooks::arm can connect cleanly (Civ 6 single-client rule)
+                st.tuner = None;
+                let pids = civ6_locator::find_civ6_pids().map_err(rt_err)?;
+                let pid = *pids
+                    .first()
+                    .ok_or_else(|| rt_err("CivilizationVI.exe process not found"))?;
+                let dip = args.get("diplomacy").and_then(|v| v.as_bool()).unwrap_or(true);
+                let deals = args.get("deals").and_then(|v| v.as_bool()).unwrap_or(true);
+                let wc = args
+                    .get("world_congress")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let h = (self.hooks_factory)(
+                    pid,
+                    players.clone(),
+                    human,
+                    dip,
+                    deals,
+                    wc,
+                    &self.native_build,
+                )
+                .map_err(rt_err)?;
+                let mut dip_map = Map::new();
+                for (k, v) in h.diplomacy_types_by_hash() {
+                    dip_map.insert(k.to_string(), Value::String(v.clone()));
+                }
+                st.hooks = Some(h);
+                Ok(json!({
+                    "armed": true,
+                    "pid": pid,
+                    "players": players,
+                    "human": human,
+                    "native_build": self.native_build,
+                    "diplomacy_types_by_hash": Value::Object(dip_map),
+                }))
+            }
+
+            "snapshot.observe" => {
+                let player = req_i32(args.get("player"), "player").map_err(val_err)?;
+                self.assert_single_player_and_nonhuman(st, Some(player))?;
+                let for_int = args
+                    .get("for_interrupt")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if st.tuner.is_none() {
+                    st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
+                }
+                let RpcInner { tuner, hooks, .. } = st;
+                let t = tuner.as_mut().unwrap().as_mut();
+                let h = match hooks {
+                    Some(b) => Some(&mut **b),
+                    None => None,
+                };
+                local_queries::snapshot_observe(t, h, player, for_int).map_err(classify_err)
+            }
+
+            "snapshot.query" => {
+                let qname = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let qparams = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                let pcheck = qparams
+                    .get("actor")
+                    .or_else(|| qparams.get("player"))
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32);
+                self.assert_single_player_and_nonhuman(st, pcheck)?;
+                if st.tuner.is_none() {
+                    st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
+                }
+                let RpcInner { tuner, hooks, .. } = st;
+                let t = tuner.as_mut().unwrap().as_mut();
+                let h = match hooks {
+                    Some(b) => Some(&mut **b),
+                    None => None,
+                };
+                local_queries::run_named_query(t, h, qname, &qparams).map_err(classify_err)
+            }
+
+            "memory.get" => {
+                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                let human = ctx["human"].as_i64().unwrap();
+                let gid = req_str(args.get("game_id"), "game_id").map_err(val_err)?;
+                let key = req_str(args.get("key"), "key").map_err(val_err)?;
+                let t = self.ensure_tuner(st)?;
+                local_queries::memory_get(t, gid, human, key).map_err(classify_err)
+            }
+
+            "memory.cas_set" => {
+                let nhp = args.get("nonhuman_player").and_then(|v| v.as_i64());
+                let ctx = self.assert_single_player_and_nonhuman(st, nhp.map(|n| n as i32))?;
+                let human = ctx["human"].as_i64().unwrap();
+                let gid = req_str(args.get("game_id"), "game_id").map_err(val_err)?;
+                let key = req_str(args.get("key"), "key").map_err(val_err)?;
+                let prev = args.get("previous").and_then(|v| v.as_str());
+                let val = args.get("value").ok_or_else(|| val_err("Missing value"))?;
+                let t = self.ensure_tuner(st)?;
+                local_queries::memory_cas_set(t, gid, human, key, prev, val, nhp)
+                    .map_err(classify_err)
+            }
+
+            "action.preflight" => {
+                let meta = args
+                    .get("state_meta")
+                    .ok_or_else(|| val_err("Missing state_meta"))?;
+                let pid = req_i32(meta.get("player_id"), "player_id").map_err(val_err)?;
+                self.assert_single_player_and_nonhuman(st, Some(pid))?;
+                let t = self.ensure_tuner(st)?;
+                if let Some(actions) = args.get("actions").and_then(|v| v.as_array()) {
+                    let map = local_executors::inspect_wave_actions(t, actions, meta)
+                        .map_err(classify_err)?;
+                    let mut out = Map::new();
+                    for (k, v) in map {
+                        out.insert(k.to_string(), v);
+                    }
+                    Ok(Value::Object(out))
+                } else {
+                    let action = args
+                        .get("action")
+                        .ok_or_else(|| val_err("Missing action"))?;
+                    local_executors::inspect_request(t, action, meta).map_err(classify_err)
+                }
+            }
+
+            "action.execute" => {
+                if st.hooks.is_none() {
+                    return Err(rt_err("Native hooks must be armed before executing actions"));
+                }
+                let meta = args
+                    .get("state_meta")
+                    .ok_or_else(|| val_err("Missing state_meta"))?;
+                let pid = req_i32(meta.get("player_id"), "player_id").map_err(val_err)?;
+                self.assert_single_player_and_nonhuman(st, Some(pid))?;
+                let action = args
+                    .get("action")
+                    .ok_or_else(|| val_err("Missing action"))?;
+                let action_id = req_str(args.get("action_id"), "action_id").map_err(val_err)?;
+                let watch_gp = args
+                    .get("watch_gp_works")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let settle_polls = args
+                    .get("settle_polls")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let want_full = args
+                    .get("want_full_snapshot")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if st.tuner.is_none() {
+                    st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
+                }
+                let RpcInner { tuner, hooks, .. } = st;
+                let t = tuner.as_mut().unwrap().as_mut();
+                let h = hooks.as_mut().unwrap().as_mut();
+                local_executors::dispatch_single_action(
+                    t, h, action, action_id, meta, watch_gp, settle_polls, want_full,
+                )
+                .map_err(classify_err)
+            }
+
+            "action.execute_wave" => {
+                if st.hooks.is_none() {
+                    return Err(rt_err("Native hooks must be armed before executing wave"));
+                }
+                let meta = args
+                    .get("state_meta")
+                    .ok_or_else(|| val_err("Missing state_meta"))?;
+                let pid = req_i32(meta.get("player_id"), "player_id").map_err(val_err)?;
+                self.assert_single_player_and_nonhuman(st, Some(pid))?;
+                let items = args
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| val_err("Missing items array"))?;
+                if st.tuner.is_none() {
+                    st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
+                }
+                let RpcInner { tuner, hooks, .. } = st;
+                let t = tuner.as_mut().unwrap().as_mut();
+                let h = hooks.as_mut().unwrap().as_mut();
+                local_executors::dispatch_wave_batch(t, h, items, meta).map_err(classify_err)
+            }
+
+            "diplo.execute" => {
+                if st.hooks.is_none() {
+                    return Err(rt_err("Native hooks must be armed before diplo dispatch"));
+                }
+                let dparams = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                let p_id = dparams
+                    .get("actor")
+                    .or_else(|| dparams.get("player"))
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n as i32);
+                self.assert_single_player_and_nonhuman(st, p_id)?;
+                let subop = req_str(args.get("subop"), "subop").map_err(val_err)?;
+                if st.tuner.is_none() {
+                    st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
+                }
+                let RpcInner { tuner, hooks, .. } = st;
+                let t = tuner.as_mut().unwrap().as_mut();
+                let h = hooks.as_mut().unwrap().as_mut();
+                local_executors::execute_diplo_or_congress(t, h, subop, &dparams)
+                    .map_err(classify_err)
+            }
+
+            "test.human_op" => {
+                if !self.allow_test_human {
+                    return Err(guard_err(
+                        "test.human_op is disabled (launch client with --allow-test-human-advance for test worlds)",
+                    ));
+                }
+                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                let mut hparams = args
+                    .get("params")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                hparams.insert("human".into(), ctx["human"].clone());
+                let t = self.ensure_tuner(st)?;
+                local_executors::execute_test_human_op(t, op, &Value::Object(hparams))
+                    .map_err(classify_err)
+            }
+
+            _ => Err(guard_err(format!("Unhandled RPC method: {name:?}"))),
+        }
+    }
+
+    pub fn close(&self) {
+        let mut st = self.inner.lock().unwrap();
+        let hooks = st.hooks.take();
+        st.tuner = None;
+        if let Some(mut h) = hooks {
+            h.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct MockTuner {
+        ctx: Value,
+        states: BTreeMap<i32, String>,
+    }
+
+    impl TunerExec for MockTuner {
+        fn states(&self) -> &BTreeMap<i32, String> {
+            &self.states
+        }
+        fn execute_with_timeout(
+            &mut self,
+            code: &str,
+            _context: &str,
+            _timeout: Option<Duration>,
+        ) -> Result<Vec<String>, String> {
+            if code.contains("is_multiplayer") {
+                return Ok(vec![format!("CIVAI_JSON|{}", self.ctx)]);
+            }
+            if code.contains("victory_progress") {
+                return Ok(vec![
+                    r#"CIVAI_JSON|[{"id":1,"civ":"CIVILIZATION_AUSTRALIA","leader":"科廷","score":80}]"#.into(),
+                ]);
+            }
+            Ok(vec![])
+        }
+    }
+
+    struct MockHooks {
+        disarmed: Arc<AtomicUsize>,
+        closed: Arc<AtomicUsize>,
+        dip_hashes: HashMap<u32, String>,
+    }
+
+    impl NativeHooksApi for MockHooks {
+        fn world_congress(&self) -> bool { false }
+        fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.dip_hashes }
+        fn check(&self) -> Result<(), String> { Ok(()) }
+        fn status(&mut self) -> Result<Value, String> {
+            Ok(json!({"local": 0, "grant": null, "players": {"1": {"armed": true}}}))
+        }
+        fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+        fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
+        fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+        fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+        fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+        fn congress_receipt(&mut self) -> Result<Value, String> { Ok(Value::Null) }
+        fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+        fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+        fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+        fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+        fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+        fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+        fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+        fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+        fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+        fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+        fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+        fn disarm_only(&mut self) -> Result<Value, String> {
+            self.disarmed.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"armed": false}))
+        }
+        fn close(&mut self) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn make_guard(is_mp: bool, allow_test_human: bool) -> (ClientRPCHandler, SpectatorState) {
+        let mut zm = HashMap::new();
+        zm.insert("CIVILIZATION_AUSTRALIA".into(), "澳大利亚".into());
+        zm.insert("VICTORY_TECHNOLOGY".into(), "科技胜利".into());
+        let spec = SpectatorState::new(Some(zm), false);
+        let ctx = json!({
+            "game_id": "CivAI_test_world",
+            "turn": 10,
+            "human": 0,
+            "is_multiplayer": is_mp,
+            "players": [
+                {"id": 0, "human": true, "active": false, "alive": true, "score": 50},
+                {"id": 1, "human": false, "active": true, "alive": true, "score": 80},
+            ],
+        });
+        let g = ClientRPCHandler::with_factories(
+            Some(spec.clone()),
+            CURRENT_STEAM_BUILD,
+            allow_test_human,
+            Box::new(move || {
+                Ok(Box::new(MockTuner {
+                    ctx: ctx.clone(),
+                    states: BTreeMap::new(),
+                }))
+            }),
+            Box::new(|_, _, _, _, _, _, _| Err("not expected".into())),
+        );
+        (g, spec)
+    }
+
+    #[test]
+    fn firewall_blocks_forbidden_multiplayer_human_seat_and_arbitrary_keys() {
+        let (guard, spec) = make_guard(false, false);
+        for bad in FORBIDDEN_RPC_METHODS.iter().chain(&["arbitrary_op", ""]) {
+            let err = guard.handle(bad, &json!({"code": "os.execute('calc')"})).unwrap_err();
+            assert_eq!(err.0, "RPCGuardError");
+        }
+
+        // Multiplayer hard-blocked
+        let (mp_guard, _) = make_guard(true, false);
+        let err = mp_guard.handle("game.context", &json!({})).unwrap_err();
+        assert_eq!(err.0, "RPCGuardError");
+        assert!(err.1.contains("Multiplayer"));
+
+        // Human seat hard-blocked
+        let dis = Arc::new(AtomicUsize::new(0));
+        let cls = Arc::new(AtomicUsize::new(0));
+        guard.set_hooks_for_test(Box::new(MockHooks {
+            disarmed: dis,
+            closed: cls,
+            dip_hashes: HashMap::new(),
+        }));
+        assert!(guard.handle("snapshot.observe", &json!({"player": 0})).unwrap_err().1.contains("human player 0"));
+        assert!(guard.handle("native.arm", &json!({"players": [0, 1]})).unwrap_err().1.contains("Invalid AI target"));
+        assert!(guard
+            .handle("action.execute_wave", &json!({"items": [], "state_meta": {"player_id": 0, "human_player_id": 0, "turn": 10, "game_id": "CivAI_test_world"}}))
+            .unwrap_err()
+            .1
+            .contains("human player 0"));
+        // Populate cached human player via game.context then test native.op release targeting human
+        let _ = guard.handle("game.context", &json!({})).unwrap();
+        assert!(guard.handle("native.op", &json!({"op": "release", "player": 0, "generation": 1})).unwrap_err().1.contains("human"));
+
+        // test.human_op disabled by default, requires CivAI_ prefix when enabled
+        assert!(guard
+            .handle("test.human_op", &json!({"op": "advance_human_turn", "params": {"game_id": "CivAI_x", "turn": 10}}))
+            .unwrap_err()
+            .1
+            .contains("disabled"));
+        let (g2, _) = make_guard(false, true);
+        let err2 = g2
+            .handle("test.human_op", &json!({"op": "advance_human_turn", "params": {"game_id": "normal_save", "turn": 10}}))
+            .unwrap_err();
+        assert_eq!(err2.0, "ValueError");
+        assert!(err2.1.contains("CivAI_"));
+
+        // spectator.push + memory.get key allowlist + scoreboard zh translation
+        let res = guard
+            .handle("spectator.push", &json!({"event": {"kind": "victory", "victory": {"won": true, "turn": 159, "victory_type": "VICTORY_TECHNOLOGY", "winners": [{"civilization": "CIVILIZATION_AUSTRALIA", "leader": "科廷"}]}}}))
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        let snap = spec.snapshot();
+        assert_eq!(snap["victory"]["victory_zh"], "科技胜利");
+        assert_eq!(snap["victory"]["winners"][0]["civ_zh"], "澳大利亚");
+
+        let merr = guard
+            .handle("memory.get", &json!({"game_id": "CivAI_test_world", "key": "ARBITRARY_KEY"}))
+            .unwrap_err();
+        assert_eq!(merr.0, "ValueError");
+        assert!(merr.1.contains("Forbidden save property"));
+
+        let sb = guard.handle("game.scoreboard", &json!({"controlled_players": [1]})).unwrap();
+        assert_eq!(sb[0]["civ_zh"], "澳大利亚");
+        assert_eq!(sb[0]["leader_zh"], "科廷");
+    }
+
+    #[test]
+    fn native_op_disarm_skips_firetuner_and_close_is_idempotent() {
+        let dis = Arc::new(AtomicUsize::new(0));
+        let cls = Arc::new(AtomicUsize::new(0));
+        let guard = ClientRPCHandler::with_factories(
+            None,
+            CURRENT_STEAM_BUILD,
+            false,
+            Box::new(|| Err("tuner down".into())),
+            Box::new(|_, _, _, _, _, _, _| Err("unused".into())),
+        );
+        guard.set_hooks_for_test(Box::new(MockHooks {
+            disarmed: Arc::clone(&dis),
+            closed: Arc::clone(&cls),
+            dip_hashes: HashMap::new(),
+        }));
+        let res = guard.handle("native.op", &json!({"op": "disarm"})).unwrap();
+        assert_eq!(res, json!({"armed": false}));
+        assert_eq!(dis.load(Ordering::SeqCst), 1);
+
+        guard.close();
+        guard.close();
+        assert_eq!(cls.load(Ordering::SeqCst), 1);
+    }
+}

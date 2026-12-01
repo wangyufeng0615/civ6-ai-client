@@ -1,0 +1,520 @@
+//! Ed25519-signed & SHA-256 verified Windows auto-updater.
+//!
+//! 100% compatible with the Python server's `manifest.json` signature format
+//! (`sort_keys=True, separators=(",", ":"), ensure_ascii=False`).
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use ed25519_dalek::{Signature, VerifyingKey};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use url::Url;
+
+use crate::{DEFAULT_SERVER_URL, VERSION};
+
+pub const PUBLIC_KEY_B64: &str = "iWTCEyI35V4Y7sVJWcJIygvEaPXrxPO10e7IzE+Z3D8=";
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+/// PowerShell script invoked hidden (`CREATE_NO_WINDOW`) to atomically swap the running `.exe`
+/// after the process exits, with `.bak` rollback on error.
+pub const PS_SWAP_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$target = $env:CIV6_UPD_TARGET
+$staged = $env:CIV6_UPD_STAGED
+$waitPid = [int]$env:CIV6_UPD_PID
+$waitPpid = if ($env:CIV6_UPD_PPID) { [int]$env:CIV6_UPD_PPID } else { 0 }
+$bak = "$target.bak"
+for ($i = 0; $i -lt 120; $i++) {
+    $alive = (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)
+    if (-not $alive -and $waitPpid -gt 0) {
+        $alive = (Get-Process -Id $waitPpid -ErrorAction SilentlyContinue)
+    }
+    if (-not $alive) { break }
+    Start-Sleep -Milliseconds 250
+}
+Start-Sleep -Milliseconds 350
+$swapped = $false
+for ($try = 0; $try -lt 20; $try++) {
+    try {
+        if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination $bak -Force }
+        Move-Item -LiteralPath $staged -Destination $target -Force
+        $swapped = $true
+        break
+    } catch {
+        if (-not (Test-Path -LiteralPath $target) -and (Test-Path -LiteralPath $bak)) {
+            Move-Item -LiteralPath $bak -Destination $target -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 300
+    }
+}
+if ($swapped) {
+    Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $target
+}
+"#;
+
+pub fn parse_semver(ver: &str) -> Vec<u64> {
+    let core = ver.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or("");
+    let mut parts: Vec<u64> = core
+        .split('.')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<u64>().unwrap_or(0))
+        .collect();
+    while parts.len() < 3 {
+        parts.push(0);
+    }
+    parts
+}
+
+pub fn version_lt(a: &str, b: &str) -> bool {
+    parse_semver(a) < parse_semver(b)
+}
+
+/// Recursively convert JSON Value maps to sorted-key `BTreeMap` and serialize compact UTF-8
+/// matching Python `json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+pub fn canonical_manifest_bytes(manifest: &Value) -> Result<Vec<u8>, String> {
+    let obj = manifest
+        .as_object()
+        .ok_or_else(|| "Manifest must be a JSON object".to_string())?;
+    let mut filtered = Map::new();
+    for (k, v) in obj {
+        if k != "signature" {
+            filtered.insert(k.clone(), canonicalize_value(v));
+        }
+    }
+    let sorted = canonicalize_value(&Value::Object(filtered));
+    serde_json::to_vec(&sorted).map_err(|e| format!("canonicalize failed: {e}"))
+}
+
+fn canonicalize_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut btree = BTreeMap::new();
+            for (k, val) in map {
+                btree.insert(k.clone(), canonicalize_value(val));
+            }
+            let mut out = Map::new();
+            for (k, val) in btree {
+                out.insert(k, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_value).collect()),
+        _ => v.clone(),
+    }
+}
+
+pub fn verify_manifest_signature(
+    manifest: &Value,
+    public_key_b64: &str,
+) -> Result<(), String> {
+    let sig_b64 = manifest
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Update manifest missing Ed25519 signature".to_string())?;
+    let pub_raw = B64
+        .decode(public_key_b64.as_bytes())
+        .map_err(|e| format!("Invalid Ed25519 public key base64: {e}"))?;
+    let pub_arr: [u8; 32] = pub_raw
+        .try_into()
+        .map_err(|_| "Ed25519 public key must be 32 bytes".to_string())?;
+    let vk = VerifyingKey::from_bytes(&pub_arr)
+        .map_err(|e| format!("Invalid Ed25519 public key: {e}"))?;
+
+    let sig_raw = B64
+        .decode(sig_b64.as_bytes())
+        .map_err(|e| format!("Invalid Ed25519 signature base64: {e}"))?;
+    let sig_arr: [u8; 64] = sig_raw
+        .try_into()
+        .map_err(|_| "Ed25519 signature must be 64 bytes".to_string())?;
+    let sig = Signature::from_bytes(&sig_arr);
+
+    let msg = canonical_manifest_bytes(manifest)?;
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| "Update manifest Ed25519 signature verification failed".to_string())
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+pub fn validate_download_url(raw_url: &str, server_url: &str) -> Result<String, String> {
+    let resolved = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        raw_url.to_string()
+    } else if raw_url.starts_with('/') {
+        format!("{}{}", server_url.trim_end_matches('/'), raw_url)
+    } else {
+        return Err(format!("Unsupported download URL: {raw_url}"));
+    };
+    let parsed = Url::parse(&resolved).map_err(|e| format!("Invalid download URL: {e}"))?;
+    match parsed.scheme() {
+        "https" => Ok(resolved),
+        "http" if parsed.host_str().map(is_loopback_host).unwrap_or(false) => Ok(resolved),
+        _ => Err("拒绝非 HTTPS 下载地址（仅允许 HTTPS）".to_string()),
+    }
+}
+
+pub fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(timeout_secs.min(15)))
+        .timeout_read(Duration::from_secs(timeout_secs))
+        .timeout_write(Duration::from_secs(15))
+        .user_agent(&format!("civ6-ai-client/{VERSION}"));
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        builder = builder.tls_connector(std::sync::Arc::new(tls));
+    }
+    builder.build()
+}
+
+pub fn fetch_json(url: &str, headers: &[(&str, &str)], timeout_secs: u64) -> Result<Value, String> {
+    let agent = http_agent(timeout_secs);
+    let mut req = agent.get(url);
+    for &(k, v) in headers {
+        req = req.set(k, v);
+    }
+    match req.call() {
+        Ok(resp) => resp
+            .into_json::<Value>()
+            .map_err(|e| format!("JSON parse error from {url}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code}: {body}"))
+        }
+        Err(e) => Err(format!("HTTP request failed: {e}")),
+    }
+}
+
+pub fn post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let agent = http_agent(timeout_secs);
+    let mut req = agent.post(url);
+    for &(k, v) in headers {
+        req = req.set(k, v);
+    }
+    match req.send_json(body.clone()) {
+        Ok(resp) => resp
+            .into_json::<Value>()
+            .map_err(|e| format!("JSON parse error from {url}: {e}")),
+        Err(ureq::Error::Status(code, resp)) => {
+            let text = resp.into_string().unwrap_or_default();
+            Err(format!("HTTP {code}: {text}"))
+        }
+        Err(e) => Err(format!("HTTP request failed: {e}")),
+    }
+}
+
+pub fn normalize_http_base(url_str: &str) -> Result<String, String> {
+    let trimmed = url_str.trim().trim_end_matches('/');
+    let base = if trimmed.is_empty() {
+        DEFAULT_SERVER_URL
+    } else {
+        trimmed
+    };
+    let parsed = Url::parse(base).map_err(|e| format!("Invalid server_url: {e}"))?;
+    match parsed.scheme() {
+        "https" => Ok(base.to_string()),
+        "http" if parsed.host_str().map(is_loopback_host).unwrap_or(false) => Ok(base.to_string()),
+        _ => Err("仅允许 HTTPS 服务器地址（本地调试除外）".to_string()),
+    }
+}
+
+pub fn check_for_update(
+    server_url: &str,
+    current_version: &str,
+    min_client_version: Option<&str>,
+    public_key_b64: &str,
+) -> Result<Value, String> {
+    let base = server_url.trim_end_matches('/');
+    let url = format!("{base}/v1/update/manifest.json");
+    let manifest = fetch_json(&url, &[], 12)?;
+    evaluate_update_manifest(&manifest, current_version, min_client_version, public_key_b64)
+}
+
+pub fn evaluate_update_manifest(
+    manifest: &Value,
+    current_version: &str,
+    min_client_version: Option<&str>,
+    public_key_b64: &str,
+) -> Result<Value, String> {
+    let base_required = min_client_version
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .map(|m| version_lt(current_version, m))
+        .unwrap_or(false);
+
+    let has_version = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if manifest.get("available").and_then(|v| v.as_bool()) == Some(false) || !has_version {
+        return Ok(serde_json::json!({
+            "available": false,
+            "required": base_required,
+            "current_version": current_version,
+            "latest_version": current_version,
+            "min_required_version": min_client_version.unwrap_or("0.0.0"),
+            "release_notes_zh": "",
+            "manifest": Value::Null,
+        }));
+    }
+
+    verify_manifest_signature(manifest, public_key_b64)?;
+    let latest = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or(current_version);
+    let mf_min = manifest
+        .get("min_required_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("0.0.0");
+    let eff_min = match min_client_version.filter(|s| !s.trim().is_empty()) {
+        Some(bmin) if version_lt(mf_min, bmin) => bmin,
+        _ => mf_min,
+    };
+    let available = version_lt(current_version, latest);
+    let required = base_required || version_lt(current_version, eff_min);
+    Ok(serde_json::json!({
+        "available": available,
+        "required": required,
+        "current_version": current_version,
+        "latest_version": latest,
+        "min_required_version": eff_min,
+        "release_notes_zh": manifest.get("release_notes_zh").and_then(|v| v.as_str()).unwrap_or(""),
+        "manifest": manifest,
+    }))
+}
+
+pub fn download_verified_update(
+    manifest: &Value,
+    dest_exe: &Path,
+    server_url: &str,
+    public_key_b64: &str,
+) -> Result<PathBuf, String> {
+    verify_manifest_signature(manifest, public_key_b64)?;
+    let raw_url = manifest
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Manifest missing url".to_string())?;
+    let expected_sha = manifest
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Manifest missing sha256".to_string())?
+        .to_ascii_lowercase();
+    let expected_size = manifest
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "Manifest missing size".to_string())?;
+    let dl_url = validate_download_url(raw_url, server_url)?;
+
+    let staged = PathBuf::from(format!("{}.new", dest_exe.display()));
+    let agent = http_agent(120);
+    let resp = agent
+        .get(&dl_url)
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut reader = resp.into_reader();
+    let res = stream_and_verify_to_file(&mut reader, &staged, expected_size, &expected_sha);
+    if res.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    res.map(|_| staged)
+}
+
+pub fn stream_and_verify_to_file<R: Read>(
+    reader: &mut R,
+    staged: &Path,
+    expected_size: u64,
+    expected_sha_lower: &str,
+) -> Result<(), String> {
+    if let Some(parent) = staged.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let mut file = File::create(staged).map_err(|e| format!("create staged file failed: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read stream failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if expected_size > 0 && total > expected_size {
+            return Err("Downloaded file exceeds manifest size".to_string());
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("write staged file failed: {e}"))?;
+    }
+    file.flush().map_err(|e| format!("flush failed: {e}"))?;
+    drop(file);
+
+    if expected_size > 0 && total != expected_size {
+        return Err(format!(
+            "Downloaded size mismatch: expected {expected_size}, got {total}"
+        ));
+    }
+    let actual_sha = hex::encode(hasher.finalize());
+    if actual_sha != expected_sha_lower {
+        return Err("Downloaded file SHA-256 verification failed".to_string());
+    }
+    Ok(())
+}
+
+pub fn spawn_swap_helper(target_exe: &Path, staged_exe: &Path) -> Result<(), String> {
+    let pid = std::process::id().to_string();
+    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            PS_SWAP_SCRIPT,
+        ])
+        .env("CIV6_UPD_TARGET", target_exe)
+        .env("CIV6_UPD_STAGED", staged_exe)
+        .env("CIV6_UPD_PID", &pid)
+        .env("CIV6_UPD_PPID", "")
+        .creation_flags(flags)
+        .spawn()
+        .map_err(|e| format!("spawn updater helper failed: {e}"))?;
+    Ok(())
+}
+
+pub fn apply_update_and_restart(
+    manifest: &Value,
+    server_url: &str,
+    public_key_b64: &str,
+    current_version: &str,
+) -> Result<PathBuf, String> {
+    let new_ver = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !version_lt(current_version, new_ver) {
+        return Err(format!(
+            "拒绝降级或重复覆盖：目标版本 {new_ver} 不高于当前版本 {current_version}"
+        ));
+    }
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot resolve current exe: {e}"))?;
+    let base = if server_url.trim().is_empty() {
+        DEFAULT_SERVER_URL
+    } else {
+        server_url
+    };
+    let staged = download_verified_update(manifest, &current_exe, base, public_key_b64)?;
+    spawn_swap_helper(&current_exe, &staged)?;
+    Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use rand::RngCore;
+
+    fn sign_manifest(mut mf: Value, sk: &SigningKey) -> Value {
+        let msg = canonical_manifest_bytes(&mf).unwrap();
+        let sig = sk.sign(&msg);
+        mf.as_object_mut()
+            .unwrap()
+            .insert("signature".into(), Value::String(B64.encode(sig.to_bytes())));
+        mf
+    }
+
+    #[test]
+    fn ed25519_signature_tamper_https_downgrade_and_sha256_checks() {
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let sk = SigningKey::from_bytes(&secret);
+        let pub_b64 = B64.encode(sk.verifying_key().to_bytes());
+        let payload = b"MZ-FAKE-RUST-CLIENT-0.3.0";
+        let sha = hex::encode(Sha256::digest(payload));
+
+        let mf = sign_manifest(
+            serde_json::json!({
+                "version": "0.3.0",
+                "min_required_version": "0.2.0",
+                "url": "/v1/releases/app-0.3.0.exe",
+                "sha256": sha,
+                "size": payload.len(),
+                "release_notes_zh": "新增功能",
+            }),
+            &sk,
+        );
+        verify_manifest_signature(&mf, &pub_b64).unwrap();
+
+        // Tamper rejected
+        let mut bad = mf.clone();
+        bad["sha256"] = Value::String("0".repeat(64));
+        assert!(verify_manifest_signature(&bad, &pub_b64).is_err());
+
+        // Evaluate available vs required
+        let eval = evaluate_update_manifest(&mf, "0.2.0", None, &pub_b64).unwrap();
+        assert_eq!(eval["available"], Value::Bool(true));
+        assert_eq!(eval["required"], Value::Bool(false));
+        assert_eq!(eval["latest_version"], Value::String("0.3.0".into()));
+
+        // HTTP remote downgrade rejected
+        let bad_http = sign_manifest(
+            serde_json::json!({
+                "version": "0.0.2",
+                "min_required_version": "0.0.1",
+                "url": "http://evil.example/app.exe",
+                "sha256": "a".repeat(64),
+                "size": 100,
+                "release_notes_zh": "x",
+            }),
+            &sk,
+        );
+        let dir = std::env::temp_dir().join(format!("civ6_upd_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("app.exe");
+        let err = download_verified_update(&bad_http, &dest, "https://civ6.wangyufeng.org", &pub_b64)
+            .unwrap_err();
+        assert!(err.contains("HTTPS"));
+
+        // Version downgrade rejected
+        let downgrade = serde_json::json!({"version": "0.0.0"});
+        let derr = apply_update_and_restart(&downgrade, "https://civ6.wangyufeng.org", &pub_b64, "0.0.1")
+            .unwrap_err();
+        assert!(derr.contains("降级"));
+
+        // Stream SHA-256 verification ok & fail
+        let staged = dir.join("app.exe.new");
+        let mut cursor = std::io::Cursor::new(payload.as_slice());
+        stream_and_verify_to_file(&mut cursor, &staged, payload.len() as u64, &sha).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+
+        let mut bad_cursor = std::io::Cursor::new(b"X".repeat(payload.len()));
+        assert!(stream_and_verify_to_file(&mut bad_cursor, &staged, payload.len() as u64, &sha).is_err());
+
+        // Flags check: CREATE_NO_WINDOW set, DETACHED_PROCESS NOT set
+        assert_ne!(CREATE_NO_WINDOW & 0x0800_0000, 0);
+        assert_eq!((CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) & 0x0000_0008, 0);
+        assert!(PS_SWAP_SCRIPT.contains("CIV6_UPD_PPID"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

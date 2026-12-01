@@ -1,0 +1,62 @@
+[package]
+name = "civ6-ai-client"
+version = "0.0.1"
+edition = "2021"
+description = "h2o Civilization VI Cloud AI Companion — Native Rust Windows Thin Client"
+license = "MIT"
+
+[lib]
+name = "civ6_ai_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "civ6-ai-client"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+ed25519-dalek = "2"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
+native-tls = "0.2"
+rand = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tao = "0.30"
+tiny_http = "0.12"
+tray-icon = "0.19"
+tungstenite = { version = "0.24", features = ["native-tls"] }
+ureq = { version = "2", default-features = false, features = ["native-tls", "json", "gzip"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+winreg = "0.52"
+wry = "0.47"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+aes-gcm = "0.10"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+rand = "0.8"
+serde_json = "1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"

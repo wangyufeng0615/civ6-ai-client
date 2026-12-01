@@ -1,0 +1,400 @@
+//! RFC 6455 WebSocket Reverse-RPC client (`ws://` and `wss://` via Windows SChannel).
+//!
+//! Preserves exact protocol compatibility with `civ6-ai-server`:
+//! - Custom `Authorization: Bearer <token>` and optional BYOK headers.
+//! - Win32 TCP keepalive (`SIO_KEEPALIVE_VALS`: 30s idle / 5s interval).
+//! - Clean intentional shutdown (no false fatal error on user stop).
+//! - Loud `ServerFatalError` on `kind == "fatal_error"` or abnormal close codes (e.g. 1011).
+
+use native_tls::TlsConnector;
+use serde_json::{json, Value};
+use std::io;
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::os::windows::io::AsRawSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tungstenite::client::{client_with_config, IntoClientRequest};
+use tungstenite::http::header::{HeaderName, HeaderValue};
+use tungstenite::protocol::WebSocketConfig;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+use url::Url;
+
+use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, SOCKET};
+
+extern "system" {
+    fn WSAIoctl(
+        s: SOCKET,
+        dwIoControlCode: u32,
+        lpvInBuffer: *const std::ffi::c_void,
+        cbInBuffer: u32,
+        lpvOutBuffer: *mut std::ffi::c_void,
+        cbOutBuffer: u32,
+        lpcbBytesReturned: *mut u32,
+        lpOverlapped: *mut std::ffi::c_void,
+        lpCompletionRoutine: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+#[derive(Debug, Clone)]
+pub enum WsError {
+    Transport(String),
+    Fatal(String),
+}
+
+impl std::fmt::Display for WsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WsError::Transport(s) | WsError::Fatal(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+#[repr(C)]
+struct TcpKeepAlive {
+    onoff: u32,
+    keepalivetime: u32,
+    keepaliveinterval: u32,
+}
+
+fn enable_win32_tcp_keepalive(stream: &TcpStream) {
+    let ka = TcpKeepAlive {
+        onoff: 1,
+        keepalivetime: 30_000,
+        keepaliveinterval: 5_000,
+    };
+    let mut returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            stream.as_raw_socket() as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            &ka as *const TcpKeepAlive as *const _,
+            std::mem::size_of::<TcpKeepAlive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+}
+
+pub struct WebSocketCloseHandle {
+    closed: Arc<AtomicBool>,
+    raw_tcp: Mutex<Option<TcpStream>>,
+}
+
+impl WebSocketCloseHandle {
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.raw_tcp.lock() {
+            if let Some(s) = guard.take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+pub struct WebSocketClient {
+    ws: WebSocket<MaybeTlsStream<TcpStream>>,
+    close_handle: Arc<WebSocketCloseHandle>,
+}
+
+impl WebSocketClient {
+    pub fn connect(
+        url_str: &str,
+        headers: &[(String, String)],
+        connect_timeout: Duration,
+    ) -> Result<Self, WsError> {
+        let parsed = Url::parse(url_str)
+            .map_err(|e| WsError::Transport(format!("Invalid WebSocket URL: {e}")))?;
+        let scheme = parsed.scheme();
+        if scheme != "ws" && scheme != "wss" {
+            return Err(WsError::Transport(format!(
+                "Unsupported WebSocket scheme: {scheme}"
+            )));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| WsError::Transport("WebSocket URL missing host".to_string()))?;
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| WsError::Transport("WebSocket URL missing port".to_string()))?;
+
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| WsError::Transport(format!("DNS resolve {host}:{port} failed: {e}")))?
+            .collect();
+        let mut last_err: Option<io::Error> = None;
+        let mut tcp_opt: Option<TcpStream> = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, connect_timeout) {
+                Ok(s) => {
+                    tcp_opt = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = tcp_opt.ok_or_else(|| {
+            WsError::Transport(format!(
+                "Connect {host}:{port} failed: {}",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no addresses".into())
+            ))
+        })?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(connect_timeout));
+        let _ = tcp.set_write_timeout(Some(connect_timeout));
+        enable_win32_tcp_keepalive(&tcp);
+
+        let tcp_for_close = tcp.try_clone().ok();
+        let stream = if scheme == "wss" {
+            let connector = TlsConnector::new()
+                .map_err(|e| WsError::Transport(format!("TLS init failed: {e}")))?;
+            let tls = connector
+                .connect(host, tcp)
+                .map_err(|e| WsError::Transport(format!("TLS handshake failed: {e}")))?;
+            MaybeTlsStream::NativeTls(tls)
+        } else {
+            MaybeTlsStream::Plain(tcp)
+        };
+
+        let mut req = url_str
+            .into_client_request()
+            .map_err(|e| WsError::Transport(format!("Build WS request failed: {e}")))?;
+        for (k, v) in headers {
+            if !v.is_empty() {
+                let name = HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|e| WsError::Transport(format!("Invalid header {k}: {e}")))?;
+                let val = HeaderValue::from_str(v)
+                    .map_err(|e| WsError::Transport(format!("Invalid header value: {e}")))?;
+                req.headers_mut().insert(name, val);
+            }
+        }
+
+        let mut cfg = WebSocketConfig::default();
+        cfg.max_message_size = Some(64 * 1024 * 1024);
+        cfg.max_frame_size = Some(64 * 1024 * 1024);
+
+        let (mut ws, _resp) = client_with_config(req, stream, Some(cfg))
+            .map_err(|e| WsError::Transport(format!("WebSocket upgrade failed: {e}")))?;
+
+        // Clear handshake timeout so idle human turns never time out on client read
+        match ws.get_mut() {
+            MaybeTlsStream::Plain(s) => {
+                let _ = s.set_read_timeout(None);
+                let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+            }
+            MaybeTlsStream::NativeTls(tls) => {
+                let _ = tls.get_ref().set_read_timeout(None);
+                let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(30)));
+            }
+            _ => {}
+        }
+
+        Ok(Self {
+            ws,
+            close_handle: Arc::new(WebSocketCloseHandle {
+                closed: Arc::new(AtomicBool::new(false)),
+                raw_tcp: Mutex::new(tcp_for_close),
+            }),
+        })
+    }
+
+    pub fn close_handle(&self) -> Arc<WebSocketCloseHandle> {
+        Arc::clone(&self.close_handle)
+    }
+
+    pub fn send_json(&mut self, obj: &Value) -> Result<(), WsError> {
+        let text = serde_json::to_string(obj)
+            .map_err(|e| WsError::Transport(format!("JSON encode failed: {e}")))?;
+        self.ws
+            .send(Message::Text(text))
+            .map_err(|e| WsError::Transport(format!("WS send failed: {e}")))
+    }
+
+    pub fn recv_message(&mut self) -> Result<Option<String>, WsError> {
+        loop {
+            if self.close_handle.is_closed() {
+                return Ok(None);
+            }
+            match self.ws.read() {
+                Ok(Message::Text(txt)) => return Ok(Some(txt)),
+                Ok(Message::Binary(bin)) => {
+                    let s = String::from_utf8(bin)
+                        .map_err(|e| WsError::Transport(format!("Invalid UTF-8 binary frame: {e}")))?;
+                    return Ok(Some(s));
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = self.ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
+                Ok(Message::Close(frame)) => {
+                    let code = frame.as_ref().map(|f| u16::from(f.code));
+                    self.close();
+                    if let Some(c) = code {
+                        if c != 1000 && c != 1001 {
+                            return Err(WsError::Fatal(format!(
+                                "Server closed connection with error code {c}"
+                            )));
+                        }
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    if self.close_handle.is_closed() {
+                        return Ok(None);
+                    }
+                    return Err(WsError::Transport(format!("WebSocket connection closed: {e}")));
+                }
+            }
+        }
+    }
+
+    pub fn run_rpc_loop<H, E>(&mut self, mut handler: H, mut on_event: E) -> Result<(), WsError>
+    where
+        H: FnMut(&str, &Value) -> Result<Value, (String, String)>,
+        E: FnMut(&Value),
+    {
+        let res = (|| -> Result<(), WsError> {
+            while !self.close_handle.is_closed() {
+                let Some(raw) = self.recv_message()? else {
+                    break;
+                };
+                let msg: Value = serde_json::from_str(&raw)
+                    .map_err(|e| WsError::Transport(format!("Invalid server JSON: {e}")))?;
+                let kind = msg.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                match kind {
+                    "event" => {
+                        let payload = msg.get("payload").cloned().unwrap_or_else(|| json!({}));
+                        on_event(&payload);
+                    }
+                    "fatal_error" => {
+                        let err = msg.get("error").cloned().unwrap_or_else(|| json!({}));
+                        let etype = err
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("ServerError")
+                            .to_string();
+                        let emsg = err
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        on_event(&json!({
+                            "kind": "fatal_error",
+                            "error_type": etype,
+                            "message": emsg,
+                        }));
+                        let full = if emsg.is_empty() {
+                            etype
+                        } else {
+                            format!("{etype}: {emsg}")
+                        };
+                        return Err(WsError::Fatal(full));
+                    }
+                    "rpc_request" => {
+                        let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                        let resp = match handler(method, &params) {
+                            Ok(result) => json!({
+                                "kind": "rpc_response",
+                                "id": req_id,
+                                "ok": true,
+                                "result": result,
+                            }),
+                            Err((etype, emsg)) => json!({
+                                "kind": "rpc_response",
+                                "id": req_id,
+                                "ok": false,
+                                "error": {"type": etype, "message": emsg},
+                            }),
+                        };
+                        self.send_json(&resp)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })();
+        self.close();
+        res
+    }
+
+    pub fn close(&mut self) {
+        if !self.close_handle.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.ws.close(None);
+        }
+        self.close_handle.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+    use tungstenite::accept;
+    use tungstenite::protocol::frame::coding::CloseCode;
+    use tungstenite::protocol::CloseFrame;
+
+    #[test]
+    fn ws_large_payload_rpc_and_abnormal_1011_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let big = "A".repeat(1_200_000);
+        let big_srv = big.clone();
+
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut ws = accept(sock).unwrap();
+            // 1. Send >1MB RPC request & verify client response
+            ws.send(Message::Text(
+                json!({"kind": "rpc_request", "id": "r1", "method": "echo", "params": {"blob": big_srv}})
+                    .to_string(),
+            ))
+            .unwrap();
+            let reply = ws.read().unwrap().into_text().unwrap();
+            let v: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["ok"], Value::Bool(true));
+            assert_eq!(v["result"]["len"], json!(1_200_000));
+
+            // 2. Send abnormal 1011 close
+            ws.close(Some(CloseFrame {
+                code: CloseCode::Error,
+                reason: "boom".into(),
+            }))
+            .unwrap();
+            let _ = ws.read();
+        });
+
+        let mut client = WebSocketClient::connect(
+            &format!("ws://127.0.0.1:{port}/v1/session"),
+            &[("Authorization".into(), "Bearer test_tok".into())],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+
+        let res = client.run_rpc_loop(
+            |method, params| {
+                assert_eq!(method, "echo");
+                let len = params["blob"].as_str().unwrap().len();
+                Ok(json!({"len": len}))
+            },
+            |_ev| {},
+        );
+        match res {
+            Err(WsError::Fatal(msg)) => assert!(msg.contains("1011"), "unexpected msg: {msg}"),
+            other => panic!("Expected Fatal(1011), got {other:?}"),
+        }
+        srv.join().unwrap();
+    }
+}

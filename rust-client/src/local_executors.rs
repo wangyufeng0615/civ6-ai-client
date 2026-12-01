@@ -1,0 +1,1928 @@
+//! Fixed, parameterized FireTuner preflight, dispatch, diplomacy/deal/congress, and opt-in
+//! test-human executors with 100% behavioral parity to `local_executors.py`.
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::local_queries::{
+    guard_lua, lua_string, lua_text, read_blob, req_i32, req_i64, req_str, snapshot_observe,
+    ui_turn_lua, TRADE_ITEMS_LUA,
+};
+use crate::native_hooks::NativeHooksApi;
+use crate::tuner::TunerExec;
+use crate::updater::canonical_manifest_bytes;
+
+const UI_CATCH_UP_READS: usize = 6;
+const UI_CATCH_UP_PAUSE: Duration = Duration::from_millis(50);
+
+const BATCH_UNIT_OPS: &[&str] = &[
+    "UNITOPERATION_BUILD_IMPROVEMENT",
+    "UNITOPERATION_RANGE_ATTACK",
+    "UNITOPERATION_SKIP_TURN",
+    "UNITOPERATION_FORTIFY",
+    "UNITOPERATION_HEAL",
+    "UNITOPERATION_ALERT",
+    "UNITOPERATION_SLEEP",
+];
+const BATCH_TERMINAL_OPS: &[&str] = &["UNITOPERATION_BUILD_IMPROVEMENT"];
+const BATCH_UNIT_CMDS: &[&str] = &["UNITCOMMAND_PROMOTE", "UNITCOMMAND_WAKE"];
+const BATCH_CITY_CMDS: &[&str] = &["SET_FOCUS", "RANGE_ATTACK"];
+const BATCH_PLAYER_OPS: &[&str] = &["ASSIGN_GOVERNOR", "PROMOTE_GOVERNOR", "GIVE_INFLUENCE_TOKEN"];
+
+const UI_ACTION_KINDS: &[&str] = &[
+    "unit_operation",
+    "unit_command",
+    "city_command",
+    "production",
+    "set_government",
+    "set_policies",
+    "player_operation",
+];
+const GREAT_PERSON_AWARDS: &[&str] = &["RECRUIT_GREAT_PERSON", "PATRONIZE_GREAT_PERSON"];
+const ESPIONAGE_TARGET_OPS: &[&str] = &[
+    "UNITOPERATION_SPY_COUNTERSPY",
+    "UNITOPERATION_SPY_TRAVEL_NEW_CITY",
+];
+const PLAYER_EXCLUDED: &[&str] = &["EXECUTE_SCRIPT", "START_OBSERVER_MODE"];
+
+const GUARD_FN_LUA: &str = concat!(
+    "CIVAI_GUARD=function(gid,turn,pid,aid,hid,chk_act)\n",
+    "assert(Game:GetProperty(\"CIVAI_TEST_ID\")==gid,\"Wrong test game\")\n",
+    "assert(Game.GetCurrentGameTurn()==turn,\"Stale decision\")\n",
+    "local p=assert(Players[pid],\"Missing player\")\n",
+    "assert(not p:IsHuman(),\"Refusing to control a human\")\n",
+    "assert(not GameConfiguration.IsAnyMultiplayer(),\"Single-player only\")\n",
+    "local k=\"CIVAI_ACTION_\"..aid\n",
+    "assert(not Game:GetProperty(k),\"Duplicate action\")\n",
+    "Game:SetProperty(k,\"dispatched\")\n",
+    "if hid~=nil then assert(Game.GetLocalPlayer()==hid,\"Human player changed\") end\n",
+    "if chk_act then assert(p:IsTurnActive(),\"Target turn is not active\") end\n",
+    "end\n",
+    "CIVAI_GUARD_V=1\n"
+);
+
+fn hash_param_table(key: &str) -> Option<&'static str> {
+    match key {
+        "PARAM_TECH_TYPE" => Some("Technologies"),
+        "PARAM_CIVIC_TYPE" => Some("Civics"),
+        "PARAM_BELIEF_TYPE" => Some("Beliefs"),
+        "PARAM_RELIGION_TYPE" => Some("Religions"),
+        "PARAM_RESOURCE_TYPE" => Some("Resources"),
+        "PARAM_BUILDING_TYPE" => Some("Buildings"),
+        _ => None,
+    }
+}
+
+fn index_param_table(key: &str) -> Option<&'static str> {
+    match key {
+        "PARAM_DISTRICT_TYPE" => Some("Districts"),
+        "PARAM_GOVERNOR_TYPE" => Some("Governors"),
+        "PARAM_GOVERNOR_PROMOTION_TYPE" => Some("GovernorPromotions"),
+        "PARAM_BUILDING_SRC" => Some("Buildings"),
+        "PARAM_BUILDING_DEST" => Some("Buildings"),
+        "PARAM_COMMEMORATION_TYPE" => Some("CommemorationTypes"),
+        _ => None,
+    }
+}
+
+pub fn param_lua(arg: &Value) -> Result<String, String> {
+    let key = req_str(arg.get("key"), "arg.key")?;
+    let val = arg.get("value").unwrap_or(&Value::Null);
+    if let Some(b) = val.as_bool() {
+        return Ok(if b { "true".into() } else { "false".into() });
+    }
+    if let Some(n) = val.as_i64() {
+        return Ok(n.to_string());
+    }
+    let val_str = val.as_str().unwrap_or("");
+    if key == "PARAM_YIELD_TYPE" {
+        return Ok(format!("assert(GameInfo.Yields[{}]).Index", lua_string(val_str)));
+    }
+    if key == "PARAM_INSERT_MODE" {
+        return Ok(format!("assert(PlayerOperations[{}])", lua_string(val_str)));
+    }
+    if key == "PARAM_UNIT_TYPE" {
+        return Ok(format!("assert(GameInfo.Units[{}]).Hash", lua_string(val_str)));
+    }
+    if let Some(tbl) = hash_param_table(key) {
+        return Ok(format!("assert(GameInfo.{tbl}[{}]).Hash", lua_string(val_str)));
+    }
+    if let Some(tbl) = index_param_table(key) {
+        return Ok(format!("assert(GameInfo.{tbl}[{}]).Index", lua_string(val_str)));
+    }
+    if key == "PARAM_CITY_DEST" && val.is_string() {
+        return Ok(lua_string(val_str));
+    }
+    serde_json::to_string(val).map_err(|e| format!("param json encode: {e}"))
+}
+
+pub fn unit_param_lua(arg: &Value) -> Result<String, String> {
+    let key = req_str(arg.get("key"), "arg.key")?;
+    if let Some(val_str) = arg.get("value").and_then(|v| v.as_str()) {
+        match key {
+            "PARAM_DISTRICT_TYPE" => {
+                return Ok(format!("assert(GameInfo.Districts[{}]).Hash", lua_string(val_str)))
+            }
+            "PARAM_IMPROVEMENT_TYPE" => {
+                return Ok(format!("assert(GameInfo.Improvements[{}]).Index", lua_string(val_str)))
+            }
+            "PARAM_PROJECT_TYPE" => {
+                return Ok(format!("assert(GameInfo.Projects[{}]).Hash", lua_string(val_str)))
+            }
+            "PARAM_BUILDING_TYPE" => {
+                return Ok(format!("assert(GameInfo.Buildings[{}]).Hash", lua_string(val_str)))
+            }
+            "PARAM_RESOURCE_TYPE" => {
+                return Ok(format!("assert(GameInfo.Resources[{}]).Index", lua_string(val_str)))
+            }
+            "PARAM_UNIT_TYPE" => {
+                return Ok(format!("assert(GameInfo.Units[{}]).Hash", lua_string(val_str)))
+            }
+            "PARAM_WMD_TYPE" => {
+                return Ok(format!("assert(GameInfo.WMDs[{}]).Index", lua_string(val_str)))
+            }
+            "PARAM_YIELD_TYPE" => {
+                return Ok(format!("assert(GameInfo.Yields[{}]).Index", lua_string(val_str)))
+            }
+            _ => {}
+        }
+    }
+    param_lua(arg)
+}
+
+fn city_cmd_param_lua(arg: &Value) -> Result<String, String> {
+    let key = req_str(arg.get("key"), "arg.key")?;
+    let val = arg.get("value").unwrap_or(&Value::Null);
+    if let Some(n) = val.as_i64() {
+        return Ok(n.to_string());
+    }
+    let s = val.as_str().unwrap_or("");
+    match key {
+        "PARAM_UNIT_TYPE" => Ok(format!("assert(GameInfo.Units[{}]).Hash", lua_string(s))),
+        "PARAM_BUILDING_TYPE" => Ok(format!("assert(GameInfo.Buildings[{}]).Hash", lua_string(s))),
+        "PARAM_DISTRICT_TYPE" => Ok(format!("assert(GameInfo.Districts[{}]).Hash", lua_string(s))),
+        "PARAM_YIELD_TYPE" => Ok(format!("assert(GameInfo.Yields[{}]).Index", lua_string(s))),
+        _ => serde_json::to_string(val).map_err(|e| format!("city_cmd param: {e}")),
+    }
+}
+
+fn production_params_lua(action: &Value) -> Result<String, String> {
+    let mode = action
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("EXCLUSIVE");
+    if !matches!(
+        mode,
+        "EXCLUSIVE" | "APPEND" | "REMOVE_AT" | "SWAP" | "MOVE_TO" | "REPLACE_AT"
+    ) {
+        return Err(format!("Unknown production mode: {mode:?}"));
+    }
+    let mut code = format!("params[CityOperationTypes.PARAM_INSERT_MODE]=CityOperationTypes.VALUE_{mode};\n");
+    if matches!(mode, "EXCLUSIVE" | "APPEND" | "REPLACE_AT") {
+        let item_type = req_str(action.get("item_type"), "item_type")?;
+        let (table, key) = match item_type {
+            "UNIT" => ("Units", "PARAM_UNIT_TYPE"),
+            "BUILDING" => ("Buildings", "PARAM_BUILDING_TYPE"),
+            "DISTRICT" => ("Districts", "PARAM_DISTRICT_TYPE"),
+            "PROJECT" => ("Projects", "PARAM_PROJECT_TYPE"),
+            other => return Err(format!("Unknown item_type: {other:?}")),
+        };
+        let item = req_str(action.get("item"), "item")?;
+        code.push_str(&format!(
+            "local row=assert(GameInfo.{table}[{}]);params[CityOperationTypes.{key}]=row.Hash;\n",
+            lua_string(item)
+        ));
+    }
+    if let Some(params) = action.get("parameters").and_then(|v| v.as_array()) {
+        for p in params {
+            let pk = req_str(p.get("key"), "param.key")?;
+            if pk == "PARAM_MILITARY_FORMATION_TYPE" {
+                if let Some(sv) = p.get("value").and_then(|v| v.as_str()) {
+                    code.push_str(&format!(
+                        "params[CityOperationTypes.MILITARY_FORMATION_TYPE]=assert(MilitaryFormationTypes[{}]);\n",
+                        lua_string(sv)
+                    ));
+                    continue;
+                }
+            }
+            let iv = req_i64(p.get("value"), "production parameter")?;
+            code.push_str(&format!(
+                "params[assert(CityOperationTypes[{}])]={iv};\n",
+                lua_string(pk)
+            ));
+        }
+    }
+    Ok(code)
+}
+
+fn player_setup_lua(action: &Value, player: i64) -> Result<String, String> {
+    let op = req_str(action.get("operation"), "operation")?;
+    if PLAYER_EXCLUDED.contains(&op) {
+        return Err(format!("Forbidden player operation: {op:?}"));
+    }
+    let mut code = "local params={}\n".to_string();
+    let mut has_player_one = false;
+    if let Some(params) = action.get("parameters").and_then(|v| v.as_array()) {
+        for arg in params {
+            let k = req_str(arg.get("key"), "arg.key")?;
+            if k == "PARAM_PLAYER_ONE" {
+                has_player_one = true;
+            }
+            code.push_str(&format!(
+                "params[assert(PlayerOperations[{}])]={}\n",
+                lua_string(k),
+                param_lua(arg)?
+            ));
+        }
+    }
+    if op == "ASSIGN_GOVERNOR" && !has_player_one {
+        code.push_str(&format!("params[PlayerOperations.PARAM_PLAYER_ONE]={player}\n"));
+    }
+    code.push_str(&format!(
+        "local operation=assert(PlayerOperations[{}])\n",
+        lua_string(op)
+    ));
+    Ok(code)
+}
+
+fn exec_guard(t: &mut dyn TunerExec, state_meta: &Value, action_id: &str) -> Result<(), String> {
+    let gid = lua_string(req_str(state_meta.get("game_id"), "game_id")?);
+    let turn = req_i64(state_meta.get("turn"), "turn")?;
+    let pid = req_i64(state_meta.get("player_id"), "player_id")?;
+    let aid = lua_string(action_id);
+    let hid = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
+    let chk_act = if state_meta
+        .get("has_external_control")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        "true"
+    } else {
+        "false"
+    };
+    let call = format!("CIVAI_GUARD({gid},{turn},{pid},{aid},{hid},{chk_act})");
+    let lines = t.execute_gc(&format!(
+        "if CIVAI_GUARD_V==1 then {call} else print(\"CIVAI_NEED_GUARD\") end"
+    ))?;
+    if lines.iter().any(|l| l == "CIVAI_NEED_GUARD") {
+        t.execute_gc(&format!("{GUARD_FN_LUA}{call}"))?;
+    }
+    Ok(())
+}
+
+fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
+    let kind = req_str(a.get("kind"), "action.kind")?;
+    if kind == "player_operation" {
+        let setup = player_setup_lua(a, player)?;
+        return Ok(format!(
+            "assert(Game.GetLocalPlayer()=={human},\"Human changed\");\n{setup}assert(UI.CanStartPlayerOperation({player},operation,params,false),\"Player operation rejected by game rules\")\nUI.RequestPlayerOperation({player},operation,params);print(\"PLAYER_OPERATION_REQUEST_RETURNED\")"
+        ));
+    }
+    let head = format!("assert(Game.GetLocalPlayer()=={human},\"Human local player changed\")\n");
+    if kind == "set_government" {
+        let item = req_str(a.get("item"), "item")?;
+        return Ok(format!(
+            "{head}local culture=Players[{player}]:GetCulture();local row=assert(GameInfo.Governments[{}]);assert(culture:CanChangeGovernment(row.Hash),\"Government change rejected\");assert(culture:RequestChangeGovernment(row.Hash),\"Government request rejected\");print(\"GOVERNMENT_REQUEST_RETURNED\")",
+            lua_string(item)
+        ));
+    }
+    if kind == "set_policies" {
+        let mut body = format!("local culture=Players[{player}]:GetCulture();local clear={{}};local add={{}}\n");
+        let pols = a
+            .get("policies")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Missing policies array".to_string())?;
+        for c in pols {
+            let slot = req_i64(c.get("slot"), "policy_slot")?;
+            body.push_str(&format!("clear[#clear+1]={slot}\n"));
+            if let Some(pol) = c.get("policy").and_then(|v| v.as_str()) {
+                body.push_str(&format!(
+                    "add[{slot}]=assert(GameInfo.Policies[{}]).Hash\n",
+                    lua_string(pol)
+                ));
+            }
+        }
+        return Ok(format!(
+            "{head}{body}assert(culture:RequestPolicyChanges(clear,add),\"Policy request rejected\");print(\"POLICIES_REQUEST_RETURNED\")"
+        ));
+    }
+    if kind == "city_command" {
+        let cid = req_i64(a.get("city_id"), "city_id")?;
+        let op = req_str(a.get("operation"), "operation")?;
+        let target_lua = if a.get("item_type").and_then(|v| v.as_str()) == Some("DISTRICT") {
+            format!("Players[{player}]:GetDistricts():FindID({cid})")
+        } else {
+            format!("CityManager.GetCity({player},{cid})")
+        };
+        let mut body = format!(
+            "local c=assert({target_lua});local command=assert(CityCommandTypes[{}]);local params={{}}\n",
+            lua_string(op)
+        );
+        if let Some(params) = a.get("parameters").and_then(|v| v.as_array()) {
+            for arg in params {
+                let k = req_str(arg.get("key"), "arg.key")?;
+                body.push_str(&format!(
+                    "params[assert(CityCommandTypes[{}])]={}\n",
+                    lua_string(k),
+                    city_cmd_param_lua(arg)?
+                ));
+            }
+        }
+        return Ok(format!(
+            "{head}{body}assert(CityManager.CanStartCommand(c,command,params,false),\"City command rejected by game rules\");CityManager.RequestCommand(c,command,params);print(\"CITY_COMMAND_REQUEST_RETURNED\")"
+        ));
+    }
+    if kind == "unit_operation" || kind == "unit_command" {
+        let uid = req_i64(a.get("unit_id"), "unit_id")?;
+        let op = req_str(a.get("operation"), "operation")?;
+        let is_cmd = kind == "unit_command";
+        let (enum_name, table, method) = if is_cmd {
+            ("UnitCommandTypes", "UnitCommands", "Command")
+        } else {
+            ("UnitOperationTypes", "UnitOperations", "Operation")
+        };
+        let mut body = format!(
+            "local u=assert(UnitManager.GetUnit({player},{uid}),\"Unit missing\");local r=assert(GameInfo.{table}[{}]);local params={{}}\n",
+            lua_string(op)
+        );
+        if let Some(params) = a.get("parameters").and_then(|v| v.as_array()) {
+            for arg in params {
+                let k = req_str(arg.get("key"), "arg.key")?;
+                body.push_str(&format!(
+                    "params[assert({enum_name}[{}])]={}\n",
+                    lua_string(k),
+                    unit_param_lua(arg)?
+                ));
+            }
+        }
+        let query = if is_cmd {
+            "UnitManager.CanStartCommand(u,r.Hash,params,false)"
+        } else if ESPIONAGE_TARGET_OPS.contains(&op) {
+            "true"
+        } else {
+            "UnitManager.CanStartOperation(u,r.Hash,nil,params,false)"
+        };
+        body.push_str(&format!(
+            "assert({query},\"Unit request rejected by game rules\")\nUnitManager.Request{method}(u,r.Hash,params);print(\"UNIT_REQUEST_RETURNED|{op}|{uid}\")"
+        ));
+        return Ok(format!("{head}{body}"));
+    }
+    let cid = req_i64(a.get("city_id"), "city_id")?;
+    let p_lua = production_params_lua(a)?;
+    Ok(format!(
+        "{head}local c=assert(CityManager.GetCity({player},{cid}),\"City missing\");local params={{}}\n{p_lua}\nassert(CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false),\"Production rejected by game rules\")\nCityManager.RequestOperation(c,CityOperationTypes.BUILD,params)\nprint(\"PRODUCTION_REQUEST_RETURNED\")"
+    ))
+}
+
+fn action_lua(a: &Value, state_meta: &Value, action_id: &str) -> Result<String, String> {
+    let kind = req_str(a.get("kind"), "action.kind")?;
+    let pid = req_i64(state_meta.get("player_id"), "player_id")?;
+    let turn = req_i64(state_meta.get("turn"), "turn")?;
+    let hid = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
+    let gid = req_str(state_meta.get("game_id"), "game_id")?;
+    let ak = lua_string(&format!("CIVAI_ACTION_{action_id}"));
+    let mut header = format!(
+        "assert(Game:GetProperty(\"CIVAI_TEST_ID\")=={},\"Wrong test game\")\nassert(Game.GetCurrentGameTurn()=={turn},\"Stale decision\")\nlocal p=assert(Players[{pid}],\"Missing player\")\nassert(not p:IsHuman(),\"Refusing to control a human\")\nassert(not GameConfiguration.IsAnyMultiplayer(),\"Single-player only\")\nlocal k={ak}\nassert(not Game:GetProperty(k),\"Duplicate action\")\nGame:SetProperty(k,\"dispatched\")\nassert(Game.GetLocalPlayer()=={hid},\"Human player changed\")\n",
+        lua_string(gid)
+    );
+    if state_meta
+        .get("has_external_control")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        header.push_str("assert(p:IsTurnActive(),\"Target turn is not active\")\n");
+    }
+    let body = match kind {
+        "set_research" => {
+            let tech = req_str(a.get("tech"), "tech")?;
+            format!(
+                "local r=assert(GameInfo.Technologies[{}]);local te=p:GetTechs()\nassert(te:CanResearch(r.Index) and not te:HasTech(r.Index),\"Research no longer legal\")\nte:SetResearchingTech(r.Index)\nassert(te:GetResearchingTech()==r.Index or te:HasTech(r.Index),\"Research readback mismatch\")\nprint(\"RESEARCH_VERIFIED|\"..r.TechnologyType)",
+                lua_string(tech)
+            )
+        }
+        "set_civic" => {
+            let civic = req_str(a.get("civic"), "civic")?;
+            format!(
+                "local r=assert(GameInfo.Civics[{}]);local cu=p:GetCulture()\nassert(not cu:HasCivic(r.Index),\"Civic already complete\")\ncu:SetProgressingCivic(r.Index)\nassert(cu:GetProgressingCivic()==r.Index or cu:HasCivic(r.Index),\"Civic readback mismatch\")\nprint(\"CIVIC_VERIFIED|\"..r.CivicType)",
+                lua_string(civic)
+            )
+        }
+        "declare_war" => {
+            let war_type = a
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("SURPRISE_WAR");
+            let tp = req_i64(a.get("target_player"), "target_player")?;
+            format!(
+                "local d=p:GetDiplomacy();local wt=assert(WarTypes[{}],\"Unknown war type\");assert(d:CanDeclareWarOn({tp},wt),\"War no longer legal\")\nd:DeclareWarOn({tp},wt,false)\nassert(d:IsAtWarWith({tp}),\"War readback mismatch\")\nprint(\"WAR_VERIFIED|{tp}|\"..{})",
+                lua_string(war_type),
+                lua_string(war_type)
+            )
+        }
+        other => return Err(format!("Unsupported GameCore action dispatch: {other:?}")),
+    };
+    Ok(format!("{header}{body}\nGame:SetProperty({ak},\"returned\")"))
+}
+
+fn run_ig_with_catchup(
+    t: &mut dyn TunerExec,
+    code: &str,
+    actor: i64,
+    human: i64,
+    turn: i64,
+) -> Result<Value, String> {
+    for attempt in 0..=UI_CATCH_UP_READS {
+        match t.execute(code, "InGame") {
+            Ok(lines) => return read_blob(&lines),
+            Err(err) => {
+                if !err.contains("not an active computer civilization") {
+                    return Err(err);
+                }
+                let core = t.execute_gc(&format!(
+                    r#"print("CIVAI_CORE|"..Game.GetCurrentGameTurn().."|"..tostring(Players[{actor}]:IsTurnActive()).."|"..tostring(Players[{human}]:IsTurnActive()))"#
+                ))?;
+                if core != vec![format!("CIVAI_CORE|{turn}|true|false")]
+                    || attempt == UI_CATCH_UP_READS
+                {
+                    return Err(err);
+                }
+                thread::sleep(UI_CATCH_UP_PAUSE);
+            }
+        }
+    }
+    Err("UI catch-up retries exhausted".to_string())
+}
+
+fn inspect_move_combined(
+    t: &mut dyn TunerExec,
+    action: &Value,
+    state_meta: &Value,
+) -> Result<Option<Value>, String> {
+    let mut pmap: HashMap<&str, &Value> = HashMap::new();
+    let plist = action
+        .get("parameters")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for p in &plist {
+        if let Some(k) = p.get("key").and_then(|v| v.as_str()) {
+            pmap.insert(k, p.get("value").unwrap_or(&Value::Null));
+        }
+    }
+    if pmap
+        .keys()
+        .any(|k| !matches!(*k, "PARAM_X" | "PARAM_Y" | "PARAM_MODIFIERS"))
+        || pmap
+            .get("PARAM_MODIFIERS")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            != 0
+    {
+        return Ok(None);
+    }
+    let px = pmap
+        .get("PARAM_X")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "Movement coordinates must be integers".to_string())?;
+    let py = pmap
+        .get("PARAM_Y")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| "Movement coordinates must be integers".to_string())?;
+
+    let actor = req_i64(state_meta.get("player_id"), "actor")?;
+    let human = req_i64(state_meta.get("human_player_id"), "human")?;
+    let turn = req_i64(state_meta.get("turn"), "turn")?;
+    let uid = req_i64(action.get("unit_id"), "unit_id")?;
+    if actor == human {
+        return Err("Explicit nonhuman request query required".to_string());
+    }
+    let mut p_lines = Vec::new();
+    for v in &plist {
+        let k = req_str(v.get("key"), "param.key")?;
+        p_lines.push(format!(
+            "params[assert(UnitOperationTypes[{}])]={}",
+            lua_string(k),
+            unit_param_lua(v)?
+        ));
+    }
+    let ser = lua_text("serialization.lua")?;
+    let guard = guard_lua(req_str(state_meta.get("game_id"), "game_id")?, human)?;
+    let code = format!(
+        r#"{ser}{guard}assert({},"Turn changed");local p=assert(Players[{actor}]);if p:IsHuman() or not p:IsTurnActive() then error("Query actor is not an active computer civilization") end;
+local u=assert(UnitManager.GetUnit({actor},{uid}));assert(u:GetOwner()=={actor});
+local target=assert(Map.GetPlot({px},{py}));
+local info=UnitManager.GetMoveToPathEx(u,target:GetIndex());
+assert(type(info)=="table" and type(info.plots)=="table","Missing normal movement path result");
+local plen=#info.plots;local can=false;
+if plen>0 then
+ local row=assert(GameInfo.UnitOperations["UNITOPERATION_MOVE_TO"]);local params={{}};{}
+ can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);assert(type(can)=="boolean","Missing normal request legality result")
+end
+print("CIVAI_JSON|"..CivAIEncode({{path_length=plen,can_start=can}}))"#,
+        ui_turn_lua(turn, human),
+        p_lines.join("\n")
+    );
+    let res = run_ig_with_catchup(t, &code, actor, human, turn)?;
+    let plen = res.get("path_length").and_then(|v| v.as_i64()).unwrap_or(0);
+    let path = json!({
+        "source": "UnitManager.GetMoveToPathEx",
+        "path_length": plen,
+        "blocked": plen == 0,
+        "code": if plen == 0 { json!("ENGINE_NO_MOVE_PATH") } else { Value::Null },
+    });
+    if plen == 0 {
+        return Ok(Some(path));
+    }
+    let can = res
+        .get("can_start")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(Some(json!({
+        "source": "UnitManager.CanStartOperation",
+        "can_start": can,
+        "blocked": !can,
+        "code": if can { Value::Null } else { json!("ENGINE_REQUEST_UNAVAILABLE") },
+        "movement_path": path,
+    })))
+}
+
+pub fn is_batchable_wave_action(action: &Value) -> bool {
+    let Some(obj) = action.as_object() else {
+        return false;
+    };
+    let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let op = obj.get("operation").and_then(|v| v.as_str());
+    match kind {
+        "unit_operation" => {
+            if obj.get("target_unit_id").map(|v| !v.is_null()).unwrap_or(false)
+                || obj.get("unit_id").and_then(|v| v.as_i64()).is_none()
+            {
+                return false;
+            }
+            if op == Some("UNITOPERATION_MOVE_TO") {
+                let mut pmap: HashMap<&str, &Value> = HashMap::new();
+                if let Some(arr) = obj.get("parameters").and_then(|v| v.as_array()) {
+                    for p in arr {
+                        if let Some(k) = p.get("key").and_then(|v| v.as_str()) {
+                            pmap.insert(k, p.get("value").unwrap_or(&Value::Null));
+                        }
+                    }
+                }
+                return !pmap
+                    .keys()
+                    .any(|k| !matches!(*k, "PARAM_X" | "PARAM_Y" | "PARAM_MODIFIERS"))
+                    && pmap
+                        .get("PARAM_MODIFIERS")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        == 0
+                    && pmap.get("PARAM_X").and_then(|v| v.as_i64()).is_some()
+                    && pmap.get("PARAM_Y").and_then(|v| v.as_i64()).is_some();
+            }
+            op.map(|o| BATCH_UNIT_OPS.contains(&o)).unwrap_or(false)
+        }
+        "unit_command" => {
+            op.map(|o| BATCH_UNIT_CMDS.contains(&o)).unwrap_or(false)
+                && obj.get("unit_id").and_then(|v| v.as_i64()).is_some()
+        }
+        "production" => {
+            matches!(op.unwrap_or("EXCLUSIVE"), "EXCLUSIVE" | "APPEND")
+                && obj.get("city_id").and_then(|v| v.as_i64()).is_some()
+                && matches!(
+                    obj.get("item_type").and_then(|v| v.as_str()),
+                    Some("UNIT" | "BUILDING" | "DISTRICT" | "PROJECT")
+                )
+                && obj.get("item").and_then(|v| v.as_str()).is_some()
+        }
+        "city_command" => {
+            op.map(|o| BATCH_CITY_CMDS.contains(&o)).unwrap_or(false)
+                && obj.get("city_id").and_then(|v| v.as_i64()).is_some()
+        }
+        "player_operation" => {
+            op.map(|o| BATCH_PLAYER_OPS.contains(&o)).unwrap_or(false)
+                && obj.get("parameters").map(|v| v.is_array()).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+pub fn inspect_wave_actions(
+    t: &mut dyn TunerExec,
+    actions: &[Value],
+    state_meta: &Value,
+) -> Result<HashMap<usize, Value>, String> {
+    if actions.len() < 2 {
+        return Ok(HashMap::new());
+    }
+    let mut occupied: HashSet<(i64, i64)> = HashSet::new();
+    if let Some(arr) = state_meta.get("occupied_unit_xys").and_then(|v| v.as_array()) {
+        for xy in arr {
+            if let Some(pair) = xy.as_array() {
+                if pair.len() == 2 {
+                    if let (Some(x), Some(y)) = (pair[0].as_i64(), pair[1].as_i64()) {
+                        occupied.insert((x, y));
+                    }
+                }
+            }
+        }
+    }
+    let actor = req_i64(state_meta.get("player_id"), "actor")?;
+    let human = req_i64(state_meta.get("human_player_id"), "human")?;
+    let turn = req_i64(state_meta.get("turn"), "turn")?;
+    if actor == human {
+        return Ok(HashMap::new());
+    }
+
+    enum Spec<'a> {
+        Move(usize, i64, i64, i64, &'a [Value]),
+        UnitOp(usize, i64, &'a str, &'a [Value]),
+        UnitCmd(usize, i64, &'a str, &'a [Value]),
+        Production(usize, i64, &'a Value),
+        CityCmd(usize, i64, &'a str, bool, &'a [Value]),
+        PlayerOp(usize, &'a Value),
+    }
+
+    let mut specs: Vec<Spec<'_>> = Vec::new();
+    let mut seen_units: HashSet<i64> = HashSet::new();
+    let mut claimed_dests: HashSet<(i64, i64)> = HashSet::new();
+    let mut seen_prod_cities: HashSet<i64> = HashSet::new();
+    let mut seen_governors: HashSet<String> = HashSet::new();
+    let mut seen_prod = false;
+
+    for (idx, act) in actions.iter().enumerate() {
+        if !is_batchable_wave_action(act) {
+            break;
+        }
+        let kind = act.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let op = act.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+        let empty_slice: &[Value] = &[];
+        let params_slice = act
+            .get("parameters")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(empty_slice);
+        match kind {
+            "unit_operation" => {
+                let uid = act["unit_id"].as_i64().unwrap();
+                if !seen_units.insert(uid) {
+                    break;
+                }
+                if op == "UNITOPERATION_MOVE_TO" {
+                    let mut px = None;
+                    let mut py = None;
+                    for p in params_slice {
+                        match p.get("key").and_then(|v| v.as_str()) {
+                            Some("PARAM_X") => px = p.get("value").and_then(|v| v.as_i64()),
+                            Some("PARAM_Y") => py = p.get("value").and_then(|v| v.as_i64()),
+                            _ => {}
+                        }
+                    }
+                    let (Some(x), Some(y)) = (px, py) else { break };
+                    if occupied.contains(&(x, y)) || claimed_dests.contains(&(x, y)) {
+                        break;
+                    }
+                    claimed_dests.insert((x, y));
+                    specs.push(Spec::Move(idx, uid, x, y, params_slice));
+                } else {
+                    if BATCH_TERMINAL_OPS.contains(&op) {
+                        claimed_dests.clear();
+                        occupied.clear();
+                    }
+                    specs.push(Spec::UnitOp(idx, uid, op, params_slice));
+                }
+            }
+            "unit_command" => {
+                let uid = act["unit_id"].as_i64().unwrap();
+                if !seen_units.insert(uid) {
+                    break;
+                }
+                specs.push(Spec::UnitCmd(idx, uid, op, params_slice));
+            }
+            "production" => {
+                let cid = act["city_id"].as_i64().unwrap();
+                if seen_prod || !seen_prod_cities.insert(cid) {
+                    break;
+                }
+                seen_prod = true;
+                specs.push(Spec::Production(idx, cid, act));
+            }
+            "city_command" => {
+                let cid = act["city_id"].as_i64().unwrap();
+                let is_dist = act.get("item_type").and_then(|v| v.as_str()) == Some("DISTRICT");
+                specs.push(Spec::CityCmd(idx, cid, op, is_dist, params_slice));
+            }
+            "player_operation" => {
+                if op == "ASSIGN_GOVERNOR" || op == "PROMOTE_GOVERNOR" {
+                    let gt = params_slice.iter().find_map(|p| {
+                        (p.get("key").and_then(|v| v.as_str()) == Some("PARAM_GOVERNOR_TYPE"))
+                            .then(|| p.get("value").and_then(|v| v.as_str()))
+                            .flatten()
+                    });
+                    let Some(gt_s) = gt else { break };
+                    if !seen_governors.insert(gt_s.to_string()) {
+                        break;
+                    }
+                } else if op == "GIVE_INFLUENCE_TOKEN" {
+                    break;
+                }
+                specs.push(Spec::PlayerOp(idx, act));
+            }
+            _ => break,
+        }
+    }
+
+    if specs.len() < 2 {
+        return Ok(HashMap::new());
+    }
+
+    let mut checks = Vec::new();
+    let mut need_move_row = false;
+    let mut emitted: Vec<(&'static str, usize)> = Vec::new();
+    for spec in specs {
+        match spec {
+            Spec::Move(idx, uid, tx, ty, plist) => {
+                need_move_row = true;
+                let mut pl = Vec::new();
+                for v in plist {
+                    pl.push(format!(
+                        "params[assert(UnitOperationTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        unit_param_lua(v)?
+                    ));
+                }
+                checks.push(format!(
+                    r#"do local u=UnitManager.GetUnit({actor},{uid});local target=Map.GetPlot({tx},{ty});if u and u:GetOwner()=={actor} and target then local info=UnitManager.GetMoveToPathEx(u,target:GetIndex());local plen=(type(info)=="table" and type(info.plots)=="table") and #info.plots or -1;local can=false;if plen>0 then local params={{}};{};can=UnitManager.CanStartOperation(u,moveRow.Hash,nil,params,false) end;out["{idx}"]={{path_length=plen,can_start=can}} end end"#,
+                    pl.join(";")
+                ));
+                emitted.push(("move", idx));
+            }
+            Spec::UnitOp(idx, uid, op, plist) => {
+                let mut pl = Vec::new();
+                for v in plist {
+                    pl.push(format!(
+                        "params[assert(UnitOperationTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        unit_param_lua(v)?
+                    ));
+                }
+                let p_stmt = if pl.is_empty() {
+                    String::new()
+                } else {
+                    format!("{};", pl.join(";"))
+                };
+                checks.push(format!(
+                    r#"do local u=UnitManager.GetUnit({actor},{uid});local row=GameInfo.UnitOperations[{}];if u and u:GetOwner()=={actor} and row then local params={{}};{p_stmt}local can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);out["{idx}"]={{can_start=can}} end end"#,
+                    lua_string(op)
+                ));
+                emitted.push(("unit_op", idx));
+            }
+            Spec::UnitCmd(idx, uid, op, plist) => {
+                let mut pl = Vec::new();
+                for v in plist {
+                    pl.push(format!(
+                        "params[assert(UnitCommandTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        unit_param_lua(v)?
+                    ));
+                }
+                let p_stmt = if pl.is_empty() {
+                    String::new()
+                } else {
+                    format!("{};", pl.join(";"))
+                };
+                checks.push(format!(
+                    r#"do local u=UnitManager.GetUnit({actor},{uid});local row=GameInfo.UnitCommands[{}];if u and u:GetOwner()=={actor} and row then local params={{}};{p_stmt}local can=UnitManager.CanStartCommand(u,row.Hash,params,false);out["{idx}"]={{can_start=can}} end end"#,
+                    lua_string(op)
+                ));
+                emitted.push(("unit_cmd", idx));
+            }
+            Spec::Production(idx, cid, act) => {
+                let p_code = production_params_lua(act)?.replace('\n', " ");
+                checks.push(format!(
+                    r#"do local c=CityManager.GetCity({actor},{cid});if c and c:GetOwner()=={actor} then local params={{}};{p_code}local can=CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false);out["{idx}"]={{can_start=can}} end end"#
+                ));
+                emitted.push(("production", idx));
+            }
+            Spec::CityCmd(idx, cid, op, is_dist, plist) => {
+                let mut pl = Vec::new();
+                for v in plist {
+                    pl.push(format!(
+                        "params[assert(CityCommandTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        city_cmd_param_lua(v)?
+                    ));
+                }
+                let p_stmt = if pl.is_empty() {
+                    String::new()
+                } else {
+                    format!("{};", pl.join(";"))
+                };
+                let getter = if is_dist {
+                    format!("local c=Players[{actor}]:GetDistricts():FindID({cid});if c then ")
+                } else {
+                    format!("local c=CityManager.GetCity({actor},{cid});if c and c:GetOwner()=={actor} then ")
+                };
+                checks.push(format!(
+                    r#"do {getter}local command=CityCommandTypes[{}];if command then local params={{}};{p_stmt}local can=CityManager.CanStartCommand(c,command,params,false);out["{idx}"]={{can_start=can}} end end end"#,
+                    lua_string(op)
+                ));
+                emitted.push(("city_cmd", idx));
+            }
+            Spec::PlayerOp(idx, act) => {
+                let setup_stmts = player_setup_lua(act, actor)?
+                    .lines()
+                    .map(|l| l.trim().trim_end_matches(';'))
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                checks.push(format!(
+                    r#"do {setup_stmts};local can=UI.CanStartPlayerOperation({actor},operation,params,false);out["{idx}"]={{can_start=can}} end"#
+                ));
+                emitted.push(("player_op", idx));
+            }
+        }
+    }
+
+    if emitted.len() < 2 {
+        return Ok(HashMap::new());
+    }
+    let move_decl = if need_move_row {
+        r#"local moveRow=assert(GameInfo.UnitOperations["UNITOPERATION_MOVE_TO"]);"#
+    } else {
+        ""
+    };
+    let ser = lua_text("serialization.lua")?;
+    let guard = guard_lua(req_str(state_meta.get("game_id"), "game_id")?, human)?;
+    let code = format!(
+        "{ser}{guard}assert({},\"Turn changed\");local p=assert(Players[{actor}]);if p:IsHuman() or not p:IsTurnActive() then error(\"Query actor is not an active computer civilization\") end;\n{move_decl}local out={{}};\n{}\nprint(\"CIVAI_JSON|\"..CivAIEncode(out))",
+        ui_turn_lua(turn, human),
+        checks.join("\n")
+    );
+    let res = run_ig_with_catchup(t, &code, actor, human, turn)?;
+    let Some(res_obj) = res.as_object() else {
+        return Ok(HashMap::new());
+    };
+    let mut out = HashMap::new();
+    for (cat, idx) in emitted {
+        let src = match cat {
+            "move" | "unit_op" => "UnitManager.CanStartOperation",
+            "unit_cmd" => "UnitManager.CanStartCommand",
+            "production" => "CityManager.CanStartOperation",
+            "city_cmd" => "CityManager.CanStartCommand",
+            _ => "UI.CanStartPlayerOperation",
+        };
+        if let Some(row) = res_obj.get(&idx.to_string()).and_then(|v| v.as_object()) {
+            let can = row.get("can_start").and_then(|v| v.as_bool()) == Some(true);
+            if cat == "move" {
+                let plen = row.get("path_length").and_then(|v| v.as_i64()).unwrap_or(0);
+                if plen > 0 && can {
+                    out.insert(
+                        idx,
+                        json!({
+                            "source": src,
+                            "can_start": true,
+                            "blocked": false,
+                            "code": null,
+                            "movement_path": {
+                                "source": "UnitManager.GetMoveToPathEx",
+                                "path_length": plen,
+                                "blocked": false,
+                                "code": null,
+                            },
+                            "batched_wave_preflight": true,
+                        }),
+                    );
+                }
+            } else if can {
+                out.insert(
+                    idx,
+                    json!({
+                        "source": src,
+                        "can_start": true,
+                        "blocked": false,
+                        "code": null,
+                        "batched_wave_preflight": true,
+                    }),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn inspect_request(
+    t: &mut dyn TunerExec,
+    action: &Value,
+    state_meta: &Value,
+) -> Result<Value, String> {
+    let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "unit_operation" && op == "UNITOPERATION_MOVE_TO" {
+        if let Some(combined) = inspect_move_combined(t, action, state_meta)? {
+            return Ok(combined);
+        }
+    }
+    let actor = req_i64(state_meta.get("player_id"), "actor")?;
+    let human = req_i64(state_meta.get("human_player_id"), "human")?;
+    let turn = req_i64(state_meta.get("turn"), "turn")?;
+    let ser = lua_text("serialization.lua")?;
+    let guard = format!(
+        "{}assert({},\"Turn changed\");local p=assert(Players[{actor}]);if p:IsHuman() or not p:IsTurnActive() then error(\"Query actor is not an active computer civilization\") end;\n",
+        guard_lua(req_str(state_meta.get("game_id"), "game_id")?, human)?,
+        ui_turn_lua(turn, human)
+    );
+
+    let (source, body) = match kind {
+        "unit_operation" => {
+            if ESPIONAGE_TARGET_OPS.contains(&op) {
+                return Ok(Value::Null);
+            }
+            let uid = req_i64(action.get("unit_id"), "unit_id")?;
+            let mut pl = Vec::new();
+            if let Some(arr) = action.get("parameters").and_then(|v| v.as_array()) {
+                for v in arr {
+                    pl.push(format!(
+                        "params[assert(UnitOperationTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        unit_param_lua(v)?
+                    ));
+                }
+            }
+            (
+                "UnitManager.CanStartOperation",
+                format!(
+                    r#"local u=assert(UnitManager.GetUnit({actor},{uid}));local row=assert(GameInfo.UnitOperations[{}]);local params={{}};{};local can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))"#,
+                    lua_string(op),
+                    pl.join("\n")
+                ),
+            )
+        }
+        "unit_command" => {
+            let uid = req_i64(action.get("unit_id"), "unit_id")?;
+            let mut pl = Vec::new();
+            if let Some(arr) = action.get("parameters").and_then(|v| v.as_array()) {
+                for v in arr {
+                    pl.push(format!(
+                        "params[assert(UnitCommandTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        unit_param_lua(v)?
+                    ));
+                }
+            }
+            (
+                "UnitManager.CanStartCommand",
+                format!(
+                    r#"local u=assert(UnitManager.GetUnit({actor},{uid}));local row=assert(GameInfo.UnitCommands[{}]);local params={{}};{};local can=UnitManager.CanStartCommand(u,row.Hash,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))"#,
+                    lua_string(op),
+                    pl.join("\n")
+                ),
+            )
+        }
+        "production" => {
+            let cid = req_i64(action.get("city_id"), "city_id")?;
+            (
+                "CityManager.CanStartOperation",
+                format!(
+                    r#"local c=assert(CityManager.GetCity({actor},{cid}));local params={{}};
+{}
+local can=CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))"#,
+                    production_params_lua(action)?
+                ),
+            )
+        }
+        "city_command" => {
+            let cid = req_i64(action.get("city_id"), "city_id")?;
+            let getter = if action.get("item_type").and_then(|v| v.as_str()) == Some("DISTRICT") {
+                format!("Players[{actor}]:GetDistricts():FindID({cid})")
+            } else {
+                format!("CityManager.GetCity({actor},{cid})")
+            };
+            let mut pl = Vec::new();
+            if let Some(arr) = action.get("parameters").and_then(|v| v.as_array()) {
+                for v in arr {
+                    pl.push(format!(
+                        "params[assert(CityCommandTypes[{}])]={}",
+                        lua_string(req_str(v.get("key"), "k")?),
+                        city_cmd_param_lua(v)?
+                    ));
+                }
+            }
+            (
+                "CityManager.CanStartCommand",
+                format!(
+                    r#"local c=assert({getter});local command=assert(CityCommandTypes[{}]);local params={{}};{};local can=CityManager.CanStartCommand(c,command,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))"#,
+                    lua_string(op),
+                    pl.join("\n")
+                ),
+            )
+        }
+        "player_operation" => (
+            "UI.CanStartPlayerOperation",
+            format!(
+                "{}\nlocal can=UI.CanStartPlayerOperation({actor},operation,params,false);print(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                player_setup_lua(action, actor)?
+            ),
+        ),
+        _ => return Ok(Value::Null),
+    };
+    let res = run_ig_with_catchup(t, &format!("{ser}{guard}{body}"), actor, human, turn)?;
+    let can = res
+        .get("can_start")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok(json!({
+        "source": source,
+        "can_start": can,
+        "blocked": !can,
+        "code": if can { Value::Null } else { json!("ENGINE_REQUEST_UNAVAILABLE") },
+    }))
+}
+
+pub fn dispatch_single_action(
+    t: &mut dyn TunerExec,
+    hooks: &mut (dyn NativeHooksApi + 'static),
+    action: &Value,
+    action_id: &str,
+    state_meta: &Value,
+    watch_gp_works: bool,
+    settle_polls: usize,
+    want_full_snapshot: bool,
+) -> Result<Value, String> {
+    let player = req_i32(state_meta.get("player_id"), "player_id")?;
+    let human = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
+    let kind = req_str(action.get("kind"), "action.kind")?;
+    let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    let ser = lua_text("serialization.lua")?;
+    let guard = guard_lua(req_str(state_meta.get("game_id"), "game_id")?, human)?;
+
+    let gp_watching = kind == "unit_command" && op == "UNITCOMMAND_ACTIVATE_GREAT_PERSON";
+    if gp_watching {
+        let uid = req_i64(action.get("unit_id"), "unit_id")?;
+        let clear = "if CivAIGreatPersonActivationListener then Events.UnitGreatPersonActivated.Remove(CivAIGreatPersonActivationListener);CivAIGreatPersonActivationListener=nil end\nif CivAIGreatWorkCreatedListener then Events.GreatWorkCreated.Remove(CivAIGreatWorkCreatedListener);CivAIGreatWorkCreatedListener=nil end\n";
+        let watch_b = if watch_gp_works { "true" } else { "false" };
+        t.execute(
+            &format!(
+                r#"{guard}{clear}{ser}
+local events=CivAIArray(); CivAIGreatPersonActivationEvents=events
+CivAIGreatPersonActivationListener=function(owner,unit,class,person) if owner=={player} and unit=={uid} then events[#events+1]={{owner=owner,unit=unit,class=class,person=person}} end end
+Events.UnitGreatPersonActivated.Add(CivAIGreatPersonActivationListener)
+if {watch_b} then
+ CivAIGreatWorkCreatedListener=function(owner,creator,x,y,building,work) if owner=={player} then events[#events+1]={{owner=owner,creator=creator,x=x,y=y,building=building,work=work}} end end
+ Events.GreatWorkCreated.Add(CivAIGreatWorkCreatedListener)
+end"#
+            ),
+            "InGame",
+        )?;
+    }
+
+    let exec_res = (|| -> Result<(Vec<String>, Value), String> {
+        let output = if UI_ACTION_KINDS.contains(&kind) {
+            exec_guard(t, state_meta, action_id)?;
+            hooks.authorize(t, player, action)?;
+            if GREAT_PERSON_AWARDS.contains(&op) {
+                let person = action
+                    .get("parameters")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find_map(|p| {
+                            (p.get("key").and_then(|v| v.as_str())
+                                == Some("PARAM_GREAT_PERSON_INDIVIDUAL_TYPE"))
+                            .then(|| p.get("value").and_then(|v| v.as_i64()))
+                            .flatten()
+                        })
+                    })
+                    .ok_or_else(|| "Missing PARAM_GREAT_PERSON_INDIVIDUAL_TYPE".to_string())?;
+                hooks.allow_great_person(player, person as i32)?;
+            }
+            let res = (|| {
+                let out = t.execute(&ui_action_lua(action, player as i64, human)?, "InGame")?;
+                let st = hooks.status()?;
+                if !st.get("grant").map(|v| v.is_null()).unwrap_or(true) {
+                    return Err("Native request grant was not consumed".to_string());
+                }
+                Ok(out)
+            })();
+            let _ = hooks.clear_grant();
+            res?
+        } else {
+            t.execute_gc(&action_lua(action, state_meta, action_id)?)?
+        };
+        let activations = if gp_watching {
+            read_blob(&t.execute(
+                &format!(
+                    r#"{guard}{ser}print("CIVAI_JSON|"..CivAIEncode(CivAIGreatPersonActivationEvents))"#
+                ),
+                "InGame",
+            )?)?
+        } else {
+            Value::Null
+        };
+        Ok((output, activations))
+    })();
+
+    if gp_watching {
+        let _ = t.execute(
+            &format!(
+                "{guard}if CivAIGreatPersonActivationListener then Events.UnitGreatPersonActivated.Remove(CivAIGreatPersonActivationListener);CivAIGreatPersonActivationListener=nil end\nif CivAIGreatWorkCreatedListener then Events.GreatWorkCreated.Remove(CivAIGreatWorkCreatedListener);CivAIGreatWorkCreatedListener=nil end\nCivAIGreatPersonActivationEvents=nil"
+            ),
+            "InGame",
+        );
+    }
+
+    let (output, activations) = exec_res?;
+    let mut snapshots = Vec::new();
+    if want_full_snapshot {
+        snapshots.push(snapshot_observe(t, Some(hooks), player, false)?);
+        for _ in 0..settle_polls {
+            thread::sleep(Duration::from_millis(50));
+            snapshots.push(snapshot_observe(t, Some(hooks), player, false)?);
+        }
+    }
+    Ok(json!({"output": output, "activations": activations, "snapshots": snapshots}))
+}
+
+pub fn dispatch_wave_batch(
+    t: &mut dyn TunerExec,
+    hooks: &mut (dyn NativeHooksApi + 'static),
+    items: &[Value],
+    state_meta: &Value,
+) -> Result<Value, String> {
+    let player = req_i32(state_meta.get("player_id"), "player_id")?;
+    let _human = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
+    let actions: Vec<Value> = items
+        .iter()
+        .map(|it| it.get("action").cloned().unwrap_or(Value::Null))
+        .collect();
+    let mut batched_preflights: Option<HashMap<usize, Value>> = None;
+    let mut occupied: HashSet<(i64, i64)> = HashSet::new();
+    if let Some(arr) = state_meta.get("occupied_unit_xys").and_then(|v| v.as_array()) {
+        for xy in arr {
+            if let Some(p) = xy.as_array() {
+                if p.len() == 2 {
+                    if let (Some(x), Some(y)) = (p[0].as_i64(), p[1].as_i64()) {
+                        occupied.insert((x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut any_dispatched = false;
+    let mut need_settle_sleep = false;
+
+    for (idx, item) in items.iter().enumerate() {
+        let action = item.get("action").unwrap_or(&Value::Null);
+        let action_id = req_str(item.get("action_id"), "action_id")?;
+        let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+
+        let mut preflight = Value::Null;
+        if is_batchable_wave_action(action) {
+            if batched_preflights.is_none() {
+                let mut meta_copy = state_meta.as_object().cloned().unwrap_or_default();
+                meta_copy.insert(
+                    "occupied_unit_xys".into(),
+                    Value::Array(occupied.iter().map(|(x, y)| json!([x, y])).collect()),
+                );
+                let raw_batch = inspect_wave_actions(t, &actions[idx..], &Value::Object(meta_copy))?;
+                let shifted: HashMap<usize, Value> =
+                    raw_batch.into_iter().map(|(rel, pf)| (idx + rel, pf)).collect();
+                batched_preflights = Some(shifted);
+            }
+            if let Some(ref mut bp) = batched_preflights {
+                if let Some(v) = bp.remove(&idx) {
+                    preflight = v;
+                }
+            }
+        }
+        if preflight.is_null() {
+            preflight = inspect_request(t, action, state_meta)?;
+        }
+        if preflight
+            .get("blocked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            results.push(json!({
+                "index": idx,
+                "action_id": action_id,
+                "dispatched": false,
+                "preflight": preflight,
+            }));
+            batched_preflights = None;
+            continue;
+        }
+
+        let invalidate_all = matches!(kind, "set_government" | "set_policies")
+            || (kind == "player_operation" && !BATCH_PLAYER_OPS.contains(&op))
+            || (kind == "city_command" && !matches!(op, "SET_FOCUS" | "RANGE_ATTACK"))
+            || matches!(
+                op,
+                "UNITOPERATION_FOUND_CITY"
+                    | "UNITOPERATION_BUILD_IMPROVEMENT"
+                    | "PURCHASE"
+                    | "RECRUIT_GREAT_PERSON"
+                    | "PATRONIZE_GREAT_PERSON"
+                    | "LEVY_MILITARY"
+                    | "UNITOPERATION_TELEPORT_TO_CITY"
+            );
+        if invalidate_all {
+            batched_preflights = None;
+        } else if kind == "production" {
+            if let Some(ref mut bp) = batched_preflights {
+                for (rel_i, rem_a) in actions[idx + 1..].iter().enumerate() {
+                    if rem_a.get("kind").and_then(|v| v.as_str()) == Some("production") {
+                        bp.remove(&(idx + 1 + rel_i));
+                    }
+                }
+            }
+        }
+
+        if kind == "unit_operation" && op == "UNITOPERATION_MOVE_TO" {
+            if let Some(arr) = action.get("parameters").and_then(|v| v.as_array()) {
+                let mut px = None;
+                let mut py = None;
+                for p in arr {
+                    match p.get("key").and_then(|v| v.as_str()) {
+                        Some("PARAM_X") => px = p.get("value").and_then(|v| v.as_i64()),
+                        Some("PARAM_Y") => py = p.get("value").and_then(|v| v.as_i64()),
+                        _ => {}
+                    }
+                }
+                if let (Some(x), Some(y)) = (px, py) {
+                    occupied.insert((x, y));
+                }
+            }
+        }
+
+        let dis = dispatch_single_action(
+            t,
+            hooks,
+            action,
+            action_id,
+            state_meta,
+            item.get("watch_gp_works")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            0,
+            false,
+        )?;
+        any_dispatched = true;
+        if matches!(
+            op,
+            "UNITOPERATION_FOUND_CITY"
+                | "UNITCOMMAND_ACTIVATE_GREAT_PERSON"
+                | "PATRONIZE_GREAT_PERSON"
+                | "PURCHASE"
+        ) || matches!(kind, "set_government" | "set_policies")
+        {
+            need_settle_sleep = true;
+        }
+        results.push(json!({
+            "index": idx,
+            "action_id": action_id,
+            "dispatched": true,
+            "preflight": preflight,
+            "output": dis["output"],
+            "activations": dis["activations"],
+        }));
+    }
+
+    let final_snapshot = if any_dispatched {
+        if need_settle_sleep {
+            thread::sleep(Duration::from_millis(80));
+        }
+        snapshot_observe(t, Some(hooks), player, false)?
+    } else {
+        Value::Null
+    };
+    Ok(json!({"results": results, "final_snapshot": final_snapshot}))
+}
+
+pub fn execute_diplo_or_congress(
+    t: &mut dyn TunerExec,
+    hooks: &mut dyn NativeHooksApi,
+    subop: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    let ser = lua_text("serialization.lua")?;
+
+    match subop {
+        "diplomacy_request_session" => {
+            let actor = req_i32(params.get("actor"), "actor")?;
+            let target = req_i64(params.get("target"), "target")?;
+            let kind = req_str(params.get("kind"), "kind")?;
+            let action_type = req_str(params.get("action_type"), "action_type")?;
+            let native_peer = params
+                .get("native_peer")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let _guard = guard_lua(
+                req_str(params.get("game_id"), "game_id")?,
+                req_i64(params.get("human"), "human")?,
+            )?;
+            exec_guard(
+                t,
+                params.get("state_meta").unwrap_or(&Value::Null),
+                req_str(params.get("action_id"), "action_id")?,
+            )?;
+            let lines = t.execute(
+                &format!(
+                    r#"assert(Players[{actor}]:GetDiplomacy():IsDiplomaticActionValid({},{target},true),"Diplomacy request no longer legal");print("CIVAI_HASH|"..DB.MakeHash({}))"#,
+                    lua_string(action_type),
+                    lua_string(kind)
+                ),
+                "InGame",
+            )?;
+            let h_raw = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("CIVAI_HASH|"))
+                .ok_or_else(|| "Missing CIVAI_HASH".to_string())?;
+            let op_hash = (h_raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|e| format!("bad hash: {e}"))? as u64
+                & 0xFFFF_FFFF) as u32;
+            hooks.authorize_diplomacy(actor, "diplomacy_request", target, op_hash, None, native_peer)?;
+            let res = (|| {
+                let output = t.execute(
+                    &format!(
+                        r#"assert(DiplomacyManager.RequestSession({actor},{target},{}),"Diplomacy request rejected");print("CIVAI_SESSION|"..assert(DiplomacyManager.FindOpenSessionID({actor},{target})))"#,
+                        lua_string(kind)
+                    ),
+                    "InGame",
+                )?;
+                if !hooks.status()?.get("grant").map(|v| v.is_null()).unwrap_or(true) {
+                    return Err("Diplomacy request grant not consumed".to_string());
+                }
+                Ok(output)
+            })();
+            let _ = hooks.clear_grant();
+            let mut output = res?;
+            let session = output
+                .iter()
+                .find_map(|l| l.strip_prefix("CIVAI_SESSION|"))
+                .ok_or_else(|| "Missing CIVAI_SESSION".to_string())?
+                .trim()
+                .parse::<i32>()
+                .map_err(|e| format!("invalid session id: {e}"))?;
+            output.extend(hooks.pump_diplomacy(t, actor, session)?);
+            Ok(json!({"session": session, "output": output}))
+        }
+
+        "diplomacy_add_response" => {
+            let actor = req_i32(params.get("actor"), "actor")?;
+            let human = req_i64(params.get("human"), "human")?;
+            let session = req_i32(params.get("session_id"), "session_id")?;
+            let op_name = req_str(params.get("operation"), "operation")?;
+            if !matches!(op_name, "POSITIVE" | "NEGATIVE") {
+                return Err("Invalid diplomacy response operation".to_string());
+            }
+            let ticket = req_str(params.get("ticket"), "ticket")?;
+            exec_guard(
+                t,
+                params.get("state_meta").unwrap_or(&Value::Null),
+                req_str(params.get("action_id"), "action_id")?,
+            )?;
+            let lines = t.execute(
+                &format!(r#"print("CIVAI_HASH|"..DB.MakeHash({}))"#, lua_string(op_name)),
+                "InGame",
+            )?;
+            let h_raw = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("CIVAI_HASH|"))
+                .ok_or_else(|| "Missing CIVAI_HASH".to_string())?;
+            let op_hash = (h_raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|e| format!("bad hash: {e}"))? as u64
+                & 0xFFFF_FFFF) as u32;
+            hooks.authorize_diplomacy(
+                actor,
+                "diplomacy_response",
+                session as i64,
+                op_hash,
+                Some(ticket),
+                false,
+            )?;
+            let res = (|| {
+                let output = t.execute(
+                    &format!(
+                        r#"assert(not Players[{actor}]:IsHuman());assert(Game.GetLocalPlayer()=={human});assert(DiplomacyManager.IsSessionIDOpen({session}),"Session closed");assert(DiplomacyManager.AddResponse({session},{actor},{}),"Reply rejected");print("DIPLOMACY_RESPONSE_RETURNED")"#,
+                        lua_string(op_name)
+                    ),
+                    "InGame",
+                )?;
+                if !hooks.status()?.get("grant").map(|v| v.is_null()).unwrap_or(true) {
+                    return Err("Diplomacy response grant not consumed".to_string());
+                }
+                Ok(output)
+            })();
+            let _ = hooks.clear_grant();
+            let mut output = res?;
+            output.extend(hooks.pump_diplomacy(t, actor, session)?);
+            Ok(json!({"output": output}))
+        }
+
+        "deal_send_response" => {
+            let actor = req_i32(params.get("actor"), "actor")?;
+            let target = req_i32(params.get("target"), "target")?;
+            let human = req_i64(params.get("human"), "human")?;
+            let op_name = req_str(params.get("operation"), "operation")?;
+            if !matches!(op_name, "ACCEPTED" | "REJECTED" | "CLOSED") {
+                return Err("Invalid deal response operation".to_string());
+            }
+            let is_quote = params
+                .get("is_quote")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let op_int = req_i64(params.get("operation_int"), "operation_int")? as u32;
+            let ticket = req_str(params.get("ticket"), "ticket")?;
+            let turn = req_i32(params.get("turn"), "turn")?;
+            // Canonical sorted-key compact JSON matching CivAIEncode
+            let items_val = params.get("items").unwrap_or(&Value::Null);
+            let canonical_items = canonical_json_str(items_val)?;
+            exec_guard(
+                t,
+                params.get("state_meta").unwrap_or(&Value::Null),
+                req_str(params.get("action_id"), "action_id")?,
+            )?;
+            if is_quote {
+                let code = format!(
+                    r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman());local d=assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));assert(d:IsValid());assert(CivAIEncode(CivAITradeItems(d))=={},"Quote terms changed");DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}))"#,
+                    lua_string(&canonical_items)
+                );
+                let mut out = t.execute(&code, "InGame")?;
+                out.extend(hooks.publish_deal_quote(t, actor, target, op_int, ticket, turn)?);
+                return Ok(json!({"output": out}));
+            }
+            hooks.authorize_deal_response(actor, target, op_int, ticket)?;
+            let code = format!(
+                r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman() and Game.GetLocalPlayer()=={human});local d=assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));assert(d:IsValid());assert(CivAIEncode(CivAITradeItems(d))=={},"Deal terms changed")
+DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}));assert(DealManager.SendWorkingDeal(DealProposalAction.{op_name},{actor},{target})==1,"Deal reply was rejected");print("EXTERNAL_DEAL_RESPONSE_RETURNED")"#,
+                lua_string(&canonical_items)
+            );
+            let res = (|| {
+                let out = t.execute(&code, "InGame")?;
+                if !hooks.status()?.get("grant").map(|v| v.is_null()).unwrap_or(true) {
+                    return Err("Deal reply grant was not consumed".to_string());
+                }
+                Ok(out)
+            })();
+            let _ = hooks.clear_grant();
+            Ok(json!({"output": res?}))
+        }
+
+        "deal_build_and_send_draft" => {
+            Err("Use structured deal_build_and_send_draft_v2".to_string())
+        }
+
+        "deal_build_and_send_draft_v2" => {
+            let actor = req_i64(params.get("actor"), "actor")?;
+            let target = req_i64(params.get("target"), "target")?;
+            let human = req_i64(params.get("human"), "human")?;
+            let op_name = req_str(params.get("operation"), "operation")?;
+            if !matches!(op_name, "PROPOSED" | "ADJUSTED" | "DEMANDED") {
+                return Err("Invalid deal draft operation".to_string());
+            }
+            let op_int = req_i64(params.get("operation_int"), "operation_int")?;
+            let peace = params.get("peace").and_then(|v| v.as_bool()).unwrap_or(false);
+            let human_draft = params
+                .get("human_draft")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let hd_str = if human_draft { "true" } else { "false" };
+
+            let mut code = format!(
+                r#"{ser}{TRADE_ITEMS_LUA}
+assert(not Players[{actor}]:IsHuman() and Players[{target}]:IsHuman()=={hd_str} and Game.GetLocalPlayer()=={human})
+assert(DealProposalAction.{op_name}=={op_int})
+DealManager.ClearWorkingDeal(DealDirection.OUTGOING,{actor},{target})
+local draft=assert(DealManager.GetWorkingDeal(DealDirection.OUTGOING,{actor},{target}))
+assert(#CivAITradeItems(draft)==0,"Working draft not empty")
+"#
+            );
+            if peace {
+                code.push_str(&format!(
+                    r#"
+assert(Players[{actor}]:GetDiplomacy():IsAtWarWith({target}) and Players[{actor}]:GetDiplomacy():CanMakePeaceWith({target}))
+local item=assert(draft:AddItemOfType(DealItemTypes.AGREEMENTS,{actor}))
+item:SetSubType(DealAgreementTypes.MAKE_PEACE);item:SetLocked(true);draft:Validate()
+"#
+                ));
+            }
+            if let Some(terms) = params.get("terms").and_then(|v| v.as_array()) {
+                for term in terms {
+                    let t_type = req_i64(term.get("type"), "term_type")?;
+                    let t_sub = req_i64(term.get("subtype"), "term_subtype")?;
+                    let t_from = req_i64(term.get("from"), "term_from")?;
+                    let t_amt = req_i64(term.get("amount"), "term_amount")?;
+                    let t_dur = req_i64(term.get("duration"), "term_duration")?;
+                    let t_vt = req_i64(term.get("value_type"), "term_value_type")?;
+                    let recipient = if t_from == actor { target } else { actor };
+                    if term
+                        .get("occupation_default")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        let former = if t_sub == 0 { t_from } else { recipient };
+                        code.push_str(&format!(
+                            "local cityItem=assert(draft:FindItemByValueType(DealItemTypes.CITIES,1,{t_vt},{former}),\"Missing cession clause\");\n"
+                        ));
+                        if t_sub == 0 {
+                            code.push_str("assert(not cityItem:IsLocked());draft:RemoveItemByID(cityItem:GetID())\n");
+                        }
+                    } else if t_type == -746262857 {
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.CITIES,{t_from},{recipient},{t_sub},{t_vt}));item:SetSubType({t_sub});item:SetValueType({t_vt});assert(item:IsValid(draft),\"Engine rejected city transfer\")\n"
+                        ));
+                    } else if t_type == 2069453869 {
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.GREATWORK,{t_from}));item:SetSubType({t_sub});item:SetValueType({t_vt})\n"
+                        ));
+                    } else if t_type == -859786557 {
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.AGREEMENTS,{t_from}));item:SetSubType({t_sub})\n"
+                        ));
+                        if t_dur > 0 {
+                            code.push_str(&format!("item:SetDuration({t_dur})\n"));
+                        }
+                        if t_vt != -1 {
+                            code.push_str(&format!("item:SetValueType({t_vt})\n"));
+                        }
+                        if t_sub == 4 {
+                            code.push_str("item:SetLocked(true)\n");
+                        }
+                        if let Some(wt) = term.get("war_type").filter(|v| !v.is_null()) {
+                            let wti = req_i64(Some(wt), "war_type")?;
+                            code.push_str(&format!("item:SetParameterValue(\"WarType\",{wti})\n"));
+                        }
+                    } else if t_type == -1069574269 {
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.RESOURCES,{t_from}));item:SetDuration({t_dur});item:SetValueType({t_vt});assert(item:GetMaxAmount()>={t_amt},\"Max changed\");item:SetAmount({t_amt});assert(item:IsValid(),\"Invalid term\")\n"
+                        ));
+                    } else if t_type == -912516590 {
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.FAVOR,{t_from}));item:SetDuration({t_dur});assert(item:GetMaxAmount()>={t_amt},\"Max changed\");item:SetAmount({t_amt});assert(item:IsValid(),\"Invalid term\")\n"
+                        ));
+                    } else {
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.GOLD,{t_from}));item:SetDuration({t_dur});assert(item:GetMaxAmount()>={t_amt},\"Max changed\");item:SetAmount({t_amt});assert(item:IsValid(),\"Invalid term\")\n"
+                        ));
+                    }
+                }
+            }
+            code.push_str(
+                "draft:Validate()\nassert(draft:IsValid(),\"Normal engine rejected draft\");print(\"CIVAI_JSON|\"..CivAIEncode(CivAITradeItems(draft)))",
+            );
+            let encoded = read_blob(&t.execute(&code, "InGame")?)?;
+            Ok(json!({"encoded_items": encoded}))
+        }
+
+        "deal_commit_draft" => {
+            let actor = req_i32(params.get("actor"), "actor")?;
+            let target = req_i32(params.get("target"), "target")?;
+            let op_name = req_str(params.get("operation"), "operation")?;
+            let op_int = req_i64(params.get("operation_int"), "operation_int")? as u32;
+            let turn = req_i32(params.get("turn"), "turn")?;
+            let human_draft = params
+                .get("human_draft")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let destination = if human_draft {
+                "human"
+            } else {
+                params
+                    .get("destination")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("bound")
+            };
+            let parent_ticket = params.get("parent_ticket").and_then(|v| v.as_str());
+            let item_count = req_i32(params.get("item_count"), "item_count")?;
+            let peace = params.get("peace").and_then(|v| v.as_bool()).unwrap_or(false);
+            exec_guard(
+                t,
+                params.get("state_meta").unwrap_or(&Value::Null),
+                req_str(params.get("action_id"), "action_id")?,
+            )?;
+            if human_draft {
+                if let Some(pt) = parent_ticket {
+                    if !pt.is_empty() {
+                        let sid = req_i32(params.get("session_id"), "session_id")?;
+                        let out = hooks.publish_human_deal_draft(
+                            t,
+                            actor,
+                            sid,
+                            turn,
+                            op_int,
+                            Some(pt),
+                            item_count,
+                        )?;
+                        return Ok(json!({"output": out}));
+                    }
+                }
+                let (stmt_hash, stmt_name): (u32, &str) = if op_name == "DEMANDED" {
+                    (0x134C_A13E, "MAKE_DEMAND")
+                } else {
+                    (0x84E9_DC8A, "MAKE_DEAL")
+                };
+                hooks.authorize_diplomacy(
+                    actor,
+                    "diplomacy_request",
+                    target as i64,
+                    stmt_hash,
+                    None,
+                    false,
+                )?;
+                let peace_s = if peace { "true" } else { "false" };
+                let sid_res = (|| {
+                    let blob = read_blob(&t.execute(
+                        &format!(
+                            r#"{ser}
+assert(Game.GetLocalPlayer()=={target} and Players[{target}]:IsHuman() and not Players[{actor}]:IsHuman())
+local rel=Players[{actor}]:GetDiplomacy();assert(Players[{actor}]:IsTurnActive() and rel:HasMet({target}))
+assert(rel:IsAtWarWith({target})=={peace_s})
+if {peace_s} then assert(rel:CanMakePeaceWith({target})) end
+assert(DiplomacyManager.FindOpenSessionID({actor},{target})==nil and not DealManager.HasPendingDeal({actor},{target}))
+assert(DiplomacyManager.RequestSession({actor},{target},"{stmt_name}"),"Trade session request failed")
+print("CIVAI_JSON|"..CivAIEncode({{id=assert(DiplomacyManager.FindOpenSessionID({actor},{target}))}}))"#
+                        ),
+                        "InGame",
+                    )?)?;
+                    if !hooks.status()?.get("grant").map(|v| v.is_null()).unwrap_or(true) {
+                        return Err("Trade session grant not consumed".to_string());
+                    }
+                    req_i32(blob.get("id"), "session_id")
+                })();
+                let _ = hooks.clear_grant();
+                let sid = sid_res?;
+                let out = hooks.publish_human_deal_draft(
+                    t, actor, sid, turn, op_int, None, item_count,
+                )?;
+                return Ok(json!({"output": out}));
+            }
+            hooks.authorize_deal_draft(actor, target, op_int, parent_ticket, turn, destination)?;
+            let res = t.execute(
+                &format!(
+                    r#"assert(DealManager.SendWorkingDeal(DealProposalAction.{op_name},{actor},{target})==1,"Draft send rejected");print("EXTERNAL_DEAL_DRAFT_RETURNED")"#
+                ),
+                "InGame",
+            );
+            let _ = hooks.clear_grant();
+            Ok(json!({"output": res?}))
+        }
+
+        "congress_submit" => {
+            let actor = req_i32(params.get("player"), "player")?;
+            let human = req_i64(params.get("human"), "human")?;
+            let turn = req_i32(params.get("turn"), "turn")?;
+            let segment = req_i64(params.get("segment"), "segment")?;
+            let gid = req_str(params.get("game_id"), "game_id")?;
+            let action = params
+                .get("action")
+                .ok_or_else(|| "Missing congress action".to_string())?;
+            let guard = format!(
+                r#"{}
+local actorID={actor};local player=assert(Players[actorID])
+assert(player:IsAlive() and player:IsMajor() and not player:IsHuman() and not player:IsTurnActive(),"Expected living nonhuman Congress participant")
+assert(Game.GetCurrentGameTurn()=={turn} and Players[{human}]:IsTurnActive(),"Congress turn changed")
+local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
+"#,
+                guard_lua(gid, human)?
+            );
+            let lua = format!("{guard}{}", player_setup_lua(action, actor as i64)?);
+            hooks.authorize_congress(t, actor, turn, action)?;
+            let res = t.execute(
+                &format!(
+                    "{lua}local canStart = UI.CanStartPlayerOperation(actorID,operation,params,false);print('CONGRESS_STANDARD_UI_CAN_START|'..tostring(canStart));UI.RequestPlayerOperation(actorID,operation,params);print('CONGRESS_REQUEST_RETURNED')"
+                ),
+                "InGame",
+            );
+            let _ = hooks.clear_grant();
+            Ok(json!({"lines": res?}))
+        }
+
+        other => Err(format!("Forbidden diplo/congress subop: {other:?}")),
+    }
+}
+
+fn canonical_json_str(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Object(_) => {
+            let bytes = canonical_manifest_bytes(v)?;
+            String::from_utf8(bytes).map_err(|e| format!("utf8: {e}"))
+        }
+        Value::Array(arr) => {
+            let mut parts = Vec::with_capacity(arr.len());
+            for item in arr {
+                parts.push(canonical_json_str(item)?);
+            }
+            Ok(format!("[{}]", parts.join(",")))
+        }
+        _ => serde_json::to_string(v).map_err(|e| format!("json: {e}")),
+    }
+}
+
+pub fn execute_test_human_op(
+    t: &mut dyn TunerExec,
+    op: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    let gid = req_str(params.get("game_id"), "game_id")?;
+    if !gid.starts_with("CivAI_") {
+        return Err("test.human_op requires an explicit CivAI_ test save game_id".to_string());
+    }
+    let human = req_i64(params.get("human"), "human")?;
+    let turn = req_i64(params.get("turn"), "turn")?;
+    let guard = format!(
+        "assert(Game:GetProperty(\"CIVAI_TEST_ID\")=={});assert(Game.GetLocalPlayer()=={human});assert(Players[{human}]:IsHuman());assert(not GameConfiguration.IsAnyMultiplayer());",
+        lua_string(gid)
+    );
+
+    match op {
+        "advance_human_turn" => {
+            let lines = t.execute(
+                &format!(
+                    r#"{guard}assert(Game.GetCurrentGameTurn()=={turn});if Players[{human}]:IsTurnActive() then UI.RequestAction(ActionTypes.ACTION_ENDTURN,{{REASON="UserForced"}}); print("TEST_HUMAN_ENDTURN") else print("TEST_HUMAN_ALREADY_ENDED") end"#
+                ),
+                "InGame",
+            )?;
+            Ok(json!({"lines": lines}))
+        }
+        "submit_commemoration" => {
+            let lines = t.execute(
+                &format!(
+                    r#"{guard}
+if Game.GetCurrentGameTurn()~={turn} or not Players[{human}]:IsTurnActive() then print("TEST_HUMAN_COMMEMORATE_NONE"); return end
+local era = Game.GetEras and Game.GetEras() or nil
+local allowed = era and era:GetPlayerNumAllowedCommemorations({human}) or 0
+if type(allowed)~='number' or allowed<=0 then print("TEST_HUMAN_COMMEMORATE_NONE"); return end
+local picked = {{}}
+for _, c in ipairs(era:GetPlayerCommemorateChoices({human}) or {{}}) do
+  if #picked >= allowed then break end
+  local p = {{[PlayerOperations.PARAM_COMMEMORATION_TYPE]=c}}
+  if UI.CanStartPlayerOperation({human}, PlayerOperations.COMMEMORATE, p, false) then
+    UI.RequestPlayerOperation({human}, PlayerOperations.COMMEMORATE, p)
+    local info = GameInfo.CommemorationTypes[c]
+    picked[#picked+1] = info and info.CommemorationType or tostring(c)
+  end
+end
+if #picked > 0 then
+  UI.RequestAction(ActionTypes.ACTION_ENDTURN, {{REASON="UserForced"}})
+  print("TEST_HUMAN_COMMEMORATION_SUBMITTED|"..table.concat(picked, ","))
+else
+  print("TEST_HUMAN_COMMEMORATE_NONE")
+end"#
+                ),
+                "InGame",
+            )?;
+            Ok(json!({"lines": lines}))
+        }
+        "submit_ballot" => {
+            let segment = req_i64(params.get("segment"), "segment")?;
+            let lines = t.execute(
+                &format!(
+                    r#"{guard}
+local wc=Game.GetWorldCongress(); if not wc or not wc:IsInSession() or Game.GetCurrentTurnSegment()~={segment} then print("TEST_HUMAN_BALLOT_NOT_IN_SESSION"); return end
+if wc:HasVoted({human}) then print("TEST_HUMAN_BALLOT_ALREADY_VOTED"); return end
+local submitted=false; local costs=wc:GetVotesandFavorCost({human}); local zero=costs and costs[0] or 0
+if Game.GetCurrentTurnSegment()=={segment} then
+  local res_t = wc:GetResolutions({human})
+  if res_t then
+    for _,row in pairs(res_t) do
+      if type(row)=='table' and row.Type and GameInfo.Resolutions[row.Type] and row.PossibleTargets and row.PossibleTargets[1]~=nil then
+        local info=GameInfo.Resolutions[row.Type]
+        local params={{[PlayerOperations.PARAM_RESOLUTION_TYPE]=info.Hash,[PlayerOperations.PARAM_RESOLUTION_OPTION]=1,[PlayerOperations.PARAM_RESOLUTION_SELECTION]=0,[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES]=1}}
+        if UI.CanStartPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE,params,false) then
+          UI.RequestPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE,params); submitted=true
+        end
+      end
+    end
+  end
+  local prop_t = wc:GetProposals({human})
+  if not submitted and prop_t and prop_t.Proposals then
+    for _,cat in pairs(prop_t.Proposals) do
+      if type(cat)=='table' and cat.ProposalsOfType then
+        for _,pr in pairs(cat.ProposalsOfType) do
+          if not pr.Disabled then
+            local v=(not pr.NoDownvote) and -1 or 1
+            local params={{[PlayerOperations.PARAM_PLAYER_ONE]=pr.Sender,[PlayerOperations.PARAM_PLAYER_TWO]=pr.Target,[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES]=v}}
+            if UI.CanStartPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_DISCUSSION_VOTE,params,false) then
+              UI.RequestPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_DISCUSSION_VOTE,params); submitted=true
+            end
+          end
+        end
+      end
+    end
+  end
+end
+print("TEST_HUMAN_BALLOT_"..(submitted and "SUBMITTED" or "NONE"))"#
+                ),
+                "InGame",
+            )?;
+            Ok(json!({"lines": lines}))
+        }
+        "close_human_session" => {
+            let sid = req_i64(params.get("session_id"), "session_id")?;
+            if params.get("is_deal").and_then(|v| v.as_bool()).unwrap_or(false) {
+                t.execute(
+                    &format!(r#"{guard}OnRefuseDeal(true);print("CIVAI_TEST_HUMAN_REFUSED_DEAL")"#),
+                    "DiplomacyDealView",
+                )?;
+            } else {
+                t.execute(
+                    &format!(
+                        r#"{guard}if DiplomacyManager.IsSessionIDOpen({sid}) then local ok=pcall(DiplomacyManager.AddResponse,{sid},{human},"NEGATIVE"); if not ok then ExitConversationMode(true) end else ExitConversationMode(true) end"#
+                    ),
+                    "DiplomacyActionView",
+                )?;
+            }
+            Ok(json!({"ok": true}))
+        }
+        "close_human_popup" => {
+            let ctx = req_str(params.get("context"), "context")?;
+            if !matches!(
+                ctx,
+                "NaturalWonderPopup"
+                    | "BoostUnlockedPopup"
+                    | "TechCivicCompletedPopup"
+                    | "WonderBuiltPopup"
+                    | "EraCompletePopup"
+                    | "NaturalDisasterPopup"
+                    | "ProjectBuiltPopup"
+                    | "AdvisorPopup"
+            ) {
+                return Err("Unsupported popup context".to_string());
+            }
+            let lines = t.execute(
+                &format!(
+                    r#"{guard}if type(OnClose)=="function" then OnClose() elseif type(Close)=="function" then Close() else UIManager:DequeuePopup(ContextPtr) end"#
+                ),
+                ctx,
+            )?;
+            Ok(json!({"lines": lines}))
+        }
+        "save_checkpoint" => {
+            let name = req_str(params.get("name"), "name")?;
+            if !name.starts_with("CivAI_") || name.contains('/') || name.contains('\\') {
+                return Err("Checkpoint name must start with CivAI_".to_string());
+            }
+            let home = std::env::var("USERPROFILE").unwrap_or_default();
+            let save_path = PathBuf::from(home)
+                .join("Documents")
+                .join("My Games")
+                .join("Sid Meier's Civilization VI")
+                .join("Saves")
+                .join("Single")
+                .join(format!("{name}.Civ6Save"));
+            if save_path.exists() {
+                return Err("Checkpoint already exists; refusing overwrite".to_string());
+            }
+            t.execute(
+                &format!(
+                    r#"{guard}Network.SaveGame({{Name={},Location=SaveLocations.LOCAL_STORAGE,Type=SaveTypes.SINGLE_PLAYER,FileType=SaveFileTypes.GAME_STATE}});print("CHECKPOINT_REQUEST_RETURNED")"#,
+                    lua_string(name)
+                ),
+                "InGame",
+            )?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !save_path.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(200));
+            }
+            if !save_path.exists() {
+                return Err("Save request returned without file".to_string());
+            }
+            let bytes = std::fs::metadata(&save_path).map(|m| m.len()).unwrap_or(0);
+            Ok(json!({
+                "name": name,
+                "path": save_path.to_string_lossy(),
+                "bytes": bytes,
+            }))
+        }
+        other => Err(format!("Unknown test.human_op: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_param_lua_supports_wmd_type() {
+        let lua_expr = unit_param_lua(&json!({
+            "key": "PARAM_WMD_TYPE",
+            "value": "WMD_THERMONUCLEAR_DEVICE"
+        }))
+        .unwrap();
+        assert_eq!(
+            lua_expr,
+            r#"assert(GameInfo.WMDs["WMD_THERMONUCLEAR_DEVICE"]).Index"#
+        );
+    }
+}

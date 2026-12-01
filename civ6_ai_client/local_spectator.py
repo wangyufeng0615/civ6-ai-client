@@ -38,6 +38,7 @@ class SpectatorState:
             "events": [],
             "victory": None,
             "budget_fallback": None,
+            "fatal_error": None,
         }
 
     def tr(self, raw: str | None) -> str:
@@ -136,6 +137,11 @@ class SpectatorState:
                     event.get("message_zh") or "已触发预算软上限，外部 AI 已平滑移交原版 AI 接续。"
                 )
                 self.state["status_zh"] = "预算封顶（已交回原版 AI）"
+            elif kind == "fatal_error":
+                etype = str(event.get("error_type") or "ServerError")
+                emsg = str(event.get("message") or "")
+                self.state["fatal_error"] = f"{etype}: {emsg}" if emsg else etype
+                self.state["status_zh"] = "云端异常（已中止）"
             return {"ok": True}
 
     def snapshot(self) -> dict[str, Any]:

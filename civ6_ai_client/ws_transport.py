@@ -30,6 +30,10 @@ class WebSocketError(RuntimeError):
     """Raised on WebSocket handshake or framing failures."""
 
 
+class ServerFatalError(WebSocketError):
+    """Raised when the Cloud Brain server reports a fatal session error or closes abnormally."""
+
+
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while len(buf) < n:
@@ -204,11 +208,14 @@ class WebSocketClient:
             if opcode == OP_PONG:
                 continue
             if opcode == OP_CLOSE:
+                close_code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
                 try:
                     self._send_raw(OP_CLOSE, payload[:2])
-                except Exception:
+                except OSError:
                     pass
                 self.close()
+                if close_code is not None and close_code not in (1000, 1001):
+                    raise ServerFatalError(f"Server closed connection with error code {close_code}")
                 return None
             if opcode in (OP_TEXT, OP_BIN):
                 chunks = [payload]
@@ -235,6 +242,13 @@ class WebSocketClient:
                     if on_event is not None:
                         on_event(msg.get("payload") or {})
                     continue
+                if kind == "fatal_error":
+                    err = msg.get("error") or {}
+                    etype = str(err.get("type") or "ServerError")
+                    emsg = str(err.get("message") or "")
+                    if on_event is not None:
+                        on_event({"kind": "fatal_error", "error_type": etype, "message": emsg})
+                    raise ServerFatalError(f"{etype}: {emsg}" if emsg else etype)
                 if kind == "rpc_request":
                     req_id = msg.get("id")
                     method = msg.get("method", "")

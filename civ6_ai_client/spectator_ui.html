@@ -83,8 +83,15 @@
         document.getElementById('badge-mode').textContent = data.mode_zh || '云端协同';
 
         const banner = document.getElementById('victory-banner');
-        if (data.victory && data.victory.won) {
+        if (data.fatal_error) {
           banner.style.display = 'block';
+          banner.style.borderColor = 'rgba(239,68,68,0.6)';
+          banner.style.background = 'rgba(239,68,68,0.14)';
+          banner.textContent = `云端异常：${data.fatal_error}`;
+        } else if (data.victory && data.victory.won) {
+          banner.style.display = 'block';
+          banner.style.borderColor = '';
+          banner.style.background = '';
           const names = (data.victory.winners || []).map(w => `${w.civ_zh || ''}（${w.leader_zh || ''}）`).join('、');
           banner.innerHTML = `<strong>第 ${data.victory.turn} 回合 · ${data.victory.victory_zh || '达成胜利'}</strong> — 胜者：${names}`;
         } else if (data.budget_fallback) {

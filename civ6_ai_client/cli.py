@@ -15,7 +15,7 @@ from civ6_ai_client.local_spectator import SpectatorState, start_spectator_serve
 from civ6_ai_client.native_hooks import CURRENT_STEAM_BUILD
 from civ6_ai_client.rpc_guard import ClientRPCHandler
 from civ6_ai_client.tuner import Tuner
-from civ6_ai_client.ws_transport import WebSocketClient
+from civ6_ai_client.ws_transport import ServerFatalError, WebSocketClient, WebSocketError
 
 
 def _ensure_game_running(no_launch: bool) -> None:
@@ -45,14 +45,18 @@ def _ensure_game_running(no_launch: bool) -> None:
 
 
 def _wait_for_ingame() -> None:
+    last_warn_at = 0.0
     while True:
         try:
             with Tuner() as t:
                 if "InGame" in t.states.values() and "GameCore_Tuner" in t.states.values():
                     game_context(t)
                     return
-        except Exception:
-            pass
+        except (OSError, RuntimeError) as exc:
+            now = time.monotonic()
+            if isinstance(exc, RuntimeError) and now - last_warn_at >= 10.0:
+                last_warn_at = now
+                print(f"[等待进入对局] {exc}", file=sys.stderr, flush=True)
         time.sleep(1.5)
 
 
@@ -91,8 +95,8 @@ def run_client(argv: list[str] | None = None) -> int:
     if not args.no_browser:
         try:
             webbrowser.open(url)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[看板警告] 自动打开浏览器失败 ({type(exc).__name__}): {exc}", file=sys.stderr, flush=True)
 
     _ensure_game_running(args.no_launch)
     print("[游戏] 请在游戏内加载或开始单人存档，检测中...", flush=True)
@@ -143,11 +147,16 @@ def run_client(argv: list[str] | None = None) -> int:
         allow_test_human=args.allow_test_human_advance,
     )
     ws = None
+    rc = 0
     try:
         print(f"[云端] 正在连接大脑服务 {parsed.scheme}://{parsed.netloc} ...", flush=True)
         ws = WebSocketClient(ws_url, headers=headers)
         spectator_state.push({"kind": "status", "status_zh": "已连云端大脑"})
         ws.run_rpc_loop(guard.handle, on_event=spectator_state.push)
+    except (ServerFatalError, WebSocketError) as exc:
+        spectator_state.push({"kind": "fatal_error", "error_type": type(exc).__name__, "message": str(exc)})
+        print(f"\n[错误] 云端托管异常中止 ({type(exc).__name__}): {exc}", file=sys.stderr, flush=True)
+        rc = 1
     except KeyboardInterrupt:
         print("\n[退出] 收到中断信号，正在安全释放原生 AI 控制权...", flush=True)
     finally:
@@ -156,7 +165,7 @@ def run_client(argv: list[str] | None = None) -> int:
         guard.close()
         httpd.shutdown()
         httpd.server_close()
-    return 0
+    return rc
 
 
 def main() -> None:

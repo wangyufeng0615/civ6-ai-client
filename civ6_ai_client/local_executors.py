@@ -7,6 +7,7 @@ structured actions under Frida grants, performs bounded settle polling, and retu
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -644,8 +645,8 @@ end""",
         if gp_watching:
             try:
                 t.execute(guard + "if CivAIGreatPersonActivationListener then Events.UnitGreatPersonActivated.Remove(CivAIGreatPersonActivationListener);CivAIGreatPersonActivationListener=nil end\nif CivAIGreatWorkCreatedListener then Events.GreatWorkCreated.Remove(CivAIGreatWorkCreatedListener);CivAIGreatWorkCreatedListener=nil end\nCivAIGreatPersonActivationEvents=nil", context="InGame")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[cleanup warn] failed to remove GP listener: {exc}", file=sys.stderr, flush=True)
 
     snapshots: list[dict[str, Any]] = []
     if want_full_snapshot:

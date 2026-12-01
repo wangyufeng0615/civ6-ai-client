@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -141,15 +142,12 @@ def find_civ6_pids() -> list[int]:
     """Return running CivilizationVI.exe DX11 PIDs on Windows."""
     if os.name != "nt":
         return []
-    try:
-        out = subprocess.check_output(
-            ["tasklist", "/FI", "IMAGENAME eq CivilizationVI.exe", "/FO", "CSV", "/NH"],
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-        )
-    except Exception:
-        return []
+    out = subprocess.check_output(
+        ["tasklist", "/FI", "IMAGENAME eq CivilizationVI.exe", "/FO", "CSV", "/NH"],
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+    )
     pids: list[int] = []
     for line in out.splitlines():
         line = line.strip()
@@ -211,8 +209,8 @@ def build_local_zh_dict(civ_root: Path | None = None) -> dict[str, str]:
                 if tag and txt:
                     en_city_tags[tag] = _strip_civ_markup(txt)
             con.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            print(f"[zh_dict warn] failed reading DebugLocalization.sqlite: {exc}", file=sys.stderr, flush=True)
 
     steam_dir = civ_root or find_civ6_root()
     if steam_dir and steam_dir.is_dir():
@@ -297,8 +295,8 @@ def build_local_zh_dict(civ_root: Path | None = None) -> dict[str, str]:
                     if tkey in out and isinstance(thash, int):
                         out[f"ALLIANCE_HASH:{thash}"] = out[tkey]
             con.close()
-        except Exception:
-            pass
+        except sqlite3.Error as exc:
+            print(f"[zh_dict warn] failed reading DebugGameplay.sqlite: {exc}", file=sys.stderr, flush=True)
     return out
 
 
@@ -309,13 +307,13 @@ def load_or_build_zh_dict(cache_file: Path | None = None, civ_root: Path | None 
             data = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(data, dict) and len(data) >= len(_UI_ACTION_ZH):
                 return data
-        except Exception:
-            pass
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"[zh_dict warn] ignoring corrupt cache {target}: {exc}", file=sys.stderr, flush=True)
     built = build_local_zh_dict(civ_root)
     if len(built) > 200:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(json.dumps(built, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f"[zh_dict warn] failed writing cache {target}: {exc}", file=sys.stderr, flush=True)
     return built

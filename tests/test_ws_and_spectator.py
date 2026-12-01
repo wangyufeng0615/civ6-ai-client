@@ -8,7 +8,15 @@ from unittest import TestCase
 
 from civ6_ai_client.civ6_locator import _library_folders_from_steam, verify_binary_hashes
 from civ6_ai_client.local_spectator import SpectatorState, start_spectator_server
-from civ6_ai_client.ws_transport import OP_CONT, OP_TEXT, encode_client_frame, read_server_frame
+from civ6_ai_client.ws_transport import (
+    OP_CLOSE,
+    OP_CONT,
+    OP_TEXT,
+    ServerFatalError,
+    WebSocketClient,
+    encode_client_frame,
+    read_server_frame,
+)
 
 
 class WebSocketAndLocatorTests(TestCase):
@@ -94,3 +102,28 @@ class WebSocketAndLocatorTests(TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_fatal_error_and_abnormal_ws_close_fail_loudly(self):
+        st = SpectatorState(zh_map={})
+        st.push({"kind": "fatal_error", "error_type": "RuntimeError", "message": "boom"})
+        snap = st.snapshot()
+        self.assertEqual(snap["fatal_error"], "RuntimeError: boom")
+        self.assertEqual(snap["status_zh"], "云端异常（已中止）")
+
+        import struct
+
+        a, b = socket.socketpair()
+        try:
+            client = object.__new__(WebSocketClient)
+            client._sock = b
+            client._send_lock = threading.Lock()
+            client._closed = threading.Event()
+            # Unmasked server CLOSE frame with status code 1011 (Internal Error)
+            close_payload = struct.pack("!H", 1011)
+            frame = bytes([0x80 | OP_CLOSE, len(close_payload)]) + close_payload
+            threading.Thread(target=lambda: a.sendall(frame), daemon=True).start()
+            with self.assertRaisesRegex(ServerFatalError, "1011"):
+                client.recv_message()
+        finally:
+            a.close()
+            b.close()

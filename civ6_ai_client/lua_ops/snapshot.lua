@@ -66,7 +66,7 @@ local out={
 -- Cache static GameInfo lookup tables once per GameCore Lua VM to avoid ~15,000 SQLite lookups per snapshot.
 local GI=CIVAI_SNAP_GI_CACHE
 if not GI or not GI.boostsReady then
-  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techLeads={},civicLeads={},boostsReady=true}
+  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},boostsReady=true}
   for r in GameInfo.Terrains() do GI.terrains[r.Index]=r.TerrainType end
   for r in GameInfo.Features() do GI.features[r.Index]=r.FeatureType end
   for r in GameInfo.Technologies() do GI.techIdx[r.TechnologyType]=r.Index end
@@ -82,6 +82,11 @@ if not GI or not GI.boostsReady then
     if txt and txt~='' then
       if b.TechnologyType then GI.techBoosts[b.TechnologyType]=txt end
       if b.CivicType then GI.civicBoosts[b.CivicType]=txt end
+    end
+    local pct=tonumber(b.Boost)
+    if pct then
+      if b.TechnologyType then GI.techBoostPct[b.TechnologyType]=pct end
+      if b.CivicType then GI.civicBoostPct[b.CivicType]=pct end
     end
   end
   for pr in GameInfo.TechnologyPrereqs() do
@@ -114,6 +119,7 @@ for r in GameInfo.Technologies()do
     local boosted=read('tech.boosted',function()return techs:HasBoostBeenTriggered(r.Index)end)
     local item={type=r.TechnologyType,cost=techs:GetResearchCost(r.Index),progress=techs:GetResearchProgress(r.Index),boosted=boosted,unlocks=unlocks}
     if not boosted and GI.techBoosts[r.TechnologyType] then item.boost_trigger=GI.techBoosts[r.TechnologyType] end
+    if not boosted and GI.techBoostPct[r.TechnologyType] then item.boost_pct=GI.techBoostPct[r.TechnologyType] end
     if GI.techLeads[r.TechnologyType] then
       local lt=arr(); for _,x in ipairs(GI.techLeads[r.TechnologyType]) do lt[#lt+1]=x end
       item.leads_to=lt
@@ -132,6 +138,7 @@ for r in GameInfo.Civics()do
       local boosted=read('civic.boosted',function()return culture:HasBoostBeenTriggered(r.Index)end)
       local item={type=r.CivicType,cost=culture:GetCultureCost(r.Index),boosted=boosted}
       if not boosted and GI.civicBoosts[r.CivicType] then item.boost_trigger=GI.civicBoosts[r.CivicType] end
+      if not boosted and GI.civicBoostPct[r.CivicType] then item.boost_pct=GI.civicBoostPct[r.CivicType] end
       if GI.civicLeads[r.CivicType] then
         local lc=arr(); for _,x in ipairs(GI.civicLeads[r.CivicType]) do lc[#lc+1]=x end
         item.leads_to=lc
@@ -163,6 +170,8 @@ for _,u in p:GetUnits():Members()do
     range=read('unit.range',function()return u:GetRange()end),
     attacks_remaining=read('unit.attacks_remaining',function()return u:GetAttacksRemaining()end),
     build_charges=read('unit.charges',function()return u:GetBuildCharges()end),
+    xp=read('unit.xp',function()local e=u:GetExperience();return e and e:GetExperiencePoints() or nil end),
+    xp_next=read('unit.xp_next',function()local e=u:GetExperience();return e and e:GetExperienceForNextLevel() or nil end),
     pending_operation=read('unit.pending',function()return u:HasPendingOperations() and u:GetOperationType() or nil end),
     pending_operation_type=read('unit.pending_type',function()
       if u:HasPendingOperations() then for op in GameInfo.UnitOperations() do if op.Hash==u:GetOperationType() then return op.OperationType end end end

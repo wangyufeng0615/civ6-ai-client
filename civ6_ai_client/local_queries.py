@@ -64,6 +64,7 @@ function CivAIGreatWorkSlots(p)
       data.work_object=work.GreatWorkObjectType
       data.created_turn=buildings:GetTurnFromIndex(index)
       data.creator=work.GreatPersonIndividualType
+      if work.EraType then data.era=work.EraType end
      end
      out[#out+1]=data
     end

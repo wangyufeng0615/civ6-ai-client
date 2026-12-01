@@ -313,6 +313,46 @@ for _,u in p:GetUnits():Members()do
       end
     end
     if next(special)~=nil then item.special_operation_targets=special end
+    -- WMD strike targets (only emitted when player owns WMDs and unit can launch WMD_STRIKE).
+    local wmdMgr=p.GetWMDs and p:GetWMDs() or nil
+    local wmdOp=GameInfo.UnitOperations['UNITOPERATION_WMD_STRIKE']
+    if wmdMgr and wmdOp and GameInfo.WMDs then
+      local wTargets=arr()
+      local ux,uy=u:GetX(),u:GetY()
+      for wrow in GameInfo.WMDs() do
+        local cnt=0
+        local okCnt,vCnt=pcall(wmdMgr.GetWeaponCount,wmdMgr,wrow.Index)
+        if okCnt and type(vCnt)=='number' then cnt=vCnt end
+        if cnt>0 then
+          local preP={[UnitOperationTypes.PARAM_WMD_TYPE]=wrow.Index}
+          local okPre,canPre=pcall(UnitManager.CanStartOperation,u,wmdOp.Hash,nil,preP,true)
+          if okPre and canPre==true then
+            local okT,tRes=pcall(UnitManager.GetOperationTargets,u,wmdOp.Hash,preP)
+            if not okT or type(tRes)~='table' then okT,tRes=pcall(UnitManager.GetOperationTargets,u,wmdOp.Hash) end
+            local tPlots=okT and type(tRes)=='table' and tRes[UnitOperationResults.PLOTS]
+            if type(tPlots)=='table' and #tPlots>0 then
+              local cand={}
+              for _,idx in ipairs(tPlots) do
+                local pl=Map.GetPlotByIndex(idx)
+                if pl and visibility:IsRevealed(pl:GetX(),pl:GetY()) then
+                  local tx,ty=pl:GetX(),pl:GetY()
+                  local tp={[UnitOperationTypes.PARAM_X]=tx,[UnitOperationTypes.PARAM_Y]=ty,[UnitOperationTypes.PARAM_WMD_TYPE]=wrow.Index}
+                  local okC,canC=pcall(UnitManager.CanStartOperation,u,wmdOp.Hash,nil,tp,false)
+                  if okC and canC==true then
+                    cand[#cand+1]={x=tx,y=ty,wmd=wrow.WMDType,d=Map.GetPlotDistance(ux,uy,tx,ty)}
+                  end
+                end
+              end
+              table.sort(cand,function(a,b) return (a.d or 0)<(b.d or 0) end)
+              for i=1,math.min(#cand,30) do
+                wTargets[#wTargets+1]={x=cand[i].x,y=cand[i].y,wmd=cand[i].wmd}
+              end
+            end
+          end
+        end
+      end
+      if #wTargets>0 then item.wmd_strike_targets=wTargets end
+    end
     -- Corps / Army merge command targets (only when engine reports command possible).
     for _,fc in ipairs({{'UNITCOMMAND_FORM_CORPS','form_corps_targets'},{'UNITCOMMAND_FORM_ARMY','form_army_targets'}}) do
       local cmdRow=GameInfo.UnitCommands[fc[1]]

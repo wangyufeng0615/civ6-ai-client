@@ -119,6 +119,8 @@ def _unit_param_lua(arg: dict[str, Any]) -> str:
         return "assert(GameInfo.Resources[" + lua_string(value) + "]).Index"
     if key == "PARAM_UNIT_TYPE" and isinstance(value, str):
         return "assert(GameInfo.Units[" + lua_string(value) + "]).Hash"
+    if key == "PARAM_WMD_TYPE" and isinstance(value, str):
+        return "assert(GameInfo.WMDs[" + lua_string(value) + "]).Index"
     if key == "PARAM_YIELD_TYPE" and isinstance(value, str):
         return "assert(GameInfo.Yields[" + lua_string(value) + "]).Index"
     return _param_lua(arg)

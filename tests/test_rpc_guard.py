@@ -99,3 +99,9 @@ class RPCGuardTests(TestCase):
         )
         remapped = remap_source(combined, profile)
         self.assertIn("rpc.exports", remapped)
+
+    def test_unit_param_lua_supports_wmd_type(self):
+        from civ6_ai_client import local_executors
+
+        lua_expr = local_executors._unit_param_lua({"key": "PARAM_WMD_TYPE", "value": "WMD_THERMONUCLEAR_DEVICE"})
+        self.assertEqual(lua_expr, 'assert(GameInfo.WMDs["WMD_THERMONUCLEAR_DEVICE"]).Index')

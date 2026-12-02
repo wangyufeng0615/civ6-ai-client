@@ -66,12 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--token", default="", help="Managed quota invite token (or set CIV6_AI_TOKEN)")
     ap.add_argument("--byok-gemini-key", default="", help="Stateless BYOK Gemini key (RAM-only on server)")
     ap.add_argument("--byok-openai-key", default="", help="Stateless BYOK OpenAI key (RAM-only on server)")
+    ap.add_argument("--byok-openrouter-key", default="", help="Stateless BYOK OpenRouter key (RAM-only on server)")
     ap.add_argument("--players", default="rival", help="Controlled AI selector: rival | rival:N | all | 1,2,3")
     ap.add_argument("--budget-usd", type=float, default=None, help="Optional per-session soft USD cap")
-    ap.add_argument("--decision-provider", choices=("auto", "gemini", "openai"), default="gemini")
+    ap.add_argument("--decision-provider", choices=("auto", "jev", "openrouter", "gemini", "openai"), default=None)
     ap.add_argument("--decision-model", default=None)
-    ap.add_argument("--plan-provider", choices=("auto", "gemini", "openai"), default="gemini")
-    ap.add_argument("--plan-model", default="gemini-4-hydrogen")
+    ap.add_argument("--plan-provider", choices=("auto", "openrouter", "gemini", "openai"), default=None)
+    ap.add_argument("--plan-model", default=None)
     ap.add_argument("--plan-effort", choices=("low", "medium", "high"), default="medium")
     ap.add_argument("--plan-every", type=int, default=12)
     ap.add_argument("--max-decisions-per-turn", type=int, default=30)
@@ -105,6 +106,7 @@ def run_client(argv: list[str] | None = None) -> int:
     token = args.token or os.environ.get("CIV6_AI_TOKEN", "")
     byok_gem = args.byok_gemini_key or os.environ.get("CIV6_BYOK_GEMINI_KEY", "")
     byok_oai = args.byok_openai_key or os.environ.get("CIV6_BYOK_OPENAI_KEY", "")
+    byok_or = args.byok_openrouter_key or os.environ.get("CIV6_BYOK_OPENROUTER_KEY", "")
 
     headers: dict[str, str] = {}
     if token:
@@ -113,12 +115,11 @@ def run_client(argv: list[str] | None = None) -> int:
         headers["X-BYOK-Gemini-Key"] = byok_gem
     if byok_oai:
         headers["X-BYOK-OpenAI-Key"] = byok_oai
+    if byok_or:
+        headers["X-BYOK-OpenRouter-Key"] = byok_or
 
     q = {
         "players": args.players,
-        "decision_provider": args.decision_provider,
-        "plan_provider": args.plan_provider,
-        "plan_model": args.plan_model,
         "plan_effort": args.plan_effort,
         "plan_every": str(args.plan_every),
         "max_decisions_per_turn": str(args.max_decisions_per_turn),
@@ -126,8 +127,14 @@ def run_client(argv: list[str] | None = None) -> int:
         "map_mode": args.map_mode,
         "allow_test_human": "1" if args.allow_test_human_advance else "0",
     }
+    if args.decision_provider:
+        q["decision_provider"] = args.decision_provider
     if args.decision_model:
         q["decision_model"] = args.decision_model
+    if args.plan_provider:
+        q["plan_provider"] = args.plan_provider
+    if args.plan_model:
+        q["plan_model"] = args.plan_model
     if args.budget_usd is not None:
         q["budget_usd"] = str(args.budget_usd)
     if args.game_id:

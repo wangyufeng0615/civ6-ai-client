@@ -632,7 +632,8 @@ def human_side_status(t: Tuner | None) -> dict[str, Any]:
             tag, _, value = line.partition("|")
             if tag == "CIVAI_SESSION":
                 sid, sender, receiver = value.split("|")
-                session = {"session": int(sid), "from": int(sender), "to": int(receiver)}
+                if "nil" not in (sid, sender, receiver):
+                    session = {"session": int(sid), "from": int(sender), "to": int(receiver)}
             elif session is not None and tag == "CIVAI_SESSION_TEXT":
                 session["leader_text"] = value
             elif session is not None and tag == "CIVAI_SESSION_REASON":
@@ -652,8 +653,9 @@ def human_side_status(t: Tuner | None) -> dict[str, Any]:
                     tag, _, value = line.partition("|")
                     if tag == "CIVAI_OPEN_SESSION":
                         sid, sender, receiver = value.split("|")
-                        session = {"session": int(sid), "from": int(sender), "to": int(receiver), "source": "engine_open"}
-                        break
+                        if "nil" not in (sid, sender, receiver):
+                            session = {"session": int(sid), "from": int(sender), "to": int(receiver), "source": "engine_open"}
+                            break
             except RuntimeError:
                 pass
         deal = None
@@ -661,8 +663,9 @@ def human_side_status(t: Tuner | None) -> dict[str, Any]:
             tag, _, value = line.partition("|")
             if tag == "CIVAI_DEAL":
                 sid, sender, receiver = value.split("|")
-                deal = {"kind": "deal", "session": int(sid), "from": int(sender), "to": int(receiver)}
-                break
+                if "nil" not in (sid, sender, receiver):
+                    deal = {"kind": "deal", "session": int(sid), "from": int(sender), "to": int(receiver)}
+                    break
         popup = None
         avail = set(tuner.states.values())
         for ctx in HUMAN_MODAL_POPUP_CONTEXTS:

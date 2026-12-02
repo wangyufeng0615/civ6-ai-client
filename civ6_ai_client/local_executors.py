@@ -440,7 +440,7 @@ def inspect_wave_actions(t: Tuner, actions: list[dict[str, Any]], state_meta: di
                 f'do local u=UnitManager.GetUnit({actor},{uid});local target=Map.GetPlot({tx},{ty});'
                 f'if u and u:GetOwner()=={actor} and target then local info=UnitManager.GetMoveToPathEx(u,target:GetIndex());'
                 f'local plen=(type(info)=="table" and type(info.plots)=="table") and #info.plots or -1;local can=false;'
-                f'if plen>0 then local params={{}};{p_lines};can=UnitManager.CanStartOperation(u,moveRow.Hash,nil,params,false) end;'
+                f'if plen>0 then local params={{}}' + (f';{p_lines};' if p_lines else ';') + 'can=UnitManager.CanStartOperation(u,moveRow.Hash,nil,params,false) end;'
                 f'out["{idx}"]={{path_length=plen,can_start=can}} end end'
             )
         elif cat == "unit_op":
@@ -564,13 +564,15 @@ def inspect_request(t: Tuner, action: dict[str, Any], state_meta: dict[str, Any]
         if op in _ESPIONAGE_TARGET_OPS:
             return None
         p_lines = "\n".join(f'params[assert(UnitOperationTypes[{lua_string(v["key"])}])]={_unit_param_lua(v)}' for v in action.get("parameters") or ())
-        res = _run_ig(f'local u=assert(UnitManager.GetUnit({actor},{uid}));local row=assert(GameInfo.UnitOperations[{lua_string(op)}]);local params={{}};{p_lines};local can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))')
+        p_sep = f"\n{p_lines}\n" if p_lines else "\n"
+        res = _run_ig(f'local u=assert(UnitManager.GetUnit({actor},{uid}));local row=assert(GameInfo.UnitOperations[{lua_string(op)}]);local params={{}}{p_sep}local can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))')
         can = res["can_start"]
         return {"source": "UnitManager.CanStartOperation", "can_start": can, "blocked": not can, "code": None if can else "ENGINE_REQUEST_UNAVAILABLE"}
     if kind == "unit_command":
         uid = integer(action["unit_id"], "unit_id")
         p_lines = "\n".join(f'params[assert(UnitCommandTypes[{lua_string(v["key"])}])]={_unit_param_lua(v)}' for v in action.get("parameters") or ())
-        res = _run_ig(f'local u=assert(UnitManager.GetUnit({actor},{uid}));local row=assert(GameInfo.UnitCommands[{lua_string(op)}]);local params={{}};{p_lines};local can=UnitManager.CanStartCommand(u,row.Hash,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))')
+        p_sep = f"\n{p_lines}\n" if p_lines else "\n"
+        res = _run_ig(f'local u=assert(UnitManager.GetUnit({actor},{uid}));local row=assert(GameInfo.UnitCommands[{lua_string(op)}]);local params={{}}{p_sep}local can=UnitManager.CanStartCommand(u,row.Hash,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))')
         can = res["can_start"]
         return {"source": "UnitManager.CanStartCommand", "can_start": can, "blocked": not can, "code": None if can else "ENGINE_REQUEST_UNAVAILABLE"}
     if kind == "production":
@@ -582,7 +584,8 @@ def inspect_request(t: Tuner, action: dict[str, Any], state_meta: dict[str, Any]
         cid = integer(action["city_id"], "city_id")
         getter = f"Players[{actor}]:GetDistricts():FindID({cid})" if action.get("item_type") == "DISTRICT" else f"CityManager.GetCity({actor},{cid})"
         p_lines = "\n".join(f'params[assert(CityCommandTypes[{lua_string(v["key"])}])]={_city_cmd_param_lua(v)}' for v in action.get("parameters") or ())
-        res = _run_ig(f'local c=assert({getter});local command=assert(CityCommandTypes[{lua_string(op)}]);local params={{}};{p_lines};local can=CityManager.CanStartCommand(c,command,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))')
+        p_sep = f"\n{p_lines}\n" if p_lines else "\n"
+        res = _run_ig(f'local c=assert({getter});local command=assert(CityCommandTypes[{lua_string(op)}]);local params={{}}{p_sep}local can=CityManager.CanStartCommand(c,command,params,false);print("CIVAI_JSON|"..CivAIEncode({{can_start=can}}))')
         can = res["can_start"]
         return {"source": "CityManager.CanStartCommand", "can_start": can, "blocked": not can, "code": None if can else "ENGINE_REQUEST_UNAVAILABLE"}
     if kind == "player_operation":

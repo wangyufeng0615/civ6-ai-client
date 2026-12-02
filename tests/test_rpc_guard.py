@@ -109,3 +109,32 @@ class RPCGuardTests(TestCase):
 
         lua_expr = local_executors._unit_param_lua({"key": "PARAM_WMD_TYPE", "value": "WMD_THERMONUCLEAR_DEVICE"})
         self.assertEqual(lua_expr, 'assert(GameInfo.WMDs["WMD_THERMONUCLEAR_DEVICE"]).Index')
+
+    def test_empty_params_lua_never_emits_double_semicolon_and_nil_human_session_ignored(self):
+        from civ6_ai_client import local_executors
+
+        seen_lua = []
+        tuner = Mock()
+        tuner.execute.side_effect = lambda code, context="GameCore_Tuner": (
+            seen_lua.append(code) or ['CIVAI_JSON|{"can_start":true}']
+        )
+        res = local_executors.inspect_request(
+            tuner,
+            {"kind": "unit_operation", "operation": "UNITOPERATION_SKIP_TURN", "unit_id": 42, "parameters": []},
+            {"player_id": 1, "human_player_id": 0, "turn": 10, "game_id": "CivAI_test"},
+        )
+        self.assertTrue(res["can_start"])
+        self.assertTrue(seen_lua)
+        self.assertNotIn(";;", seen_lua[0])
+
+        tuner2 = Mock()
+        tuner2.states = {}
+        tuner2.execute.side_effect = [
+            ["CIVAI_SESSION|nil|nil|nil"],
+            [],
+            ["CIVAI_DEAL|nil|nil|nil"],
+            ["CIVAI_NO_POPUP"],
+        ]
+        st = local_queries.human_side_status(tuner2)
+        self.assertIsNone(st["session"])
+        self.assertIsNone(st["deal"])

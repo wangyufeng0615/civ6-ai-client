@@ -445,11 +445,23 @@ impl ClientRPCHandler {
             "snapshot.query" => {
                 let qname = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let qparams = args.get("params").cloned().unwrap_or_else(|| json!({}));
-                let pcheck = qparams
-                    .get("actor")
-                    .or_else(|| qparams.get("player"))
-                    .and_then(|v| v.as_i64())
-                    .map(|n| n as i32);
+                let pcheck = if qname == "deal_items" {
+                    // Bilateral read-only working-deal readback (e.g. AI checking an outgoing deal offered
+                    // to the human player via INCOMING on (human, ai)): require distinct parties and at
+                    // least one nonhuman counterparty (so actor==human is only allowed when other!=human).
+                    let a = qparams.get("actor").and_then(|v| v.as_i64()).map(|n| n as i32);
+                    let o = qparams.get("other").and_then(|v| v.as_i64()).map(|n| n as i32);
+                    match (a, o) {
+                        (Some(av), Some(ov)) if av != ov => None,
+                        _ => a,
+                    }
+                } else {
+                    qparams
+                        .get("actor")
+                        .or_else(|| qparams.get("player"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32)
+                };
                 self.assert_single_player_and_nonhuman(st, pcheck)?;
                 if st.tuner.is_none() {
                     st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
@@ -790,6 +802,23 @@ mod tests {
         let sb = guard.handle("game.scoreboard", &json!({"controlled_players": [1]})).unwrap();
         assert_eq!(sb[0]["civ_zh"], "澳大利亚");
         assert_eq!(sb[0]["leader_zh"], "科廷");
+
+        // Bilateral read-only deal_items allows actor==human when other is a distinct nonhuman AI,
+        // while still blocking actor==human on single-actor queries or self-targeting deal_items.
+        assert!(guard
+            .handle("snapshot.query", &json!({"query": "trade_peers", "params": {"actor": 0}}))
+            .unwrap_err()
+            .1
+            .contains("human player 0"));
+        assert!(guard
+            .handle("snapshot.query", &json!({"query": "deal_items", "params": {"actor": 0, "other": 0}}))
+            .unwrap_err()
+            .1
+            .contains("human player 0"));
+        let deal_err = guard
+            .handle("snapshot.query", &json!({"query": "deal_items", "params": {"direction": "INCOMING", "actor": 0, "other": 4}}))
+            .unwrap_err();
+        assert_ne!(deal_err.0, "RPCGuardError", "deal_items (human, ai) must pass RPCGuard");
     }
 
     #[test]

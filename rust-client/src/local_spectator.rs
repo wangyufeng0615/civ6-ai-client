@@ -382,10 +382,15 @@ impl SpectatorState {
                             "civ_zh": civ_zh,
                             "leader_zh": leader_zh,
                             "role_zh": role_zh,
+                            "is_external_ai": p.get("is_external_ai").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "victory_goal": p.get("victory_goal").cloned().unwrap_or(Value::Null),
                             "score": p.get("score").cloned().unwrap_or(Value::Null),
+                            "cities": p.get("cities").cloned().unwrap_or(Value::Null),
                             "science": p.get("science").cloned().unwrap_or(Value::Null),
                             "culture": p.get("culture").cloned().unwrap_or(Value::Null),
+                            "faith": p.get("faith").cloned().unwrap_or(Value::Null),
                             "military": p.get("military").cloned().unwrap_or(Value::Null),
+                            "victory_progress": p.get("victory_progress").cloned().unwrap_or(Value::Null),
                             "victory_pills": pills,
                         }));
                     }

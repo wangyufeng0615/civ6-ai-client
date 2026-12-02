@@ -670,11 +670,66 @@ impl DesktopController {
             parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
         ))
         .map_err(|e| format!("Build ws URL failed: {e}"))?;
-        ws_url
-            .query_pairs_mut()
-            .append_pair("players", &players_spec)
-            .append_pair("map_mode", &map_mode)
-            .append_pair("client_version", VERSION);
+        {
+            let mut qp = ws_url.query_pairs_mut();
+            qp.append_pair("players", &players_spec)
+                .append_pair("map_mode", &map_mode)
+                .append_pair("client_version", VERSION);
+            if let Some(vg_val) = payload.get("victory_goals") {
+                let vg_str = match vg_val {
+                    Value::String(s) => s.trim().to_string(),
+                    Value::Object(map) => {
+                        let mut pairs: Vec<String> = map
+                            .iter()
+                            .filter_map(|(k, v)| {
+                                v.as_str()
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| format!("{}:{s}", k.trim()))
+                            })
+                            .collect();
+                        pairs.sort();
+                        pairs.join(",")
+                    }
+                    _ => String::new(),
+                };
+                if !vg_str.is_empty() {
+                    qp.append_pair("victory_goals", &vg_str);
+                }
+            }
+            if self.allow_test_human {
+                qp.append_pair("allow_test_human", "1");
+                if payload
+                    .get("continue_after_victory")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    qp.append_pair("continue_after_victory", "1");
+                }
+                for key in [
+                    "game_id",
+                    "decision_provider",
+                    "decision_model",
+                    "plan_provider",
+                    "plan_model",
+                    "plan_effort",
+                ] {
+                    if let Some(s) = payload
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        qp.append_pair(key, s);
+                    }
+                }
+                for key in ["rounds", "plan_every", "max_decisions_per_turn", "checkpoint_every"] {
+                    if let Some(n) = payload.get(key).and_then(|v| v.as_i64()) {
+                        qp.append_pair(key, &n.to_string());
+                    }
+                }
+            }
+        }
         let ws_url_str = ws_url.to_string();
 
         self.spectator.reset_session_view("正在连接云端大脑...");

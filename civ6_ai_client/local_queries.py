@@ -181,7 +181,7 @@ local function CivAITradeItems(d)
  local out=CivAIArray()
  for i in d:Items() do
   local t,st,vt=i:GetType(),i:GetSubType(),i:GetValueType()
-  table.insert(out,{id=i:GetID(),type=t,subtype=st,from=i:GetFromPlayerID(),amount=i:GetAmount(),duration=i:GetDuration(),value_type=vt,value_name=CivAITradeItemName(i,t,st,vt)})
+  table.insert(out,{id=i:GetID(),type=t,subtype=st,from=i:GetFromPlayerID(),amount=i:GetAmount(),duration=i:GetDuration(),value_type=vt,value_name=CivAITradeItemName(i,t,st,vt),locked=i:IsLocked()==true})
  end
  table.sort(out,function(a,b)return a.id<b.id end)
  return out
@@ -365,9 +365,17 @@ HUMAN_MODAL_POPUP_CONTEXTS = (
     "TechCivicCompletedPopup",
     "WonderBuiltPopup",
     "EraCompletePopup",
+    "EraReviewPopup",
     "NaturalDisasterPopup",
     "ProjectBuiltPopup",
     "AdvisorPopup",
+    "WorldCongressIntro",
+    "EventPopup",
+    "WorldCrisisPopup",
+    "RockBandMoviePopup",
+    "RockBandPopup",
+    "GreatWorkShowcase",
+    "GlobalResourcePopup",
 )
 
 HUMAN_SIDE_POPUP_LUA = r"""local queued = UIManager:IsInPopupQueue(ContextPtr)
@@ -474,7 +482,11 @@ def mark_session(t: Tuner | None, game_id: str, map_mode: str = "live", quick_an
             "local pv = PlayersVisibility[p0]",
         ]
         if map_mode in ("live", "terrain"):
-            gc_lua.append("pv:RevealAllPlots()")
+            gc_lua.append(
+                'if not Game:GetProperty("CIVAI_HUMAN_PLOTS_REVEALED") then '
+                'pv:RevealAllPlots(); Game:SetProperty("CIVAI_HUMAN_PLOTS_REVEALED", 1); '
+                'print("CIVAI_DID_REVEAL=1") end'
+            )
         if map_mode == "live":
             gc_lua.append(
                 'if not Game:GetProperty("CIVAI_HUMAN_LIVE_VISION") then '
@@ -483,13 +495,25 @@ def mark_session(t: Tuner | None, game_id: str, map_mode: str = "live", quick_an
             )
         gc_lua.append('print("FINAL_GID=" .. tostring(Game:GetProperty("CIVAI_TEST_ID")))')
         out = tuner.execute("\n".join(gc_lua))
+        did_reveal = any(l.strip() == "CIVAI_DID_REVEAL=1" for l in out)
         final_gid = next((l.split("=", 1)[1].strip() for l in out if l.startswith("FINAL_GID=")), game_id)
         if map_mode in ("live", "terrain"):
-            tuner.execute(
-                'for _=1,8 do local c=ContextPtr:LookUpControl("/InGame/NaturalWonderPopup"); '
-                "if c and not c:IsHidden() then UIManager:DequeuePopup(c) else break end end",
-                context="InGame",
-            )
+            rounds = 3 if did_reveal else 1
+            for _ in range(rounds):
+                if did_reveal:
+                    time.sleep(0.12)
+                try:
+                    tuner.execute(
+                        'if type(OnLocalPlayerTurnEnd)=="function" then pcall(OnLocalPlayerTurnEnd) end\n'
+                        "for _=1,16 do "
+                        "if (not ContextPtr:IsHidden()) or UIManager:IsInPopupQueue(ContextPtr) then "
+                        'if type(OnClose)=="function" then pcall(OnClose) '
+                        'elseif type(Close)=="function" then pcall(Close) else break end '
+                        "else break end end",
+                        context="NaturalWonderPopup",
+                    )
+                except Exception:
+                    pass
         if quick_anim:
             tuner.execute(
                 'UserConfiguration.SetValue("QuickCombat", 1); UserConfiguration.SetValue("QuickMovement", 1)',
@@ -526,7 +550,9 @@ local rows = CivAIArray()
 local sp_idx = GameInfo.Districts["DISTRICT_SPACEPORT"] and GameInfo.Districts["DISTRICT_SPACEPORT"].Index
 local sci_need = (Players[0] and Players[0]:GetStats() and Players[0]:GetStats().GetScienceVictoryPointsTotalNeeded and Players[0]:GetStats():GetScienceVictoryPointsTotalNeeded()) or 50
 local rel_need = 0
+local dom_need = 0
 for id=0,61 do local p=Players[id];if p and p:IsMajor() and p:IsAlive() then rel_need=rel_need+1 end end
+for id=0,61 do local p=Players[id];if p and p:IsMajor() then dom_need=dom_need+1 end end
 for id = 0, 61 do
   local p = Players[id]
   if p and p:IsMajor() and p:IsAlive() then
@@ -534,15 +560,22 @@ for id = 0, 61 do
     local stats = p:GetStats()
     local techs = p:GetTechs()
     local cul = p:GetCulture()
+    local rel = p:GetReligion()
     local sp_count = 0
     if sp_idx then
       for _,d in p:GetDistricts():Members() do
         if d:GetType() == sp_idx and d:IsComplete() then sp_count = sp_count + 1 end
       end
     end
+    local city_cnt = 0
+    local cap_cnt = 0
+    for _,c in p:GetCities():Members() do
+      city_cnt = city_cnt + 1
+      if c.IsOriginalCapital and c:IsOriginalCapital() then cap_cnt = cap_cnt + 1 end
+    end
     local sci_ly = stats and stats.GetScienceVictoryPoints and stats:GetScienceVictoryPoints() or 0
     local rel_conv = 0
-    local own_rel = p:GetReligion() and p:GetReligion():GetReligionTypeCreated() or -1
+    local own_rel = rel and rel:GetReligionTypeCreated() or -1
     if own_rel >= 0 then
       for oi=0,61 do local op=Players[oi];if op and op:IsMajor() and op:IsAlive() then
         local mc,maj=0,nil
@@ -561,8 +594,10 @@ for id = 0, 61 do
       civ = cfg and cfg:GetCivilizationTypeName() or nil,
       leader = cfg and cfg:GetLeaderTypeName() or nil,
       score = p.GetScore and p:GetScore() or 0,
+      cities = city_cnt,
       science = techs and math.floor((techs:GetScienceYield() or 0) * 10 + 0.5) / 10 or 0,
       culture = cul and math.floor((cul:GetCultureYield() or 0) * 10 + 0.5) / 10 or 0,
+      faith = rel and rel.GetFaithYield and math.floor((rel:GetFaithYield() or 0) * 10 + 0.5) / 10 or 0,
       military = stats and stats.GetMilitaryStrength and stats:GetMilitaryStrength() or 0,
       victory_progress = {
         spaceports = sp_count,
@@ -570,9 +605,14 @@ for id = 0, 61 do
         science_ly = sci_ly,
         science_need = sci_need,
         tourism = cul and cul.GetTouristsTo and cul:GetTouristsTo() or nil,
+        domestic_tourists = cul and cul.GetStaycationers and cul:GetStaycationers() or nil,
+        tourism_yield = stats and stats.GetTourism and math.floor((stats:GetTourism() or 0) * 10 + 0.5) / 10 or 0,
         dip_vp = stats and stats.GetDiplomaticVictoryPoints and stats:GetDiplomaticVictoryPoints() or 0,
+        has_religion = (own_rel >= 0),
         rel_conv = rel_conv,
         rel_need = rel_need,
+        capitals = cap_cnt,
+        dom_need = dom_need,
       }
     })
   end
@@ -597,6 +637,25 @@ def human_side_status(t: Tuner | None) -> dict[str, Any]:
                 session["leader_text"] = value
             elif session is not None and tag == "CIVAI_SESSION_REASON":
                 session["reason_text"] = None if value == "nil" else value
+        if session is None:
+            open_lua = (
+                "local h=Game.GetLocalPlayer()\n"
+                "for i=0,61 do\n"
+                "  if i~=h then\n"
+                "    local sid=DiplomacyManager.FindOpenSessionID(h,i)\n"
+                "    if sid then print('CIVAI_OPEN_SESSION|'..tostring(sid)..'|'..tostring(i)..'|'..tostring(h)); break end\n"
+                "  end\n"
+                "end"
+            )
+            try:
+                for line in tuner.execute(open_lua, context="InGame"):
+                    tag, _, value = line.partition("|")
+                    if tag == "CIVAI_OPEN_SESSION":
+                        sid, sender, receiver = value.split("|")
+                        session = {"session": int(sid), "from": int(sender), "to": int(receiver), "source": "engine_open"}
+                        break
+            except RuntimeError:
+                pass
         deal = None
         for line in tuner.execute(HUMAN_SIDE_DEAL_LUA, context="DiplomacyDealView"):
             tag, _, value = line.partition("|")
@@ -774,7 +833,9 @@ def _run_ingame_bundle(t: Tuner, player: int) -> tuple[dict[str, Any], dict[str,
     return bundle["extra"], bundle["extended"], bundle["player"]
 
 
-def _read_resource_bundle(t: Tuner, state: dict[str, Any], actor: int, extended: bool) -> dict[str, Any]:
+def _read_resource_bundle(
+    t: Tuner, state: dict[str, Any], actor: int, extended: bool, allow_human: bool = False
+) -> dict[str, Any]:
     human = integer(state["human_player_id"], "human")
     turn = integer(state["turn"], "turn")
     marker = state.get("game_id")
@@ -791,7 +852,7 @@ def _read_resource_bundle(t: Tuner, state: dict[str, Any], actor: int, extended:
     sig = hashlib.sha256((ser + RESOURCE_LUA).encode("utf-8")).hexdigest()[:16]
     call = (
         f"{guard}if CIVAI_RES_H=={lua_string(sig)} then "
-        f"CIVAI_RES_READ({actor},{str(extended).lower()},false) "
+        f"CIVAI_RES_READ({actor},{str(extended).lower()},{str(bool(allow_human)).lower()}) "
         'else print("CIVAI_NEED_REG") end'
     )
     lines = t.execute(call, context=ctx)
@@ -876,10 +937,28 @@ print("CIVAI_JSON|"..CivAIEncode(out))""",
 def snapshot_observe(t: Tuner, hooks, player: int, *, for_interrupt: bool = False) -> dict[str, Any]:
     state = _run_gc_snapshot(t, player)
     extra, extended, player_extra = _run_ingame_bundle(t, player)
+    _gc_auth_unit_keys = {
+        "spread_charges",
+        "religious_heal_charges",
+        "religion",
+        "moves",
+        "x",
+        "y",
+        "damage",
+        "attacks_remaining",
+        "build_charges",
+    }
     for key in ("units", "cities"):
         extras = {x["id"]: x for x in extra[key]}
         for item in state[key]:
-            item.update(extras.get(item["id"], {}))
+            upd = extras.get(item["id"], {})
+            if key == "units":
+                for ek, ev in upd.items():
+                    if ek in _gc_auth_unit_keys and item.get(ek) is not None:
+                        continue
+                    item[ek] = ev
+            else:
+                item.update(upd)
     if extra.get("visible_city_defenses"):
         def_by_xy = {(d["x"], d["y"]): d for d in extra["visible_city_defenses"]}
         for plot in state.get("map", []):
@@ -921,6 +1000,20 @@ def snapshot_observe(t: Tuner, hooks, player: int, *, for_interrupt: bool = Fals
     player_extra["religion"] = player_extra.get("religion", {}) | state.get("religion", {})
     state.update(player_extra)
     state.update(_merge_resources(player, _read_resource_bundle(t, state, player, False), _read_resource_bundle(t, state, player, True)))
+    state["capabilities"].update(
+        {
+            k: hooks is not None
+            for k in (
+                "city_command",
+                "player_operation",
+                "production",
+                "set_government",
+                "set_policies",
+                "unit_command",
+                "unit_operation",
+            )
+        }
+    )
     if hooks is not None:
         state["great_work_moves"] = [] if for_interrupt else _great_work_moves(t, state)
         status = hooks.status()
@@ -1280,8 +1373,8 @@ print("CIVAI_JSON|"..CivAIEncode(out))
             # Simple full resource map for pair
             state_stub = {"game_id": params["game_id"], "human_player_id": params["human"], "turn": integer(params["turn"], "turn")}
             for side, key in ((a, "a"), (b, "b")):
-                c = _read_resource_bundle(t, state_stub | {"player_id": side}, side, False)
-                u = _read_resource_bundle(t, state_stub | {"player_id": side}, side, True)
+                c = _read_resource_bundle(t, state_stub | {"player_id": side}, side, False, allow_human=True)
+                u = _read_resource_bundle(t, state_stub | {"player_id": side}, side, True, allow_human=True)
                 merged = _merge_resources(side, c, u)["resource_inventory"]
                 res[f"{key}_resources"] = {str(r["index"]): r for r in merged}
         if params.get("want_favor"):
@@ -1368,7 +1461,19 @@ assert(Game.GetCurrentGameTurn()=={turn} and Players[{human}]:IsTurnActive(),"Co
 local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
 """
         )
-        return read_blob(t.execute(full_guard + ser + CONGRESS_OBSERVE_LUA, context="InGame"))
+        script = full_guard + ser + CONGRESS_OBSERVE_LUA
+        last_err: Exception | None = None
+        for attempt in range(20):
+            try:
+                return read_blob(t.execute(script, context="InGame"))
+            except Exception as exc:
+                msg = str(exc)
+                if attempt < 19 and ("Congress turn changed" in msg or "Voting phase closed" in msg):
+                    last_err = exc
+                    time.sleep(0.1)
+                    continue
+                raise
+        raise last_err if last_err is not None else RuntimeError("congress_observe failed")
 
     if query_name == "religion_city_result":
         guard = _guard(params["game_id"], integer(params["human"], "human"))
@@ -1376,13 +1481,14 @@ local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCur
         city = integer(params["city"], "city")
         x = integer(params["x"], "x")
         y = integer(params["y"], "y")
+        rel_expr = str(integer(params["religion"], "religion")) if params.get("religion") is not None else "r:GetMajorityReligion()"
         code = guard + ser + f"""
 local c=CityManager.GetCity({owner},{city}) or CityManager.GetCityAt({x},{y})
 assert(c,"Missing target city"); local r=c:GetReligion()
-local out={{owner=c:GetOwner(),city=c:GetID(),religion=r:GetMajorityReligion(),pressure=nil,other_religions=CivAIArray()}}
+local out={{owner=c:GetOwner(),city=c:GetID(),religion={rel_expr},pressure=0,followers=0,majority=r:GetMajorityReligion(),other_religions=CivAIArray()}}
 for _,row in pairs(r:GetReligionsInCity() or {{}}) do
  local fid=row.Religion; local pr=row.Pressure
- if fid==out.religion then out.pressure=pr elseif pr and pr>0 then out.other_religions[#out.other_religions+1]={{Religion=fid,Pressure=pr}} end
+ if fid==out.religion then out.pressure=pr or 0; out.followers=row.Followers or 0 elseif fid and fid>=0 and fid~=out.religion and pr and pr>0 then out.other_religions[#out.other_religions+1]={{Religion=fid,Pressure=pr}} end
 end
 print("CIVAI_JSON|"..CivAIEncode(out))"""
         return read_blob(t.execute(code, context="InGame"))

@@ -1155,7 +1155,12 @@ impl NativeHooksApi for NativeHooks {
         let res = self
             .rpc(
                 "authorizecongress",
-                vec![json!(player), json!(turn), json!(operation), Value::Array(vals)],
+                vec![
+                    json!(player),
+                    json!(turn),
+                    json!(operation as i32),
+                    Value::Array(vals),
+                ],
             )
             .and_then(|_| self.check());
         if res.is_err() {

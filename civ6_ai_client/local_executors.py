@@ -122,6 +122,12 @@ def _unit_param_lua(arg: dict[str, Any]) -> str:
         return "assert(GameInfo.Units[" + lua_string(value) + "]).Hash"
     if key == "PARAM_WMD_TYPE" and isinstance(value, str):
         return "assert(GameInfo.WMDs[" + lua_string(value) + "]).Index"
+    if key == "PARAM_PROMOTION_TYPE" and isinstance(value, str):
+        return "assert(GameInfo.UnitPromotions[" + lua_string(value) + "]).Index"
+    if key == "PARAM_MILITARY_FORMATION_TYPE" and isinstance(value, str):
+        return "assert(MilitaryFormationTypes[" + lua_string(value) + "])"
+    if key == "PARAM_FLAGS" and isinstance(value, str):
+        return "assert(CityDestroyDirectives[" + lua_string(value) + "])"
     if key == "PARAM_YIELD_TYPE" and isinstance(value, str):
         return "assert(GameInfo.Yields[" + lua_string(value) + "]).Index"
     return _param_lua(arg)
@@ -139,6 +145,10 @@ def _city_cmd_param_lua(arg: dict[str, Any]) -> str:
         return "assert(GameInfo.Districts[" + lua_string(value) + "]).Hash"
     if key == "PARAM_YIELD_TYPE":
         return "assert(GameInfo.Yields[" + lua_string(value) + "]).Index"
+    if key == "PARAM_FLAGS" and isinstance(value, str):
+        return "assert(CityDestroyDirectives[" + lua_string(value) + "])"
+    if key == "PARAM_MILITARY_FORMATION_TYPE" and isinstance(value, str):
+        return "assert(MilitaryFormationTypes[" + lua_string(value) + "])"
     return json.dumps(value, ensure_ascii=False)
 
 
@@ -640,7 +650,12 @@ end""",
             output = t.execute(_action_lua(action, state_meta, action_id))
 
         if gp_watching:
-            activations = read_blob(t.execute(guard + ser + 'print("CIVAI_JSON|"..CivAIEncode(CivAIGreatPersonActivationEvents))', context="InGame"))
+            for attempt in range(6):
+                if attempt > 0:
+                    time.sleep(0.03)
+                activations = read_blob(t.execute(guard + ser + 'print("CIVAI_JSON|"..CivAIEncode(CivAIGreatPersonActivationEvents))', context="InGame"))
+                if isinstance(activations, list) and activations:
+                    break
     finally:
         if gp_watching:
             try:
@@ -877,7 +892,7 @@ item:SetSubType(DealAgreementTypes.MAKE_PEACE);item:SetLocked(true);draft:Valida
             t_vt = integer(term["value_type"], "term_value_type")
             recipient = target if t_from == actor else actor
             if term.get("occupation_default"):
-                former = t_from if t_sub == 0 else recipient
+                former = recipient if t_sub == 0 else t_from
                 code += f'local cityItem=assert(draft:FindItemByValueType(DealItemTypes.CITIES,1,{t_vt},{former}),"Missing cession clause");\n'
                 if t_sub == 0:
                     code += "assert(not cityItem:IsLocked());draft:RemoveItemByID(cityItem:GetID())\n"
@@ -885,22 +900,24 @@ item:SetSubType(DealAgreementTypes.MAKE_PEACE);item:SetLocked(true);draft:Valida
                 code += f'local item=assert(draft:AddItemOfType(DealItemTypes.CITIES,{t_from},{recipient},{t_sub},{t_vt}));item:SetSubType({t_sub});item:SetValueType({t_vt});assert(item:IsValid(draft),"Engine rejected city transfer")\n'
             elif t_type == 2069453869:  # GREATWORK
                 code += f"local item=assert(draft:AddItemOfType(DealItemTypes.GREATWORK,{t_from}));item:SetSubType({t_sub});item:SetValueType({t_vt})\n"
-            elif t_type == -859786557:  # AGREEMENTS
+            elif t_type == -1950382900:  # AGREEMENTS
                 code += f"local item=assert(draft:AddItemOfType(DealItemTypes.AGREEMENTS,{t_from}));item:SetSubType({t_sub})\n"
                 if t_dur > 0:
                     code += f"item:SetDuration({t_dur})\n"
                 if t_vt != -1:
                     code += f"item:SetValueType({t_vt})\n"
-                if t_sub == 4:  # ALLIANCE
+                if t_sub == 1764885355:  # ALLIANCE
                     code += "item:SetLocked(true)\n"
                 if term.get("war_type") is not None:
                     code += f'item:SetParameterValue("WarType",{integer(term["war_type"], "war_type")})\n'
             elif t_type == -1069574269:  # RESOURCES
                 code += f'local item=assert(draft:AddItemOfType(DealItemTypes.RESOURCES,{t_from}));item:SetDuration({t_dur});item:SetValueType({t_vt});assert(item:GetMaxAmount()>={t_amt},"Max changed");item:SetAmount({t_amt});assert(item:IsValid(),"Invalid term")\n'
-            elif t_type == -912516590:  # FAVOR
+            elif t_type == -1992090236:  # FAVOR
                 code += f'local item=assert(draft:AddItemOfType(DealItemTypes.FAVOR,{t_from}));item:SetDuration({t_dur});assert(item:GetMaxAmount()>={t_amt},"Max changed");item:SetAmount({t_amt});assert(item:IsValid(),"Invalid term")\n'
-            else:  # GOLD (-1301980043)
+            elif t_type == 99290615:  # GOLD
                 code += f'local item=assert(draft:AddItemOfType(DealItemTypes.GOLD,{t_from}));item:SetDuration({t_dur});assert(item:GetMaxAmount()>={t_amt},"Max changed");item:SetAmount({t_amt});assert(item:IsValid(),"Invalid term")\n'
+            else:
+                raise ValueError(f"Unsupported DealItemType hash: {t_type}")
         code += 'draft:Validate()\nassert(draft:IsValid(),"Normal engine rejected draft");print("CIVAI_JSON|"..CivAIEncode(CivAITradeItems(draft)))'
         encoded = read_blob(t.execute(code, context="InGame"))
         return {"encoded_items": encoded}
@@ -993,7 +1010,7 @@ def execute_test_human_op(t: Tuner, op: str, params: dict[str, Any]) -> dict[str
     if op == "advance_human_turn":
         lines = t.execute(
             guard
-            + f'assert(Game.GetCurrentGameTurn()=={turn});'
+            + f'if Game.GetCurrentGameTurn()~={turn} then print("TEST_HUMAN_UI_TURN_LAG|"..tostring(Game.GetCurrentGameTurn())); return end;'
             + f'if Players[{human}]:IsTurnActive() then UI.RequestAction(ActionTypes.ACTION_ENDTURN,{{REASON="UserForced"}}); print("TEST_HUMAN_ENDTURN") else print("TEST_HUMAN_ALREADY_ENDED") end',
             context="InGame",
         )
@@ -1028,44 +1045,17 @@ end""",
         return {"lines": lines}
 
     if op == "submit_ballot":
-        segment = integer(params["segment"], "segment")
+        seg = params.get("segment")
+        seg_check = f" or Game.GetCurrentTurnSegment()~={integer(seg, 'segment')}" if seg is not None and int(seg) >= 0 else ""
         lines = t.execute(
             guard
             + f"""
-local wc=Game.GetWorldCongress(); if not wc or not wc:IsInSession() or Game.GetCurrentTurnSegment()~={segment} then print("TEST_HUMAN_BALLOT_NOT_IN_SESSION"); return end
-if wc:HasVoted({human}) then print("TEST_HUMAN_BALLOT_ALREADY_VOTED"); return end
-local submitted=false; local costs=wc:GetVotesandFavorCost({human}); local zero=costs and costs[0] or 0
-if Game.GetCurrentTurnSegment()=={segment} then
-  local res_t = wc:GetResolutions({human})
-  if res_t then
-    for _,row in pairs(res_t) do
-      if type(row)=='table' and row.Type and GameInfo.Resolutions[row.Type] and row.PossibleTargets and row.PossibleTargets[1]~=nil then
-        local info=GameInfo.Resolutions[row.Type]
-        local params={{[PlayerOperations.PARAM_RESOLUTION_TYPE]=info.Hash,[PlayerOperations.PARAM_RESOLUTION_OPTION]=1,[PlayerOperations.PARAM_RESOLUTION_SELECTION]=0,[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES]=1}}
-        if UI.CanStartPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE,params,false) then
-          UI.RequestPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_RESOLUTION_VOTE,params); submitted=true
-        end
-      end
-    end
-  end
-  local prop_t = wc:GetProposals({human})
-  if not submitted and prop_t and prop_t.Proposals then
-    for _,cat in pairs(prop_t.Proposals) do
-      if type(cat)=='table' and cat.ProposalsOfType then
-        for _,pr in pairs(cat.ProposalsOfType) do
-          if not pr.Disabled then
-            local v=(not pr.NoDownvote) and -1 or 1
-            local params={{[PlayerOperations.PARAM_PLAYER_ONE]=pr.Sender,[PlayerOperations.PARAM_PLAYER_TWO]=pr.Target,[PlayerOperations.PARAM_WORLD_CONGRESS_VOTES]=v}}
-            if UI.CanStartPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_DISCUSSION_VOTE,params,false) then
-              UI.RequestPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_DISCUSSION_VOTE,params); submitted=true
-            end
-          end
-        end
-      end
-    end
-  end
-end
-print("TEST_HUMAN_BALLOT_"..(submitted and "SUBMITTED" or "NONE"))""",
+local wc=Game.GetWorldCongress()
+if not wc or not wc:IsInSession(){seg_check} then print("TEST_HUMAN_BALLOT_NOT_IN_SESSION"); return end
+if not Players[{human}]:IsTurnActive() then print("TEST_HUMAN_BALLOT_NOT_ACTIVE"); return end
+UI.RequestPlayerOperation({human},PlayerOperations.WORLD_CONGRESS_SUBMIT_TURN,{{}})
+UI.RequestAction(ActionTypes.ACTION_ENDTURN,{{REASON="UserForced"}})
+print("TEST_HUMAN_BALLOT_SUBMITTED")""",
             context="InGame",
         )
         return {"lines": lines}
@@ -1075,14 +1065,58 @@ print("TEST_HUMAN_BALLOT_"..(submitted and "SUBMITTED" or "NONE"))""",
         if params.get("is_deal"):
             t.execute(guard + 'OnRefuseDeal(true);print("CIVAI_TEST_HUMAN_REFUSED_DEAL")', context="DiplomacyDealView")
         else:
-            t.execute(guard + f'if DiplomacyManager.IsSessionIDOpen({sid}) then local ok=pcall(DiplomacyManager.AddResponse,{sid},{human},"NEGATIVE"); if not ok then ExitConversationMode(true) end else ExitConversationMode(true) end', context="DiplomacyActionView")
+            t.execute(
+                guard
+                + f'if DiplomacyManager.IsSessionIDOpen({sid}) then pcall(DiplomacyManager.AddResponse,{sid},{human},"POSITIVE"); pcall(DiplomacyManager.AddResponse,{sid},{human},"NEGATIVE"); pcall(DiplomacyManager.CloseSession,{sid}) end; if type(ExitConversationMode)=="function" then pcall(ExitConversationMode,true) end; if type(Close)=="function" and (not ContextPtr:IsHidden()) then pcall(Close) end',
+                context="DiplomacyActionView",
+            )
         return {"ok": True}
 
     if op == "close_human_popup":
         ctx = str(params["context"])
-        if ctx not in {"NaturalWonderPopup", "BoostUnlockedPopup", "TechCivicCompletedPopup", "WonderBuiltPopup", "EraCompletePopup", "NaturalDisasterPopup", "ProjectBuiltPopup", "AdvisorPopup"}:
+        if ctx not in {
+            "NaturalWonderPopup",
+            "BoostUnlockedPopup",
+            "TechCivicCompletedPopup",
+            "WonderBuiltPopup",
+            "EraCompletePopup",
+            "EraReviewPopup",
+            "NaturalDisasterPopup",
+            "ProjectBuiltPopup",
+            "AdvisorPopup",
+            "WorldCongressIntro",
+            "EventPopup",
+            "WorldCrisisPopup",
+            "RockBandMoviePopup",
+            "RockBandPopup",
+            "GreatWorkShowcase",
+            "GlobalResourcePopup",
+        }:
             raise ValueError("Unsupported popup context")
         lines = t.execute(guard + 'if type(OnClose)=="function" then OnClose() elseif type(Close)=="function" then Close() else UIManager:DequeuePopup(ContextPtr) end', context=ctx)
+        return {"lines": lines}
+
+    if op == "continue_after_victory":
+        lines = t.execute(
+            guard
+            + f"""
+assert(Players[{human}]:IsAlive(),"Human player was defeated; One More Turn unavailable")
+if ContextPtr and not ContextPtr:IsHidden() then
+  if type(OnFadeAbort)=="function" then pcall(OnFadeAbort) end
+  if type(OnMovieExitOrFinished)=="function" then pcall(OnMovieExitOrFinished) end
+  if type(OnBack)=="function" then
+    OnBack()
+    print("TEST_HUMAN_ONE_MORE_TURN")
+  else
+    UIManager:DequeuePopup(ContextPtr)
+    if UI and UI.ReleasePauseEvent then pcall(UI.ReleasePauseEvent) end
+    print("TEST_HUMAN_ENDGAME_DEQUEUED")
+  end
+else
+  print("TEST_HUMAN_ENDGAME_ALREADY_HIDDEN")
+end""",
+            context="EndGameMenu",
+        )
         return {"lines": lines}
 
     if op == "save_checkpoint":

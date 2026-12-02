@@ -1,16 +1,16 @@
-//! FireTuner TCP client (`127.0.0.2:4318`) with fail-fast Lua execution & GB18030 fallback.
+//! FireTuner TCP client (`127.0.0.2:4318`) with fail-fast Lua execution, frame-safe drain, & GB18030 fallback.
 
 use encoding_rs::GB18030;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const DEFAULT_TUNER_HOST: &str = "127.0.0.2";
 pub const DEFAULT_TUNER_PORT: u16 = 4318;
-pub const DEFAULT_TUNER_TIMEOUT: Duration = Duration::from_secs(20);
+pub const DEFAULT_TUNER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Abstract trait so `local_queries`, `local_executors`, and `rpc_guard` can be tested with mocks.
 pub trait TunerExec: Send {
@@ -33,6 +33,7 @@ pub trait TunerExec: Send {
 
 pub struct Tuner {
     stream: TcpStream,
+    buf: Vec<u8>,
     timeout: Duration,
     pub identity: String,
     pub states: BTreeMap<i32, String>,
@@ -62,6 +63,7 @@ impl Tuner {
 
         let mut tuner = Self {
             stream,
+            buf: Vec::with_capacity(8192),
             timeout,
             identity: String::new(),
             states: BTreeMap::new(),
@@ -69,7 +71,7 @@ impl Tuner {
         };
         tuner.drain(Duration::from_millis(20));
         tuner.send_frame(4, "APP:")?;
-        let (_, ident) = tuner.recv_frame()?;
+        let (_, ident) = tuner.recv_frame(Duration::from_secs(8))?;
         tuner.identity = ident;
         tuner.refresh_states()?;
         Ok(tuner)
@@ -88,13 +90,14 @@ impl Tuner {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
-    fn drain(&mut self, window: Duration) {
-        let _ = self.stream.set_read_timeout(Some(window));
-        let mut buf = [0u8; 4096];
+    /// Frame-aligned drain: only discards complete FireTuner frames so stream framing never desyncs.
+    fn drain(&mut self, initial_wait: Duration) {
+        let mut wait = initial_wait;
         loop {
-            match self.stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => continue,
+            match self.recv_frame(wait) {
+                Ok(_) => {
+                    wait = Duration::from_millis(5);
+                }
                 Err(_) => break,
             }
         }
@@ -114,71 +117,91 @@ impl Tuner {
             .map_err(|e| format!("FireTuner send failed: {e}"))
     }
 
-    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        self.stream.read_exact(buf).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock {
-                format!("FireTuner timed out: {e}")
-            } else {
-                format!("FireTuner socket closed: {e}")
+    fn recv_frame(&mut self, timeout: Duration) -> Result<(i32, String), String> {
+        let deadline = Instant::now() + timeout;
+        let mut tmp = [0u8; 65536];
+        loop {
+            if self.buf.len() >= 8 {
+                let length = u32::from_le_bytes([
+                    self.buf[0],
+                    self.buf[1],
+                    self.buf[2],
+                    self.buf[3],
+                ]) as usize;
+                let tag = i32::from_le_bytes([
+                    self.buf[4],
+                    self.buf[5],
+                    self.buf[6],
+                    self.buf[7],
+                ]);
+                if length == 0 || length > 16 * 1024 * 1024 {
+                    return Err(format!("Invalid FireTuner frame length {length}"));
+                }
+                if self.buf.len() >= 8 + length {
+                    let mut raw = self.buf[8..8 + length].to_vec();
+                    self.buf.drain(..8 + length);
+                    while raw.last() == Some(&0) {
+                        raw.pop();
+                    }
+                    let decoded = decode_tuner_bytes(&raw);
+                    return Ok((tag, decoded));
+                }
             }
-        })
-    }
-
-    fn recv_frame(&mut self) -> Result<(i32, String), String> {
-        let mut header = [0u8; 8];
-        self.read_exact_bytes(&mut header)?;
-        let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let tag = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        if length > 64 * 1024 * 1024 {
-            return Err(format!("FireTuner frame too large: {length}"));
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("FireTuner response timed out".to_string());
+            }
+            let rem = (deadline - now).max(Duration::from_millis(1));
+            let _ = self.stream.set_read_timeout(Some(rem));
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err("FireTuner closed the socket".to_string()),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err("FireTuner response timed out".to_string());
+                    }
+                }
+                Err(e) => return Err(format!("FireTuner socket error: {e}")),
+            }
         }
-        let mut raw = vec![0u8; length];
-        if length > 0 {
-            self.read_exact_bytes(&mut raw)?;
-        }
-        if raw.last() == Some(&0) {
-            raw.pop();
-        }
-        let decoded = decode_tuner_bytes(&raw);
-        Ok((tag, decoded))
     }
 
     pub fn refresh_states(&mut self) -> Result<(), String> {
         for _ in 0..4 {
             self.send_frame(4, "LSQ:")?;
-            loop {
-                let (tag, msg) = self.recv_frame()?;
-                if tag == 4 && msg.starts_with("LSQ:") {
-                    let mut map = BTreeMap::new();
-                    for chunk in msg[4..].split('\0') {
-                        if let Some((idx_s, name)) = chunk.split_once('\n') {
-                            if let Ok(idx) = idx_s.trim().parse::<i32>() {
-                                map.insert(idx, name.trim().to_string());
-                            }
-                        }
-                    }
-                    self.states = map;
-                    break;
-                }
-            }
-            if !self.states.is_empty() {
+            let (_, msg) = self.recv_frame(Duration::from_secs(8))?;
+            let map = parse_states(&msg);
+            if !map.is_empty() {
+                self.states = map;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(250));
+            self.drain(Duration::from_millis(15));
         }
         Ok(())
     }
 
     fn state_index(&mut self, context: &str) -> Result<i32, String> {
-        if let Some((&idx, _)) = self.states.iter().find(|(_, v)| v.as_str() == context) {
+        let find_unique = |states: &BTreeMap<i32, String>| -> Result<Option<i32>, String> {
+            let matches: Vec<i32> = states
+                .iter()
+                .filter_map(|(&idx, v)| (v.as_str() == context).then_some(idx))
+                .collect();
+            match matches.len() {
+                0 => Ok(None),
+                1 => Ok(Some(matches[0])),
+                _ => Err(format!("Expected one {context} context, found {matches:?}")),
+            }
+        };
+        if let Some(idx) = find_unique(&self.states)? {
             return Ok(idx);
         }
         self.refresh_states()?;
-        self.states
-            .iter()
-            .find(|(_, v)| v.as_str() == context)
-            .map(|(&idx, _)| idx)
-            .ok_or_else(|| format!("Lua state not found: {context:?}"))
+        find_unique(&self.states)?
+            .ok_or_else(|| format!("Lua state not found: {context:?}; states={:?}", self.states))
     }
 }
 
@@ -194,56 +217,75 @@ impl TunerExec for Tuner {
         timeout: Option<Duration>,
     ) -> Result<Vec<String>, String> {
         let idx = self.state_index(context)?;
-        let prev_timeout = self.timeout;
-        if let Some(t) = timeout {
-            let _ = self.stream.set_read_timeout(Some(t));
-            let _ = self.stream.set_write_timeout(Some(t));
-        }
+        self.drain(Duration::from_millis(5));
+        let eff_timeout = timeout.unwrap_or(self.timeout);
+        let deadline = Instant::now() + eff_timeout;
 
-        let res = (|| {
-            let sentinel = format!("__CIVAI_DONE_{}__", &Uuid::new_v4().simple().to_string()[..12]);
-            let wrapped = format!(
-                "local ok,err=pcall(function()\n{code}\nend)\nif not ok then print(\"CIVAI_ERROR|\"..tostring(err)) end\nprint(\"{sentinel}\")"
-            );
-            self.send_frame(3, &format!("CMD:{idx}:{wrapped}"))?;
+        let sentinel = format!("CIVAI_DONE_{}", Uuid::new_v4().simple());
+        let wrapped = format!(
+            "local ok,err=pcall(function()\n{code}\nend); if not ok then print(\"CIVAI_ERROR|\"..tostring(err)) end; print(\"{sentinel}\")"
+        );
+        self.send_frame(3, &format!("CMD:{idx}:{wrapped}"))?;
 
-            let mut output = Vec::new();
-            let mut lua_err: Option<String> = None;
-            loop {
-                let (_, msg) = self.recv_frame()?;
-                if let Some(err_rest) = msg.strip_prefix("ERR:") {
-                    return Err(format!("FireTuner ERR: {}", err_rest.trim()));
-                }
-                if let Some(body) = msg.strip_prefix('O') {
-                    let mut done = false;
-                    for line in split_lua_lines(body) {
-                        if line == sentinel {
-                            done = true;
-                            break;
-                        }
-                        if let Some(e) = line.strip_prefix("CIVAI_ERROR|") {
-                            lua_err = Some(e.to_string());
-                        } else {
-                            output.push(line.to_string());
-                        }
-                    }
-                    if done {
-                        break;
-                    }
-                }
+        let mut output = Vec::new();
+        let mut lua_err: Vec<String> = Vec::new();
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("Lua command completion unknown; NOT retried".to_string());
             }
-            if let Some(err) = lua_err {
-                return Err(err);
+            let (_, msg) = self.recv_frame(deadline - now)?;
+            if msg.starts_with("ERR:") {
+                return Err(format!("FireTuner ERR: {}", msg.trim()));
             }
-            Ok(output)
-        })();
-
-        if timeout.is_some() {
-            let _ = self.stream.set_read_timeout(Some(prev_timeout));
-            let _ = self.stream.set_write_timeout(Some(prev_timeout));
+            if !msg.starts_with('O') {
+                continue;
+            }
+            let text = extract_output_text(&msg);
+            if text.trim() == sentinel {
+                break;
+            }
+            if let Some(e) = text.strip_prefix("CIVAI_ERROR|") {
+                lua_err.push(e.to_string());
+            } else {
+                output.push(text.to_string());
+            }
         }
-        res
+        if !lua_err.is_empty() {
+            return Err(lua_err.join("\n"));
+        }
+        Ok(output)
     }
+}
+
+/// Exact FireTuner `LSQ:` parser matching real Civ 6 wire frames (`0\0Main State\01\0...` or `L\00\0...`).
+pub fn parse_states(raw: &str) -> BTreeMap<i32, String> {
+    let parts: Vec<&str> = raw
+        .split(['\0', '\n'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut map = BTreeMap::new();
+    for i in 0..parts.len().saturating_sub(1) {
+        if parts[i].chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(idx) = parts[i].parse::<i32>() {
+                map.insert(idx, parts[i + 1].to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Extract Lua `print(...)` body from a real Civ 6 FireTuner `O` frame (`O\0GameCore_Tuner: foo` -> `foo`).
+pub fn extract_output_text(payload: &str) -> &str {
+    let rest = payload.strip_prefix('O').unwrap_or(payload);
+    let after_nul = rest.trim_start_matches('\0');
+    if let Some((prefix, body)) = after_nul.split_once(": ") {
+        if !prefix.is_empty() && !prefix.contains([' ', '\t', '{', '"', '|']) {
+            return body.trim_end_matches(['\r', '\n']);
+        }
+    }
+    after_nul.trim_end_matches(['\r', '\n'])
 }
 
 pub fn decode_tuner_bytes(raw: &[u8]) -> String {
@@ -252,13 +294,6 @@ pub fn decode_tuner_bytes(raw: &[u8]) -> String {
     }
     let (cow, _, _) = GB18030.decode(raw);
     cow.into_owned()
-}
-
-fn split_lua_lines(s: &str) -> Vec<&str> {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    s.lines().collect()
 }
 
 #[cfg(test)]
@@ -284,7 +319,7 @@ mod tests {
         let tag = i32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let mut raw = vec![0u8; len];
         stream.read_exact(&mut raw).unwrap();
-        if raw.last() == Some(&0) {
+        while raw.last() == Some(&0) {
             raw.pop();
         }
         (tag, String::from_utf8_lossy(&raw).into_owned())
@@ -298,49 +333,86 @@ mod tests {
             let (mut sock, _) = listener.accept().unwrap();
             let (t1, m1) = read_client_frame(&mut sock);
             assert_eq!((t1, m1.as_str()), (4, "APP:"));
-            write_server_frame(&mut sock, 4, b"APP:CivilizationVI");
+            write_server_frame(
+                &mut sock,
+                4,
+                b"Civ6\x00Sid Meier's Civilization 6\x00Debug",
+            );
 
             let (t2, m2) = read_client_frame(&mut sock);
             assert_eq!((t2, m2.as_str()), (4, "LSQ:"));
-            write_server_frame(&mut sock, 4, b"LSQ:1\nGameCore_Tuner\02\nInGame");
+            // Exact real Civ 6 LSQ reply format (no `LSQ:` prefix, NUL-delimited pairs)
+            write_server_frame(
+                &mut sock,
+                4,
+                b"0\x00Main State\x001\x00GameCore_Tuner\x002\x00InGame",
+            );
 
-            // Cmd 1: normal + GB18030 Chinese output
+            // Cmd 1: real Civ 6 O-frame format `O\0GameCore_Tuner: <text>` + GB18030 + JSON with `: `
             let (t3, m3) = read_client_frame(&mut sock);
             assert_eq!(t3, 3);
             assert!(m3.starts_with("CMD:1:"));
             let sentinel = m3
-                .lines()
-                .last()
+                .rsplit_once("print(\"")
                 .unwrap()
-                .trim_start_matches("print(\"")
+                .1
                 .trim_end_matches("\")");
-            let (gbk_city, _, _) = GB18030.encode("O北京\n");
-            write_server_frame(&mut sock, 3, &gbk_city);
-            write_server_frame(&mut sock, 3, format!("O{sentinel}\n").as_bytes());
+            let (gbk_city, _, _) = GB18030.encode("O\x00GameCore_Tuner: 北京");
+            write_server_frame(&mut sock, -1, &gbk_city);
+            write_server_frame(&mut sock, -1, b"O\x00GameCore_Tuner: CIVAI_JSON|{\"k\": 1}");
+            // Unsolicited state-change push interleaved during execution must be skipped safely
+            write_server_frame(&mut sock, -1, b"L\x000\x00Main State\x001\x00GameCore_Tuner");
+            write_server_frame(
+                &mut sock,
+                -1,
+                format!("O\x00GameCore_Tuner: {sentinel}").as_bytes(),
+            );
 
             // Cmd 2: Lua error fail-fast
             let (_, m4) = read_client_frame(&mut sock);
             let sentinel2 = m4
-                .lines()
-                .last()
+                .rsplit_once("print(\"")
                 .unwrap()
-                .trim_start_matches("print(\"")
+                .1
                 .trim_end_matches("\")");
-            write_server_frame(&mut sock, 3, b"OCIVAI_ERROR|Single player only\n");
-            write_server_frame(&mut sock, 3, format!("O{sentinel2}\n").as_bytes());
+            write_server_frame(&mut sock, -1, b"O\x00GameCore_Tuner: CIVAI_ERROR|Single player only");
+            write_server_frame(
+                &mut sock,
+                -1,
+                format!("O\x00GameCore_Tuner: {sentinel2}").as_bytes(),
+            );
         });
 
         let mut tuner = Tuner::connect("127.0.0.1", port, Duration::from_secs(3)).unwrap();
-        assert_eq!(tuner.identity, "APP:CivilizationVI");
+        assert!(tuner.identity.starts_with("Civ6"));
         assert_eq!(tuner.states.get(&1).map(String::as_str), Some("GameCore_Tuner"));
         assert_eq!(tuner.states.get(&2).map(String::as_str), Some("InGame"));
 
         let out = tuner.execute("print('ok')", "GameCore_Tuner").unwrap();
-        assert_eq!(out, vec!["北京"]);
+        assert_eq!(out, vec!["北京", r#"CIVAI_JSON|{"k": 1}"#]);
 
         let err = tuner.execute("error('boom')", "GameCore_Tuner").unwrap_err();
         assert!(err.contains("Single player only"));
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn parse_states_and_extract_output_handle_real_civ6_wire_variants() {
+        let st = parse_states("L\00\0Main State\01\0MainMenu\02\0InGame");
+        assert_eq!(st.get(&0).map(String::as_str), Some("Main State"));
+        assert_eq!(st.get(&1).map(String::as_str), Some("MainMenu"));
+        assert_eq!(st.get(&2).map(String::as_str), Some("InGame"));
+
+        assert_eq!(extract_output_text("O\0MainMenu: HELLO_WIRE"), "HELLO_WIRE");
+        assert_eq!(
+            extract_output_text("O\0GameCore_Tuner: CIVAI_JSON|{\"a\": 1}"),
+            "CIVAI_JSON|{\"a\": 1}"
+        );
+        assert_eq!(
+            extract_output_text("O\0CIVAI_JSON|{\"a\": 1}"),
+            "CIVAI_JSON|{\"a\": 1}"
+        );
+        assert_eq!(extract_output_text("O北京"), "北京");
     }
 }

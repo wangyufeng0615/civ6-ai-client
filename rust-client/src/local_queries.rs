@@ -176,7 +176,7 @@ local function CivAITradeItems(d)
  local out=CivAIArray()
  for i in d:Items() do
   local t,st,vt=i:GetType(),i:GetSubType(),i:GetValueType()
-  table.insert(out,{id=i:GetID(),type=t,subtype=st,from=i:GetFromPlayerID(),amount=i:GetAmount(),duration=i:GetDuration(),value_type=vt,value_name=CivAITradeItemName(i,t,st,vt)})
+  table.insert(out,{id=i:GetID(),type=t,subtype=st,from=i:GetFromPlayerID(),amount=i:GetAmount(),duration=i:GetDuration(),value_type=vt,value_name=CivAITradeItemName(i,t,st,vt),locked=i:IsLocked()==true})
  end
  table.sort(out,function(a,b)return a.id<b.id end)
  return out
@@ -360,9 +360,17 @@ const HUMAN_MODAL_POPUP_CONTEXTS: &[&str] = &[
     "TechCivicCompletedPopup",
     "WonderBuiltPopup",
     "EraCompletePopup",
+    "EraReviewPopup",
     "NaturalDisasterPopup",
     "ProjectBuiltPopup",
     "AdvisorPopup",
+    "WorldCongressIntro",
+    "EventPopup",
+    "WorldCrisisPopup",
+    "RockBandMoviePopup",
+    "RockBandPopup",
+    "GreatWorkShowcase",
+    "GlobalResourcePopup",
 ];
 
 const HUMAN_SIDE_POPUP_LUA: &str = r#"local queued = UIManager:IsInPopupQueue(ContextPtr)
@@ -503,7 +511,9 @@ pub fn mark_session(
         "local pv = PlayersVisibility[p0]".to_string(),
     ];
     if map_mode == "live" || map_mode == "terrain" {
-        gc_lua.push("pv:RevealAllPlots()".to_string());
+        gc_lua.push(
+            r#"if not Game:GetProperty("CIVAI_HUMAN_PLOTS_REVEALED") then pv:RevealAllPlots(); Game:SetProperty("CIVAI_HUMAN_PLOTS_REVEALED", 1); print("CIVAI_DID_REVEAL=1") end"#.to_string(),
+        );
     }
     if map_mode == "live" {
         gc_lua.push(
@@ -512,16 +522,34 @@ pub fn mark_session(
     }
     gc_lua.push(r#"print("FINAL_GID=" .. tostring(Game:GetProperty("CIVAI_TEST_ID")))"#.to_string());
     let out = t.execute_gc(&gc_lua.join("\n"))?;
+    let did_reveal = out.iter().any(|l| l.trim() == "CIVAI_DID_REVEAL=1");
     let final_gid = out
         .iter()
         .find_map(|l| l.strip_prefix("FINAL_GID=").map(|s| s.trim().to_string()))
         .unwrap_or_else(|| game_id.to_string());
 
     if map_mode == "live" || map_mode == "terrain" {
-        let _ = t.execute(
-            r#"for _=1,8 do local c=ContextPtr:LookUpControl("/InGame/NaturalWonderPopup"); if c and not c:IsHidden() then UIManager:DequeuePopup(c) else break end end"#,
-            "InGame",
-        )?;
+        // RevealAllPlots fires async Events.NaturalWonderRevealed into InGame which acquires
+        // PopupManager event locks (UI.ReferenceCurrentEvent). Never use raw DequeuePopup here,
+        // which hides the UI while leaking the event lock and freezing GameCore->InGame sync!
+        // Instead unlock cleanly via NaturalWonderPopup's own OnLocalPlayerTurnEnd / OnClose.
+        let rounds = if did_reveal { 3 } else { 1 };
+        for _ in 0..rounds {
+            if did_reveal {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            let _ = t.execute(
+                r#"if type(OnLocalPlayerTurnEnd)=="function" then pcall(OnLocalPlayerTurnEnd) end
+for _=1,16 do
+ if (not ContextPtr:IsHidden()) or UIManager:IsInPopupQueue(ContextPtr) then
+  if type(OnClose)=="function" then pcall(OnClose) elseif type(Close)=="function" then pcall(Close) else break end
+ else
+  break
+ end
+end"#,
+                "NaturalWonderPopup",
+            );
+        }
     }
     if quick_anim {
         let _ = t.execute(
@@ -597,7 +625,9 @@ local rows = CivAIArray()
 local sp_idx = GameInfo.Districts["DISTRICT_SPACEPORT"] and GameInfo.Districts["DISTRICT_SPACEPORT"].Index
 local sci_need = (Players[0] and Players[0]:GetStats() and Players[0]:GetStats().GetScienceVictoryPointsTotalNeeded and Players[0]:GetStats():GetScienceVictoryPointsTotalNeeded()) or 50
 local rel_need = 0
+local dom_need = 0
 for id=0,61 do local p=Players[id];if p and p:IsMajor() and p:IsAlive() then rel_need=rel_need+1 end end
+for id=0,61 do local p=Players[id];if p and p:IsMajor() then dom_need=dom_need+1 end end
 for id = 0, 61 do
   local p = Players[id]
   if p and p:IsMajor() and p:IsAlive() then
@@ -605,15 +635,22 @@ for id = 0, 61 do
     local stats = p:GetStats()
     local techs = p:GetTechs()
     local cul = p:GetCulture()
+    local rel = p:GetReligion()
     local sp_count = 0
     if sp_idx then
       for _,d in p:GetDistricts():Members() do
         if d:GetType() == sp_idx and d:IsComplete() then sp_count = sp_count + 1 end
       end
     end
+    local city_cnt = 0
+    local cap_cnt = 0
+    for _,c in p:GetCities():Members() do
+      city_cnt = city_cnt + 1
+      if c.IsOriginalCapital and c:IsOriginalCapital() then cap_cnt = cap_cnt + 1 end
+    end
     local sci_ly = stats and stats.GetScienceVictoryPoints and stats:GetScienceVictoryPoints() or 0
     local rel_conv = 0
-    local own_rel = p:GetReligion() and p:GetReligion():GetReligionTypeCreated() or -1
+    local own_rel = rel and rel:GetReligionTypeCreated() or -1
     if own_rel >= 0 then
       for oi=0,61 do local op=Players[oi];if op and op:IsMajor() and op:IsAlive() then
         local mc,maj=0,nil
@@ -632,8 +669,10 @@ for id = 0, 61 do
       civ = cfg and cfg:GetCivilizationTypeName() or nil,
       leader = cfg and cfg:GetLeaderTypeName() or nil,
       score = p.GetScore and p:GetScore() or 0,
+      cities = city_cnt,
       science = techs and math.floor((techs:GetScienceYield() or 0) * 10 + 0.5) / 10 or 0,
       culture = cul and math.floor((cul:GetCultureYield() or 0) * 10 + 0.5) / 10 or 0,
+      faith = rel and rel.GetFaithYield and math.floor((rel:GetFaithYield() or 0) * 10 + 0.5) / 10 or 0,
       military = stats and stats.GetMilitaryStrength and stats:GetMilitaryStrength() or 0,
       victory_progress = {{
         spaceports = sp_count,
@@ -641,9 +680,14 @@ for id = 0, 61 do
         science_ly = sci_ly,
         science_need = sci_need,
         tourism = cul and cul.GetTouristsTo and cul:GetTouristsTo() or nil,
+        domestic_tourists = cul and cul.GetStaycationers and cul:GetStaycationers() or nil,
+        tourism_yield = stats and stats.GetTourism and math.floor((stats:GetTourism() or 0) * 10 + 0.5) / 10 or 0,
         dip_vp = stats and stats.GetDiplomaticVictoryPoints and stats:GetDiplomaticVictoryPoints() or 0,
+        has_religion = (own_rel >= 0),
         rel_conv = rel_conv,
         rel_need = rel_need,
+        capitals = cap_cnt,
+        dom_need = dom_need,
       }}
     }})
   end
@@ -696,6 +740,40 @@ pub fn human_side_status(t: &mut dyn TunerExec) -> Result<Value, String> {
                         "reason_text".into(),
                         if value == "nil" { Value::Null } else { json!(value) },
                     );
+                }
+            }
+        }
+    }
+
+    if session.is_none() {
+        let open_lua = r#"local h=Game.GetLocalPlayer()
+for i=0,61 do
+  if i~=h then
+    local sid=DiplomacyManager.FindOpenSessionID(h,i)
+    if sid then print("CIVAI_OPEN_SESSION|"..tostring(sid).."|"..tostring(i).."|"..tostring(h)); break end
+  end
+end"#;
+        if let Ok(lines) = t.execute(open_lua, "InGame") {
+            for line in lines {
+                if let Some((tag, value)) = line.split_once('|') {
+                    if tag == "CIVAI_OPEN_SESSION" {
+                        let parts: Vec<&str> = value.split('|').collect();
+                        if parts.len() == 3 {
+                            if let (Ok(sid), Ok(from), Ok(to)) = (
+                                parts[0].parse::<i64>(),
+                                parts[1].parse::<i64>(),
+                                parts[2].parse::<i64>(),
+                            ) {
+                                let mut m = Map::new();
+                                m.insert("session".into(), json!(sid));
+                                m.insert("from".into(), json!(from));
+                                m.insert("to".into(), json!(to));
+                                m.insert("source".into(), json!("engine_open"));
+                                session = Some(m);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -964,6 +1042,7 @@ fn read_resource_bundle(
     state: &Value,
     actor: i32,
     extended: bool,
+    allow_human: bool,
 ) -> Result<Value, String> {
     let human = req_i64(state.get("human_player_id"), "human")?;
     let turn = req_i64(state.get("turn"), "turn")?;
@@ -983,8 +1062,9 @@ fn read_resource_bundle(
     let ser = lua_text("serialization.lua")?;
     let sig = sha256_16(&format!("{ser}{RESOURCE_LUA}"));
     let ext_b = if extended { "true" } else { "false" };
+    let allow_b = if allow_human { "true" } else { "false" };
     let call = format!(
-        "{guard}if CIVAI_RES_H=={} then CIVAI_RES_READ({actor},{ext_b},false) else print(\"CIVAI_NEED_REG\") end",
+        "{guard}if CIVAI_RES_H=={} then CIVAI_RES_READ({actor},{ext_b},{allow_b}) else print(\"CIVAI_NEED_REG\") end",
         lua_string(&sig)
     );
     let mut lines = t.execute(&call, ctx)?;
@@ -1117,6 +1197,18 @@ print("CIVAI_JSON|"..CivAIEncode(out))"#
     read_blob(&t.execute(&code, "GreatWorksOverview")?)
 }
 
+const GC_AUTHORITATIVE_UNIT_KEYS: &[&str] = &[
+    "spread_charges",
+    "religious_heal_charges",
+    "religion",
+    "moves",
+    "x",
+    "y",
+    "damage",
+    "attacks_remaining",
+    "build_charges",
+];
+
 fn merge_items_by_id(state_obj: &mut Map<String, Value>, key: &str, additions: &Value) {
     let mut by_id: HashMap<i64, Map<String, Value>> = HashMap::new();
     if let Some(arr) = additions.get(key).and_then(|v| v.as_array()) {
@@ -1128,12 +1220,19 @@ fn merge_items_by_id(state_obj: &mut Map<String, Value>, key: &str, additions: &
             }
         }
     }
+    let protect_gc_unit = key == "units";
     if let Some(arr) = state_obj.get_mut(key).and_then(|v| v.as_array_mut()) {
         for item in arr {
             if let Some(o) = item.as_object_mut() {
                 if let Some(id) = o.get("id").and_then(|v| v.as_i64()) {
                     if let Some(extra) = by_id.get(&id) {
                         for (ek, ev) in extra {
+                            if protect_gc_unit
+                                && GC_AUTHORITATIVE_UNIT_KEYS.contains(&ek.as_str())
+                                && o.get(ek).map(|v| !v.is_null()).unwrap_or(false)
+                            {
+                                continue;
+                            }
                             o.insert(ek.clone(), ev.clone());
                         }
                     }
@@ -1350,18 +1449,46 @@ pub fn snapshot_observe(
         }
     }
     if let Some(pe_obj) = player_extra.as_object_mut() {
+        if let Some(pe_warns) = pe_obj.remove("warnings").and_then(|v| v.as_array().cloned()) {
+            let w = st
+                .entry("warnings".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = w.as_array_mut() {
+                arr.extend(pe_warns);
+            }
+        }
         pe_obj.insert("religion".into(), Value::Object(merged_rel));
         for (k, v) in pe_obj.iter() {
             st.insert(k.clone(), v.clone());
         }
     }
 
-    let core_res = read_resource_bundle(t, &state, player, false)?;
-    let ui_res = read_resource_bundle(t, &state, player, true)?;
+    let core_res = read_resource_bundle(t, &state, player, false, false)?;
+    let ui_res = read_resource_bundle(t, &state, player, true, false)?;
     let res_merged = merge_resources(&core_res, &ui_res);
     if let Some(rm) = res_merged.as_object() {
         for (k, v) in rm {
             state.as_object_mut().unwrap().insert(k.clone(), v.clone());
+        }
+    }
+
+    // Mirror prototype.py line 223: enable all UI-dispatched action interfaces whenever native hooks are armed!
+    if let Some(caps) = state
+        .as_object_mut()
+        .and_then(|o| o.get_mut("capabilities"))
+        .and_then(|v| v.as_object_mut())
+    {
+        let has_hooks = hooks.is_some();
+        for k in [
+            "city_command",
+            "player_operation",
+            "production",
+            "set_government",
+            "set_policies",
+            "unit_command",
+            "unit_operation",
+        ] {
+            caps.insert(k.to_string(), json!(has_hooks));
         }
     }
 
@@ -1873,8 +2000,8 @@ print("CIVAI_JSON|"..CivAIEncode(out))
                 let turn = req_i64(params.get("turn"), "turn")?;
                 for (side, key) in [(a as i32, "a"), (b as i32, "b")] {
                     let stub = json!({"game_id": gid, "human_player_id": human, "turn": turn, "player_id": side});
-                    let c = read_resource_bundle(t, &stub, side, false)?;
-                    let u = read_resource_bundle(t, &stub, side, true)?;
+                    let c = read_resource_bundle(t, &stub, side, false, true)?;
+                    let u = read_resource_bundle(t, &stub, side, true, true)?;
                     let merged = merge_resources(&c, &u);
                     let mut by_idx = Map::new();
                     if let Some(arr) = merged.get("resource_inventory").and_then(|v| v.as_array()) {
@@ -2058,7 +2185,23 @@ assert(Game.GetCurrentGameTurn()=={turn} and Players[{human}]:IsTurnActive(),"Co
 local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
 "#
             );
-            read_blob(&t.execute(&format!("{full_guard}{ser}{CONGRESS_OBSERVE_LUA}"), "InGame")?)
+            let script = format!("{full_guard}{ser}{CONGRESS_OBSERVE_LUA}");
+            let mut last_err = String::new();
+            for attempt in 0..20 {
+                match t.execute(&script, "InGame") {
+                    Ok(lines) => return read_blob(&lines),
+                    Err(e)
+                        if attempt < 19
+                            && (e.contains("Congress turn changed")
+                                || e.contains("Voting phase closed")) =>
+                    {
+                        last_err = e;
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Err(last_err);
         }
 
         "religion_city_result" => {
@@ -2070,14 +2213,18 @@ local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCur
             let city = req_i64(params.get("city"), "city")?;
             let x = req_i64(params.get("x"), "x")?;
             let y = req_i64(params.get("y"), "y")?;
+            let rel_expr = match params.get("religion").and_then(|v| v.as_i64()) {
+                Some(rel_id) => rel_id.to_string(),
+                None => "r:GetMajorityReligion()".to_string(),
+            };
             let code = format!(
                 r#"{guard}{ser}
 local c=CityManager.GetCity({owner},{city}) or CityManager.GetCityAt({x},{y})
 assert(c,"Missing target city"); local r=c:GetReligion()
-local out={{owner=c:GetOwner(),city=c:GetID(),religion=r:GetMajorityReligion(),pressure=nil,other_religions=CivAIArray()}}
+local out={{owner=c:GetOwner(),city=c:GetID(),religion={rel_expr},pressure=0,followers=0,majority=r:GetMajorityReligion(),other_religions=CivAIArray()}}
 for _,row in pairs(r:GetReligionsInCity() or {{}}) do
  local fid=row.Religion; local pr=row.Pressure
- if fid==out.religion then out.pressure=pr elseif pr and pr>0 then out.other_religions[#out.other_religions+1]={{Religion=fid,Pressure=pr}} end
+ if fid==out.religion then out.pressure=pr or 0; out.followers=row.Followers or 0 elseif fid and fid>=0 and fid~=out.religion and pr and pr>0 then out.other_religions[#out.other_religions+1]={{Religion=fid,Pressure=pr}} end
 end
 print("CIVAI_JSON|"..CivAIEncode(out))"#
             );
@@ -2335,5 +2482,82 @@ print("CIVAI_JSON|"..CivAIEncode({{activity=actName,moves=u:GetMovesRemaining(),
             )?)
         }
         _ => Ok(Value::Null),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_items_by_id_preserves_gamecore_unit_spread_charges() {
+        let mut state = json!({
+            "units": [{
+                "id": 5373980,
+                "moves": 0,
+                "spread_charges": 3,
+                "religious_heal_charges": 0,
+                "religion": 7
+            }]
+        });
+        let stale_ingame = json!({
+            "units": [{
+                "id": 5373980,
+                "moves": 4,
+                "spread_charges": 4,
+                "religious_heal_charges": 1,
+                "religion": 7,
+                "activity": "ACTIVITY_AWAKE"
+            }]
+        });
+        merge_items_by_id(state.as_object_mut().unwrap(), "units", &stale_ingame);
+        let u = &state["units"][0];
+        assert_eq!(u["moves"], 0);
+        assert_eq!(u["spread_charges"], 3);
+        assert_eq!(u["religious_heal_charges"], 0);
+        assert_eq!(u["activity"], "ACTIVITY_AWAKE");
+    }
+
+    #[test]
+    fn mark_session_unlocks_natural_wonder_popup_instead_of_raw_dequeue() {
+        struct RecordingTuner {
+            st: BTreeMap<i32, String>,
+            calls: Vec<(String, String)>,
+        }
+        impl TunerExec for RecordingTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                lua: &str,
+                context: &str,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<Vec<String>, String> {
+                self.calls.push((context.to_string(), lua.to_string()));
+                if context == "GameCore_Tuner" {
+                    return Ok(vec![
+                        "CIVAI_DID_REVEAL=1".to_string(),
+                        "FINAL_GID=CivAI_Test".to_string(),
+                    ]);
+                }
+                Ok(vec![])
+            }
+        }
+        let mut t = RecordingTuner {
+            st: BTreeMap::new(),
+            calls: Vec::new(),
+        };
+        let res = mark_session(&mut t, "CivAI_Test", "live", true).unwrap();
+        assert_eq!(res["game_id"], "CivAI_Test");
+        assert!(t.calls[0].1.contains("CIVAI_HUMAN_PLOTS_REVEALED"));
+        assert!(t
+            .calls
+            .iter()
+            .any(|(ctx, lua)| ctx == "NaturalWonderPopup" && lua.contains("OnLocalPlayerTurnEnd")));
+        assert!(!t
+            .calls
+            .iter()
+            .any(|(_, lua)| lua.contains("UIManager:DequeuePopup")));
     }
 }

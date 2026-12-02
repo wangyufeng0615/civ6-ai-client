@@ -254,7 +254,10 @@ class ClientRPCHandler:
         if name == "snapshot.query":
             qname = str(args.get("query") or "")
             qparams = dict(args.get("params") or {})
-            player_check = qparams.get("actor", qparams.get("player"))
+            if qname == "deal_items" and qparams.get("actor") is not None and qparams.get("other") is not None and int(qparams["actor"]) != int(qparams["other"]):
+                player_check = None
+            else:
+                player_check = qparams.get("actor", qparams.get("player"))
             self._assert_single_player_and_nonhuman(int(player_check) if player_check is not None else None)
             return local_queries.run_named_query(t, self.hooks, qname, qparams)
 

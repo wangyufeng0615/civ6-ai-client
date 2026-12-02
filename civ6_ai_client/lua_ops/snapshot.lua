@@ -166,7 +166,7 @@ for _,u in p:GetUnits():Members()do
   if u:IsDelayedDeath() or u:IsDead() then
     out.retired_units[#out.retired_units+1]={id=u:GetID(),type=row.UnitType,delayed_death=u:IsDelayedDeath(),dead=u:IsDead()}
   else
-  out.units[#out.units+1]={id=u:GetID(),type=row.UnitType,x=u:GetX(),y=u:GetY(),damage=u:GetDamage(),moves=u:GetMovesRemaining(),
+  local uItem={id=u:GetID(),type=row.UnitType,x=u:GetX(),y=u:GetY(),damage=u:GetDamage(),moves=u:GetMovesRemaining(),
     range=read('unit.range',function()return u:GetRange()end),
     attacks_remaining=read('unit.attacks_remaining',function()return u:GetAttacksRemaining()end),
     build_charges=read('unit.charges',function()return u:GetBuildCharges()end),
@@ -179,6 +179,15 @@ for _,u in p:GetUnits():Members()do
     pending_target=read('unit.pending_target',function()
       if u:HasPendingOperations() then local x,y=u:GetOperationParameter(UnitOperationTypes.PARAM_TARGET_LOCATION);if x and y then return {x=x,y=y} end end
     end)}
+  if row.TrackReligion then
+    local uRel=read('unit.religion_obj',function()return u:GetReligion()end)
+    if uRel then
+      uItem.religion=read('unit.religion',function()return uRel:GetReligionType()end)
+      uItem.spread_charges=read('unit.spread_charges',function()return uRel:GetSpreadCharges()end)
+      uItem.religious_heal_charges=read('unit.religious_heal_charges',function()return uRel:GetReligiousHealCharges()end)
+    end
+  end
+  out.units[#out.units+1]=uItem
   end
 end
 local visibility=PlayersVisibility[pid]

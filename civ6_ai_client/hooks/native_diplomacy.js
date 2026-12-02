@@ -249,40 +249,55 @@ const warningReplacement=new NativeCallback(function(statement,session){
 },'void',['pointer','pointer']);
 callbacks.push(warningReplacement);Interceptor.replace(warningAddress,warningReplacement);
 // Choose the game's manual pending-response branch at this exact decision site.
+const siteDiploPending=base.add(0x18bfbb);
 Interceptor.attach(base.add(0x2f9680),{
   onEnter(args){
-    this.externalPending=!sessionlessPassthroughDepth.has(this.threadId)&&
-      this.returnAddress.equals(base.add(0x18bfbb))&&
+    if(!armed){this.externalPending=false;return;}
+    this.externalPending=this.returnAddress.equals(siteDiploPending)&&
+      !(sessionlessPassthroughDepth.size&&sessionlessPassthroughDepth.has(this.threadId))&&
       controlled(args[0].add(0xd8).readS32())&&knownStatement(this.context.rdi)&&!unilateralStatement(this.context.rdi);
   },
   onLeave(value){if(this.externalPending)value.replace(0);}
 });
-const manualHumanSites=new Set([0x18c04a,0x18c11b,0x181a3c,0x181a84,0x181ea5,0x181ee6,0x182585,0x1825c6,0x182a9c,0x182af0,0x18c9a0]);
+const manualHumanRvas=[0x18c04a,0x18c11b,0x181a3c,0x181a84,0x181ea5,0x181ee6,0x182585,0x1825c6,0x182a9c,0x182af0,0x18c9a0];
+const manualHumanSites=new Set(manualHumanRvas);
+const manualMin=base.add(Math.min(...manualHumanRvas)),manualMax=base.add(Math.max(...manualHumanRvas));
+const siteProposeA=base.add(0x18c04a),siteProposeB=base.add(0x18c11b);
 const humanAddress=base.add(0x2f9820),humanOriginal=new NativeFunction(humanAddress,'bool',['pointer']);
 const manualHumanReplacement=new NativeCallback(function(player){
-  if(sessionlessPassthroughDepth.has(this.threadId))return humanOriginal(player);
-  if((this.returnAddress.equals(base.add(0x18c04a))||this.returnAddress.equals(base.add(0x18c11b)))&&unilateralStatement(this.context.rdi))
+  if(!armed||player.isNull())return humanOriginal(player);
+  const id=player.add(0xd8).readS32();
+  if(!players.has(id))return humanOriginal(player);
+  const ret=this.returnAddress;
+  if(ret.compare(manualMin)<0||ret.compare(manualMax)>0)return humanOriginal(player);
+  if(sessionlessPassthroughDepth.size&&sessionlessPassthroughDepth.has(this.threadId))return humanOriginal(player);
+  if(!manualHumanSites.has(ret.sub(base).toUInt32()))return humanOriginal(player);
+  if(!controlled(id))return humanOriginal(player);
+  if((ret.equals(siteProposeA)||ret.equals(siteProposeB))&&unilateralStatement(this.context.rdi))
     return humanOriginal(player);
-  if(this.returnAddress.equals(base.add(0x18c11b))&&knownStatement(this.context.rdi)){
+  if(ret.equals(siteProposeB)&&knownStatement(this.context.rdi)){
     const s=statementData(this.context.rdi);
     if(controlled(s.initiator)&&s.from===s.initiator&&s.to===human)return humanOriginal(player);
   }
-  if(controlled(player.add(0xd8).readS32())&&manualHumanSites.has(this.returnAddress.sub(base).toUInt32()))return 1;
-  return humanOriginal(player);
+  return 1;
 },'bool',['pointer']);
 callbacks.push(manualHumanReplacement);Interceptor.replace(humanAddress,manualHumanReplacement);
 // The normal positive reply dispatch checks its respondent against local origin.
 // Substitute only that one synchronous check, never the view or global player ID.
+const siteReplyA=base.add(0x18c064),siteReplyB=base.add(0x18a4fa);
 const replyLocalAddress=base.add(0x63d180),replyLocalOriginal=new NativeFunction(replyLocalAddress,'int',['pointer']);
 const replyLocalReplacement=new NativeCallback(function(game){
-    if(requests.has(this.threadId)){stats.identity_reads++;return requests.get(this.threadId);}
-    if(this.returnAddress.equals(base.add(0x18c064))&&knownStatement(this.context.rdi)){
-      const id=this.context.rdi.add(0x14).readS32();
-      if(controlled(id)){stats.diplomacy.identity_reads++;return id;}
-    }
-    if(this.returnAddress.equals(base.add(0x18a4fa))&&knownStatement(this.context.rdi)){
-      const id=this.context.rdi.add(0x10).readS32();
-      if(controlled(id)){stats.diplomacy.identity_reads++;return id;}
+    if(requests.size&&requests.has(this.threadId)){stats.identity_reads++;return requests.get(this.threadId);}
+    if(armed){
+      const ret=this.returnAddress;
+      if(ret.equals(siteReplyA)&&knownStatement(this.context.rdi)){
+        const id=this.context.rdi.add(0x14).readS32();
+        if(controlled(id)){stats.diplomacy.identity_reads++;return id;}
+      }
+      if(ret.equals(siteReplyB)&&knownStatement(this.context.rdi)){
+        const id=this.context.rdi.add(0x10).readS32();
+        if(controlled(id)){stats.diplomacy.identity_reads++;return id;}
+      }
     }
     return replyLocalOriginal(game);
 },'int',['pointer']);

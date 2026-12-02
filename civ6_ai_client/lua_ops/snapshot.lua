@@ -65,8 +65,8 @@ local out={
 }
 -- Cache static GameInfo lookup tables once per GameCore Lua VM to avoid ~15,000 SQLite lookups per snapshot.
 local GI=CIVAI_SNAP_GI_CACHE
-if not GI or not GI.boostsReady then
-  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},boostsReady=true}
+if not GI or not GI.unlocksReady then
+  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true}
   for r in GameInfo.Terrains() do GI.terrains[r.Index]=r.TerrainType end
   for r in GameInfo.Features() do GI.features[r.Index]=r.FeatureType end
   for r in GameInfo.Technologies() do GI.techIdx[r.TechnologyType]=r.Index end
@@ -76,6 +76,15 @@ if not GI or not GI.boostsReady then
   for r in GameInfo.Districts() do GI.districts[r.Index]=r.DistrictType end
   for r in GameInfo.DistrictReplaces() do GI.districtBase[r.CivUniqueDistrictType]=r.ReplacesDistrictType end
   for r in GameInfo.Units() do GI.units[r.Index]=r.UnitType end
+  for u in GameInfo.Units() do
+    if u.PrereqTech then local t=GI.techUnlocks[u.PrereqTech]; if not t then t={}; GI.techUnlocks[u.PrereqTech]=t end; t[#t+1]=u.UnitType end
+  end
+  for b in GameInfo.Buildings() do
+    if b.PrereqTech then local t=GI.techUnlocks[b.PrereqTech]; if not t then t={}; GI.techUnlocks[b.PrereqTech]=t end; t[#t+1]=b.BuildingType end
+  end
+  for d in GameInfo.Districts() do
+    if d.PrereqTech then local t=GI.techUnlocks[d.PrereqTech]; if not t then t={}; GI.techUnlocks[d.PrereqTech]=t end; t[#t+1]=d.DistrictType end
+  end
   for b in GameInfo.Boosts() do
     local raw=b.TriggerDescription
     local txt=raw and (Locale and Locale.Lookup and Locale.Lookup(raw) or raw) or nil
@@ -96,6 +105,9 @@ if not GI or not GI.boostsReady then
   for pr in GameInfo.CivicPrereqs() do
     local t=GI.civicLeads[pr.PrereqCivic]; if not t then t={}; GI.civicLeads[pr.PrereqCivic]=t end
     t[#t+1]=pr.Civic
+    local req=GI.civicPrereqs[pr.Civic]; if not req then req={}; GI.civicPrereqs[pr.Civic]=req end
+    local preIdx=GI.civicIdx[pr.PrereqCivic]
+    if preIdx~=nil then req[#req+1]=preIdx end
   end
   for row in GameInfo.Improvement_ValidBuildUnits() do
     if row.UnitType=='UNIT_BUILDER' then
@@ -113,9 +125,9 @@ for r in GameInfo.Technologies()do
   if techs:HasTech(r.Index) then out.completed_techs[#out.completed_techs+1]=r.TechnologyType
   elseif techs:CanResearch(r.Index) then
     local unlocks=arr()
-    for u in GameInfo.Units()do if u.PrereqTech==r.TechnologyType then unlocks[#unlocks+1]=u.UnitType end end
-    for b in GameInfo.Buildings()do if b.PrereqTech==r.TechnologyType then unlocks[#unlocks+1]=b.BuildingType end end
-    for d in GameInfo.Districts()do if d.PrereqTech==r.TechnologyType then unlocks[#unlocks+1]=d.DistrictType end end
+    if GI.techUnlocks[r.TechnologyType] then
+      for _,x in ipairs(GI.techUnlocks[r.TechnologyType]) do unlocks[#unlocks+1]=x end
+    end
     local boosted=read('tech.boosted',function()return techs:HasBoostBeenTriggered(r.Index)end)
     local item={type=r.TechnologyType,cost=techs:GetResearchCost(r.Index),progress=techs:GetResearchProgress(r.Index),boosted=boosted,unlocks=unlocks}
     if not boosted and GI.techBoosts[r.TechnologyType] then item.boost_trigger=GI.techBoosts[r.TechnologyType] end
@@ -131,8 +143,10 @@ for r in GameInfo.Civics()do
   if culture:HasCivic(r.Index)then out.completed_civics[#out.completed_civics+1]=r.CivicType
   else
     local legal=true
-    for pre in GameInfo.CivicPrereqs()do
-      if pre.Civic==r.CivicType and not culture:HasCivic(GameInfo.Civics[pre.PrereqCivic].Index)then legal=false end
+    if GI.civicPrereqs[r.CivicType] then
+      for _,preIdx in ipairs(GI.civicPrereqs[r.CivicType]) do
+        if not culture:HasCivic(preIdx) then legal=false; break end
+      end
     end
     if legal then
       local boosted=read('civic.boosted',function()return culture:HasBoostBeenTriggered(r.Index)end)
@@ -353,3 +367,5 @@ for r in GameInfo.AiOperationDefs()do
     must_be_at_war=r.MustBeAtWar,operation_type=r.OperationType}
 end
 print('CIVAI_JSON|'..json(out))
+out=nil
+if collectgarbage then collectgarbage('collect') end

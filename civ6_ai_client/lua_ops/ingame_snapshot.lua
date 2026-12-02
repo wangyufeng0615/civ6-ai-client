@@ -619,3 +619,5 @@ for _,c in p:GetCities():Members()do
   out.cities[#out.cities+1]=item
 end
 print('CIVAI_JSON|'..CivAIEncode(out))
+out=nil
+if collectgarbage then collectgarbage('collect') end

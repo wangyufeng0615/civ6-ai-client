@@ -38,7 +38,8 @@ const isHuman=new NativeFunction(base.add(0x2f9820),'bool',['pointer']);
 const getCache=new NativeFunction(base.add(0xbf4d0),'pointer',[]);
 const getLocal=new NativeFunction(base.add(0x63d180),'int',['pointer']);
 const wake=new NativeFunction(base.add(0x4afb0),'void',['uint8']);
-function localPlayer(){return getLocal(base.add(0xb8aa68).readPointer());}
+const worldPtrAddr=base.add(0xb8aa68);
+function localPlayer(){return getLocal(worldPtrAddr.readPointer());}
 function owner(manager){return manager.add(0x90).readPointer().add(0xd8).readS32();}
 function invalidate(reason){
   if(!armed)return;
@@ -46,7 +47,7 @@ function invalidate(reason){
   send({event:'context_invalidated',reason});
 }
 function controlled(id){
-  if(armed&&!base.add(0xb8aa68).readPointer().equals(world))invalidate('Game instance replaced');
+  if(armed&&!worldPtrAddr.readPointer().equals(world))invalidate('Game instance replaced');
   return armed&&players.has(id);
 }
 // Invalidate before any old world or cache data is destroyed. A new save can
@@ -240,27 +241,38 @@ for(const item of [
   {kind:'set_government',entry:0xb3840,wrapper:[0x6adc50,0x6adcb2],component:true},
   {kind:'set_policies',entry:0xb39f0,wrapper:[0x6adde0,0x6ae340],component:true,operation:0},
   {kind:'player_operation',entry:0x591510,executableReturn:typeof civaiPlayerOperationReturn==='number'?civaiPlayerOperationReturn:0x1b8a4a}
-])Interceptor.attach(base.add(item.entry),{
-  onEnter(args){
-    const playerOperation=item.kind==='player_operation';
-    const id=playerOperation?args[1].toInt32():(item.component?args[0].readPointer().readS32():args[0].readU16());
-    const entity=(item.component||playerOperation)?id:args[0].add(4).readU32();
-    const operation=item.operation===undefined?args[playerOperation?2:1].toUInt32():item.operation;
-    const fromWrapper=playerOperation?this.returnAddress.equals(executable.base.add(item.executableReturn)):within(this.returnAddress,...item.wrapper);
-    if(!controlled(id)||!fromWrapper)return;
-    if(!grant||grant.player!==id||grant.kind!==item.kind||grant.entity!==entity||grant.operation!==operation){
-      send({event:'ungranted_request',player:id,kind:item.kind,entity,operation});return;
-    }
-    grant=null;
-    if(localPlayer()!==human)throw new Error('Local player changed; refusing request');
-    beginScope(id,this);stats.requests++;
-  },
-  onLeave(){endScope(this);}
-});
+]){
+  const playerOperation=item.kind==='player_operation';
+  const wrapStart=item.wrapper?base.add(item.wrapper[0]):null;
+  const wrapEnd=item.wrapper?base.add(item.wrapper[1]):null;
+  const execRet=playerOperation?executable.base.add(item.executableReturn):null;
+  Interceptor.attach(base.add(item.entry),{
+    onEnter(args){
+      if(!armed)return;
+      const id=playerOperation?args[1].toInt32():(item.component?args[0].readPointer().readS32():args[0].readU16());
+      if(!players.has(id))return;
+      const ret=this.returnAddress;
+      const fromWrapper=playerOperation?ret.equals(execRet):(ret.compare(wrapStart)>=0&&ret.compare(wrapEnd)<0);
+      if(!fromWrapper||!controlled(id))return;
+      const entity=(item.component||playerOperation)?id:args[0].add(4).readU32();
+      const operation=item.operation===undefined?args[playerOperation?2:1].toUInt32():item.operation;
+      if(!grant||grant.player!==id||grant.kind!==item.kind||grant.entity!==entity||grant.operation!==operation){
+        send({event:'ungranted_request',player:id,kind:item.kind,entity,operation});return;
+      }
+      grant=null;
+      if(localPlayer()!==human)throw new Error('Local player changed; refusing request');
+      beginScope(id,this);stats.requests++;
+    },
+    onLeave(){if(this.scoped)endScope(this);}
+  });
+}
 // Event requests need their origin to match their owner. Substitute this read
 // only inside the authorized synchronous request; never write the global ID.
-for(const rva of [0x696cc0,0x63d180])Interceptor.attach(base.add(rva),{
-  onLeave(value){if(requests.has(this.threadId)){value.replace(requests.get(this.threadId));stats.identity_reads++;}}
+// When diplomacy hooks are active, replyLocalReplacement replaces 0x63d180 directly
+// (avoiding stacking attach+replace on the same ultra-hot GetLocalPlayer address).
+const localReadRvas=(typeof civaiDiplomacyEnabled!=='undefined'&&civaiDiplomacyEnabled)?[0x696cc0]:[0x696cc0,0x63d180];
+for(const rva of localReadRvas)Interceptor.attach(base.add(rva),{
+  onLeave(value){if(requests.size&&requests.has(this.threadId)){value.replace(requests.get(this.threadId));stats.identity_reads++;}}
 });
 function status(){return {armed,human,local:invalidated?null:localPlayer(),invalidated,players:Object.fromEntries(players),grant,stats,coverage:{turn_ai_roots:true,completion_research_and_civic:true,completion_policy_selection:true,automatic_great_person_recruitment:holdGreatPersonAwards,automatic_religion_selection:holdReligionChoices,diplomatic_responses:'audit_only'},module:mod.name,base:String(base)};}
 rpc.exports={

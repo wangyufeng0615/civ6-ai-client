@@ -161,6 +161,7 @@ class NativeHooks:
             source += "const civaiHoldGreatPersonAwards=" + json.dumps(is_known_build) + ";\n"
             source += "const civaiTraceGreatPersonAward=" + json.dumps(os.environ.get("CIVAI_TRACE_GP") == "1") + ";\n"
             source += "const civaiHoldReligionChoices=" + json.dumps(is_known_build) + ";\n"
+            source += "const civaiDiplomacyEnabled=" + json.dumps(bool(self.diplomacy)) + ";\n"
             source += read_asset_text("hooks/native_control.js")
             if self.diplomacy:
                 source += "\n" + read_asset_text("hooks/native_diplomacy.js")

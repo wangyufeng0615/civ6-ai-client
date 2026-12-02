@@ -37,7 +37,9 @@ function dealGold(player){return Math.fround(getPlayer(player).add(0x780).readPo
 function dealBalances(a,b){return {a_gold:dealGold(a),b_gold:dealGold(b)};}
 function cancelDealTicket(proposal,reason){
   if(!stats.deals.cancellations.some(c=>c.ticket===proposal.ticket)){
-    stats.deals.cancellations.push({ticket:proposal.ticket,reason});tradeEvent('external_deal_cancelled',{proposal,reason});
+    stats.deals.cancellations.push({ticket:proposal.ticket,reason});
+    if(stats.deals.cancellations.length>64)stats.deals.cancellations.shift();
+    tradeEvent('external_deal_cancelled',{proposal,reason});
   }
 }
 function clearDealSession(id,reason){
@@ -76,7 +78,7 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
       const request={from,to,action,ticket:dealEpoch+':'+String(++dealSerial),session_id:session.isNull()?null:session.add(8).readS32(),turn:dealTurn(),received_ms:Date.now()};
       dealWaits.set(dealKey(from,to),request);stats.deals.requests.push(request);
       if(stats.deals.requests.length>32)stats.deals.requests.shift();
-      if(![3,4,5,7].includes(action))stats.deals.unsupported.push(request);
+      if(![3,4,5,7].includes(action)){stats.deals.unsupported.push(request);if(stats.deals.unsupported.length>64)stats.deals.unsupported.shift();}
       tradeEvent('external_deal_pending',{request});
       if(returning&&action===3&&returning.received){
         context.nativeDraftCounter={ticket:request.ticket,itemCount:nativeDealItemCount(deal)};
@@ -164,8 +166,13 @@ const evaluateDealReplacement=new NativeCallback(function(ai,action,deal,flag){
 Interceptor.replace(base.add(0x434ed0),evaluateDealReplacement);callbacks.push(evaluateDealReplacement);
 // IsAI is changed only at the normal Deal.Receive branch for a ticketed model
 // response. No actual player bit, cache flag, local player or general query changes.
+const siteDealExec=base.add(0x58b9e2);
 Interceptor.attach(base.add(0x2f9680),{
-  onEnter(){const c=dealReceiveContexts.get(this.threadId);this.executionOnly=this.returnAddress.equals(base.add(0x58b9e2))&&!!(c?.external_response||c?.human_quote_accept);},
+  onEnter(){
+    if(dealReceiveContexts.size===0){this.executionOnly=false;return;}
+    const c=dealReceiveContexts.get(this.threadId);
+    this.executionOnly=!!(c&&(c.external_response||c.human_quote_accept))&&this.returnAddress.equals(siteDealExec);
+  },
   onLeave(ret){if(this.executionOnly)ret.replace(0);}
 });
 const sendDealOriginal=new NativeFunction(base.add(0x58bfb0),'int',['int','int','int','int','pointer'],{traps:'all'});

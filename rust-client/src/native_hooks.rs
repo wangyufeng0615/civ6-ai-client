@@ -749,7 +749,7 @@ impl NativeHooks {
                 .unwrap_or(0x1B8A4A);
             let trace_gp = std::env::var("CIVAI_TRACE_GP").map(|v| v == "1").unwrap_or(false);
             let mut source = format!(
-                "'use strict';\nconst civaiPlayerOperationReturn={ret_rva};\nconst civaiHoldGreatPersonAwards={is_known};\nconst civaiTraceGreatPersonAward={trace_gp};\nconst civaiHoldReligionChoices={is_known};\n"
+                "'use strict';\nconst civaiPlayerOperationReturn={ret_rva};\nconst civaiHoldGreatPersonAwards={is_known};\nconst civaiTraceGreatPersonAward={trace_gp};\nconst civaiHoldReligionChoices={is_known};\nconst civaiDiplomacyEnabled={diplomacy};\n"
             );
             source.push_str(read_asset_text("hooks/native_control.js")?);
             if diplomacy {

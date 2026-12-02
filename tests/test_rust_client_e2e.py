@@ -67,7 +67,12 @@ class RustClientRealServerE2ETests(unittest.TestCase):
     def test_rust_client_talks_to_real_python_civ6_ai_server_end_to_end(self) -> None:
         if not SERVER_REPO.is_dir():
             self.skipTest("civ6-ai-server sibling repo not found")
-        priv_key_path = Path.home() / ".civ6-ai-release-keys" / "ed25519_private.pem"
+        priv_key_path = Path(
+            os.environ.get(
+                "CIV6_RELEASE_PRIV_KEY",
+                str(Path.home() / ".civ6-ai-release-keys" / "ed25519_private.pem"),
+            )
+        )
         if not priv_key_path.is_file():
             self.skipTest("Offline Ed25519 release key not available for real manifest signing")
 

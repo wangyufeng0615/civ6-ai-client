@@ -94,9 +94,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-required-version", default=__version__)
     ap.add_argument(
         "--release-notes",
-        default="初始测试版本（Rust 原生桌面端）：独立 WebView2 窗口与系统托盘、零黑框弹窗、原生静态编译防逆向、AES-256-GCM 内存资源库与 DPAPI 加密。",
+        default="初始测试版本（Rust 原生桌面端）：独立 WebView2 窗口与系统托盘、零黑框弹窗、原生静态编译与内存资源库、DPAPI 加密，并优化高频 Hook 与 Lua 内存回收。",
     )
-    ap.add_argument("--priv-key", default=str(Path.home() / ".civ6-ai-release-keys" / "ed25519_private.pem"))
+    ap.add_argument(
+        "--priv-key",
+        default=os.environ.get(
+            "CIV6_RELEASE_PRIV_KEY",
+            str(Path.home() / ".civ6-ai-release-keys" / "ed25519_private.pem"),
+        ),
+    )
     args = ap.parse_args(argv)
 
     cargo = _find_cargo()

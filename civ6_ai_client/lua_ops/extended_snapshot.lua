@@ -292,3 +292,5 @@ read('rebellious_city_choice',function()
  end
 end)
 print('CIVAI_JSON|'..CivAIEncode(out))
+out=nil
+if collectgarbage then collectgarbage('collect') end

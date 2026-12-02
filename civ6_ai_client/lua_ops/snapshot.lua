@@ -205,6 +205,32 @@ for _,bi in ipairs(GI.builderImps) do
 end
 local Y_FOOD,Y_PROD,Y_GOLD,Y_SCI,Y_CUL,Y_FAITH=YieldTypes.FOOD,YieldTypes.PRODUCTION,YieldTypes.GOLD,YieldTypes.SCIENCE,YieldTypes.CULTURE,YieldTypes.FAITH
 local hasCoastalFn=TerrainManager and TerrainManager.GetCoastalLowlandType
+local defDistByPlot={}
+for oid,other in pairs(Players) do
+  if other:IsAlive() and other.GetDistricts then
+    local dists=other:GetDistricts()
+    if dists then
+      for _,d in dists:Members() do
+        if d:IsComplete() then
+          local gm=d:GetMaxDamage(DefenseTypes.DISTRICT_GARRISON)
+          local om=d:GetMaxDamage(DefenseTypes.DISTRICT_OUTER)
+          if (gm and gm>0) or (om and om>0) then
+            local dp=Map.GetPlot(d:GetX(),d:GetY())
+            if dp and not dp:IsCity() then
+              defDistByPlot[dp:GetIndex()]={
+                owner=oid,id=d:GetID(),type=GI.districts[d:GetType()],
+                garrison_damage=d:GetDamage(DefenseTypes.DISTRICT_GARRISON),
+                garrison_max=gm or 0,
+                outer_damage=d:GetDamage(DefenseTypes.DISTRICT_OUTER),
+                outer_max=om or 0,
+              }
+            end
+          end
+        end
+      end
+    end
+  end
+end
 for i=0,Map.GetPlotCount()-1 do
   local plot=Map.GetPlotByIndex(i)
   local x,y=plot:GetX(),plot:GetY()
@@ -266,6 +292,8 @@ for i=0,Map.GetPlotCount()-1 do
       end end
       local c=Cities.GetCityInPlot(x,y)
       if c then local co=c:GetOwner(); tile.city={owner=co,id=c:GetID(),name=c:GetName(),population=c:GetPopulation(),is_capital=(capByOwner[co]==c:GetID()) or nil} end
+      local dd=defDistByPlot[i]
+      if dd then tile.defensible_district=dd end
     else
       -- Revealed cities remain visible on the map through fog of war (name, owner, population for loyalty/planning).
       local c=Cities.GetCityInPlot(x,y)

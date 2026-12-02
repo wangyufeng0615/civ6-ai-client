@@ -223,6 +223,8 @@ impl ClientRPCHandler {
         if let Err((_, ref msg)) = res {
             if msg.contains("FireTuner socket")
                 || msg.contains("FireTuner timed out")
+                || msg.contains("FireTuner response timed out")
+                || msg.contains("Lua command completion unknown")
                 || msg.contains("FireTuner send")
                 || msg.contains("FireTuner connect")
             {

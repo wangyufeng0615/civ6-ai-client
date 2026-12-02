@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_TUNER_HOST: &str = "127.0.0.2";
 pub const DEFAULT_TUNER_PORT: u16 = 4318;
-pub const DEFAULT_TUNER_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_TUNER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Abstract trait so `local_queries`, `local_executors`, and `rpc_guard` can be tested with mocks.
 pub trait TunerExec: Send {

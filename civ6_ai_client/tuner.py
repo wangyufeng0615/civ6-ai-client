@@ -122,7 +122,7 @@ class Tuner:
                 return
             wait = 0.0
 
-    def execute(self, code: str, context: str = "GameCore_Tuner", timeout: float = 15.0) -> list[str]:
+    def execute(self, code: str, context: str = "GameCore_Tuner", timeout: float = 30.0) -> list[str]:
         matches = [i for i, name in self.states.items() if name == context]
         if len(matches) != 1:
             raise RuntimeError(f"Expected one {context} context, found {matches}; states={self.states}")

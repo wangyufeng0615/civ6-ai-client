@@ -998,7 +998,6 @@
         </span>
         <span class="status-badge acct" id="badge-acct">未填邀请码</span>
         <button id="btn-theme" class="sm theme-btn" data-action="toggle-theme" type="button" title="切换浅色或深色主题" aria-label="切换浅色或深色主题"></button>
-        <button id="btn-portal" class="sm" data-action="open-portal" type="button" title="免密打开网页版完整战报（含历史对局）">网页战报 ↗</button>
         <button id="btn-update" class="sm" data-action="check-update" type="button">检查更新</button>
         <button id="btn-shutdown" class="sm ghost-danger" data-action="shutdown" type="button">安全退出</button>
       </div>
@@ -1457,17 +1456,6 @@
         syncSettingsVisibility();
         showToast('连接配置验证通过，已保存设置。');
         await refresh(true);
-      } catch (e) {
-        showErr(e.message);
-      }
-    }
-
-    async function handleOpenPortal(btn) {
-      try {
-        await withBusy(btn, '打开中...', async () => {
-          await postApi('/api/portal/open');
-        });
-        showToast('已在浏览器中免密打开网页战报中心。');
       } catch (e) {
         showErr(e.message);
       }
@@ -2411,8 +2399,6 @@
         const act = actionEl.dataset.action;
         if (act === 'toggle-theme') {
           setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
-        } else if (act === 'open-portal') {
-          handleOpenPortal(actionEl);
         } else if (act === 'check-update') {
           handleCheckUpdate(actionEl);
         } else if (act === 'apply-update') {

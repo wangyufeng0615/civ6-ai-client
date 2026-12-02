@@ -33,7 +33,6 @@ use crate::{APP_NAME_ZH, VERSION};
 enum UserEvent {
     TrayClick,
     MenuOpenWindow,
-    MenuOpenPortal,
     MenuStopSession,
     MenuQuit,
     Shutdown,
@@ -176,15 +175,12 @@ pub fn run_native_desktop(
     // Build native Windows System Tray icon + right-click context menu
     let menu = Menu::new();
     let item_show = MenuItem::new("打开控制台主窗口", true, None);
-    let item_portal = MenuItem::new("打开网页战报中心", true, None);
     let item_stop = MenuItem::new("停止当前 AI 托管", true, None);
     let item_quit = MenuItem::new("安全退出客户端", true, None);
     let id_show = item_show.id().clone();
-    let id_portal = item_portal.id().clone();
     let id_stop = item_stop.id().clone();
     let id_quit = item_quit.id().clone();
     let _ = menu.append(&item_show);
-    let _ = menu.append(&item_portal);
     let _ = menu.append(&item_stop);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
@@ -225,8 +221,6 @@ pub fn run_native_desktop(
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         if ev.id == id_show {
             let _ = proxy_menu.send_event(UserEvent::MenuOpenWindow);
-        } else if ev.id == id_portal {
-            let _ = proxy_menu.send_event(UserEvent::MenuOpenPortal);
         } else if ev.id == id_stop {
             let _ = proxy_menu.send_event(UserEvent::MenuStopSession);
         } else if ev.id == id_quit {
@@ -253,12 +247,6 @@ pub fn run_native_desktop(
                 window.set_visible(true);
                 window.set_minimized(false);
                 window.set_focus();
-            }
-            Event::UserEvent(UserEvent::MenuOpenPortal) => {
-                let c = Arc::clone(&ctrl);
-                thread::spawn(move || {
-                    let _ = c.open_portal();
-                });
             }
             Event::UserEvent(UserEvent::MenuStopSession) => {
                 let c = Arc::clone(&ctrl);

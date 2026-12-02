@@ -432,7 +432,7 @@ impl DesktopController {
             &json!({}),
             8,
         )
-        .map_err(|e| format!("换取战报中心免密登录票据失败：{e}"))?;
+        .map_err(|e| format!("换取免密登录票据失败：{e}"))?;
 
         let login_url = res.get("login_url").and_then(|v| v.as_str()).unwrap_or("");
         if !login_url.starts_with("/auth/ticket?t=")

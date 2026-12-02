@@ -300,7 +300,7 @@ class DesktopController:
                     msg = str(json.loads(raw).get("error") or raw)
                 except Exception:
                     pass
-                raise RuntimeError(f"换取战报中心免密登录票据失败（HTTP {exc.code}）：{msg}") from exc
+                raise RuntimeError(f"换取免密登录票据失败（HTTP {exc.code}）：{msg}") from exc
             login_url = str(res.get("login_url") or "")
             if not login_url.startswith("/auth/ticket?t=") or any(ord(ch) < 32 or ch.isspace() for ch in login_url):
                 raise RuntimeError("服务端未返回有效登录地址")

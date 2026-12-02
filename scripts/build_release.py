@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-required-version", default=__version__)
     ap.add_argument(
         "--release-notes",
-        default="初始测试版本（Rust 原生桌面端）：独立 WebView2 窗口与系统托盘、零黑框弹窗、原生静态编译与内存资源库、DPAPI 加密，并优化高频 Hook 与 Lua 内存回收。",
+        default="初始测试版本（Rust 原生桌面端）：独立 WebView2 窗口与系统托盘、零黑框弹窗、原生静态编译与内存资源库、DPAPI 加密，并优化弱网通信压缩、高频请求合并与内存回收。",
     )
     ap.add_argument(
         "--priv-key",
@@ -125,7 +125,15 @@ def main(argv: list[str] | None = None) -> int:
     release_dir.mkdir(parents=True, exist_ok=True)
 
     built_exe = dist_dir / f"{APP_NAME_ZH}.exe"
-    shutil.copy2(rust_exe, built_exe)
+    built_exe_updated = True
+    try:
+        shutil.copy2(rust_exe, built_exe)
+    except PermissionError:
+        built_exe_updated = False
+        print(
+            f"[warn] {built_exe} is currently running/locked; skipped overwriting local copy (release artifact still written).",
+            flush=True,
+        )
 
     ascii_name = f"h2o-civ6-ai-client-v{args.version}.exe"
     release_exe = release_dir / ascii_name
@@ -155,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(
             {
                 "built_exe": str(built_exe),
+                "built_exe_updated": built_exe_updated,
                 "release_exe": str(release_exe),
                 "manifest_json": str(mf_path),
                 "size": len(raw_bytes),

@@ -75,6 +75,35 @@ class RPCGuardError(PermissionError):
     """Raised whenever a remote RPC violates thin-client security policy."""
 
 
+def _collect_native_bundle(hooks: Any) -> dict[str, Any]:
+    return {
+        "status": hooks.status(),
+        "pending_congress": hooks.pending_congress(),
+        "pending_diplomacy": hooks.pending_diplomacy(),
+        "pending_deals": hooks.pending_deals(),
+        "offered_deal_quotes": hooks.offered_deal_quotes(),
+    }
+
+
+def _attach_snapshot_bundles(snap: Any, t: Any, hooks: Any) -> Any:
+    if not isinstance(snap, dict):
+        return snap
+    if hooks is not None:
+        snap["_native_bundle"] = _collect_native_bundle(hooks)
+    gid = snap.get("game_id")
+    human = snap.get("human_player_id")
+    if isinstance(gid, str) and gid and type(human) is int:
+        mb: dict[str, Any] = {}
+        for key in ("CIVAI_DEAL_JOURNAL_V1", "CIVAI_DIPLOMACY_V1"):
+            try:
+                mb[key] = local_queries.memory_get(t, gid, human, key)
+            except Exception:
+                pass
+        if mb:
+            snap["_memory_bundle"] = mb
+    return snap
+
+
 class ClientRPCHandler:
     """Routes strictly allowlisted structured RPCs to local Civ 6 plumbing."""
 
@@ -181,7 +210,11 @@ class ClientRPCHandler:
         t = self._get_tuner()
 
         if name == "game.context":
-            return self._assert_single_player_and_nonhuman()
+            ctx = self._assert_single_player_and_nonhuman()
+            if args.get("include_native") is True and self.hooks is not None:
+                ctx = dict(ctx)
+                ctx["_native_bundle"] = _collect_native_bundle(self.hooks)
+            return ctx
 
         if name == "game.mark_session":
             ctx = self._assert_single_player_and_nonhuman()
@@ -249,7 +282,8 @@ class ClientRPCHandler:
         if name == "snapshot.observe":
             player = int(args["player"])
             self._assert_single_player_and_nonhuman(player)
-            return local_queries.snapshot_observe(t, self.hooks, player, for_interrupt=bool(args.get("for_interrupt")))
+            snap = local_queries.snapshot_observe(t, self.hooks, player, for_interrupt=bool(args.get("for_interrupt")))
+            return _attach_snapshot_bundles(snap, t, self.hooks)
 
         if name == "snapshot.query":
             qname = str(args.get("query") or "")
@@ -289,7 +323,8 @@ class ClientRPCHandler:
                 raise RuntimeError("Native hooks must be armed before executing actions")
             meta = dict(args["state_meta"])
             self._assert_single_player_and_nonhuman(int(meta["player_id"]))
-            return local_executors.dispatch_single_action(
+            want_full = bool(args.get("want_full_snapshot", True))
+            res = local_executors.dispatch_single_action(
                 t,
                 self.hooks,
                 args["action"],
@@ -297,15 +332,23 @@ class ClientRPCHandler:
                 meta,
                 watch_gp_works=bool(args.get("watch_gp_works")),
                 settle_polls=int(args.get("settle_polls", 0)),
-                want_full_snapshot=bool(args.get("want_full_snapshot", True)),
+                want_full_snapshot=want_full,
             )
+            if want_full and isinstance(res, dict):
+                snaps = res.get("snapshots")
+                if isinstance(snaps, list) and snaps:
+                    _attach_snapshot_bundles(snaps[-1], t, self.hooks)
+            return res
 
         if name == "action.execute_wave":
             if self.hooks is None:
                 raise RuntimeError("Native hooks must be armed before executing wave")
             meta = dict(args["state_meta"])
             self._assert_single_player_and_nonhuman(int(meta["player_id"]))
-            return local_executors.dispatch_wave_batch(t, self.hooks, list(args["items"]), meta)
+            res = local_executors.dispatch_wave_batch(t, self.hooks, list(args["items"]), meta)
+            if isinstance(res, dict) and isinstance(res.get("final_snapshot"), dict):
+                _attach_snapshot_bundles(res["final_snapshot"], t, self.hooks)
+            return res
 
         if name == "diplo.execute":
             if self.hooks is None:

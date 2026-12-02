@@ -6,9 +6,12 @@
 //! - Clean intentional shutdown (no false fatal error on user stop).
 //! - Loud `ServerFatalError` on `kind == "fatal_error"` or abnormal close codes (e.g. 1011).
 
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use native_tls::TlsConnector;
 use serde_json::{json, Value};
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +23,10 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 use url::Url;
+
+const WS_GZIP_THRESHOLD: usize = 2048;
+const MAX_WS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const WS_COMPRESS_HEADER: &str = "X-CivAI-WS-Compress";
 
 use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, SOCKET};
 
@@ -103,6 +110,7 @@ impl WebSocketCloseHandle {
 pub struct WebSocketClient {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     close_handle: Arc<WebSocketCloseHandle>,
+    supports_gzip: bool,
 }
 
 impl WebSocketClient {
@@ -169,8 +177,12 @@ impl WebSocketClient {
         let mut req = url_str
             .into_client_request()
             .map_err(|e| WsError::Transport(format!("Build WS request failed: {e}")))?;
+        let mut has_compress_hdr = false;
         for (k, v) in headers {
             if !v.is_empty() {
+                if k.eq_ignore_ascii_case(WS_COMPRESS_HEADER) {
+                    has_compress_hdr = true;
+                }
                 let name = HeaderName::from_bytes(k.as_bytes())
                     .map_err(|e| WsError::Transport(format!("Invalid header {k}: {e}")))?;
                 let val = HeaderValue::from_str(v)
@@ -178,23 +190,35 @@ impl WebSocketClient {
                 req.headers_mut().insert(name, val);
             }
         }
+        if !has_compress_hdr {
+            req.headers_mut().insert(
+                HeaderName::from_static("x-civai-ws-compress"),
+                HeaderValue::from_static("gzip"),
+            );
+        }
 
         let mut cfg = WebSocketConfig::default();
         cfg.max_message_size = Some(64 * 1024 * 1024);
         cfg.max_frame_size = Some(64 * 1024 * 1024);
 
-        let (mut ws, _resp) = client_with_config(req, stream, Some(cfg))
+        let (mut ws, resp) = client_with_config(req, stream, Some(cfg))
             .map_err(|e| WsError::Transport(format!("WebSocket upgrade failed: {e}")))?;
+        let supports_gzip = resp
+            .headers()
+            .get("x-civai-ws-compress")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(',').any(|p| p.trim().eq_ignore_ascii_case("gzip")))
+            .unwrap_or(false);
 
         // Clear handshake timeout so idle human turns never time out on client read
         match ws.get_mut() {
             MaybeTlsStream::Plain(s) => {
                 let _ = s.set_read_timeout(None);
-                let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+                let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
             }
             MaybeTlsStream::NativeTls(tls) => {
                 let _ = tls.get_ref().set_read_timeout(None);
-                let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(30)));
+                let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(45)));
             }
             _ => {}
         }
@@ -205,6 +229,7 @@ impl WebSocketClient {
                 closed: Arc::new(AtomicBool::new(false)),
                 raw_tcp: Mutex::new(tcp_for_close),
             }),
+            supports_gzip,
         })
     }
 
@@ -212,9 +237,26 @@ impl WebSocketClient {
         Arc::clone(&self.close_handle)
     }
 
+    pub fn supports_gzip(&self) -> bool {
+        self.supports_gzip
+    }
+
     pub fn send_json(&mut self, obj: &Value) -> Result<(), WsError> {
         let text = serde_json::to_string(obj)
             .map_err(|e| WsError::Transport(format!("JSON encode failed: {e}")))?;
+        if self.supports_gzip && text.len() >= WS_GZIP_THRESHOLD {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            if enc.write_all(text.as_bytes()).is_ok() {
+                if let Ok(comp) = enc.finish() {
+                    if comp.len() < text.len() {
+                        return self
+                            .ws
+                            .send(Message::Binary(comp))
+                            .map_err(|e| WsError::Transport(format!("WS send failed: {e}")));
+                    }
+                }
+            }
+        }
         self.ws
             .send(Message::Text(text))
             .map_err(|e| WsError::Transport(format!("WS send failed: {e}")))
@@ -228,6 +270,23 @@ impl WebSocketClient {
             match self.ws.read() {
                 Ok(Message::Text(txt)) => return Ok(Some(txt)),
                 Ok(Message::Binary(bin)) => {
+                    if bin.len() >= 2 && bin[0] == 0x1f && bin[1] == 0x8b {
+                        let mut decoder =
+                            GzDecoder::new(&bin[..]).take((MAX_WS_DECOMPRESSED_BYTES + 1) as u64);
+                        let mut out = Vec::new();
+                        decoder
+                            .read_to_end(&mut out)
+                            .map_err(|e| WsError::Transport(format!("Invalid gzip WS frame: {e}")))?;
+                        if out.len() > MAX_WS_DECOMPRESSED_BYTES {
+                            return Err(WsError::Transport(
+                                "Oversized decompressed WebSocket message".to_string(),
+                            ));
+                        }
+                        let s = String::from_utf8(out).map_err(|e| {
+                            WsError::Transport(format!("Invalid UTF-8 gzip frame: {e}"))
+                        })?;
+                        return Ok(Some(s));
+                    }
                     let s = String::from_utf8(bin)
                         .map_err(|e| WsError::Transport(format!("Invalid UTF-8 binary frame: {e}")))?;
                     return Ok(Some(s));
@@ -395,6 +454,83 @@ mod tests {
             Err(WsError::Fatal(msg)) => assert!(msg.contains("1011"), "unexpected msg: {msg}"),
             other => panic!("Expected Fatal(1011), got {other:?}"),
         }
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn ws_gzip_negotiated_roundtrip_over_binary_frames() {
+        use tungstenite::accept_hdr;
+        use tungstenite::handshake::server::{Request, Response};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let big = "civ6-snapshot-chunk-".repeat(8_000);
+        let big_srv = big.clone();
+
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut saw_hdr = false;
+            let mut ws = accept_hdr(sock, |req: &Request, mut resp: Response| {
+                if let Some(v) = req.headers().get("x-civai-ws-compress") {
+                    if v.to_str().unwrap_or("").eq_ignore_ascii_case("gzip") {
+                        saw_hdr = true;
+                        resp.headers_mut().insert(
+                            HeaderName::from_static("x-civai-ws-compress"),
+                            HeaderValue::from_static("gzip"),
+                        );
+                    }
+                }
+                Ok(resp)
+            })
+            .unwrap();
+            assert!(saw_hdr, "client must advertise X-CivAI-WS-Compress: gzip");
+
+            // Send server->client gzipped Binary RPC request
+            let req_text = json!({
+                "kind": "rpc_request",
+                "id": "gz1",
+                "method": "echo",
+                "params": {"blob": big_srv}
+            })
+            .to_string();
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(req_text.as_bytes()).unwrap();
+            let comp = enc.finish().unwrap();
+            assert!(comp.len() < req_text.len() / 10);
+            ws.send(Message::Binary(comp)).unwrap();
+
+            // Verify client->server large response arrived gzip-compressed as Binary frame
+            let msg = ws.read().unwrap();
+            let bin = match msg {
+                Message::Binary(b) => b,
+                other => panic!("Expected gzip Binary reply, got {other:?}"),
+            };
+            assert!(bin.len() >= 2 && bin[0] == 0x1f && bin[1] == 0x8b);
+            assert!(bin.len() < big_srv.len() / 10);
+            let mut dec = GzDecoder::new(&bin[..]);
+            let mut decoded = String::new();
+            dec.read_to_string(&mut decoded).unwrap();
+            let v: Value = serde_json::from_str(&decoded).unwrap();
+            assert_eq!(v["ok"], Value::Bool(true));
+            assert_eq!(v["result"]["echo"].as_str().unwrap().len(), big_srv.len());
+
+            ws.close(None).unwrap();
+            let _ = ws.read();
+        });
+
+        let mut client = WebSocketClient::connect(
+            &format!("ws://127.0.0.1:{port}/v1/session"),
+            &[("Authorization".into(), "Bearer test_gz".into())],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(client.supports_gzip());
+
+        let res = client.run_rpc_loop(
+            |_method, params| Ok(json!({"echo": params["blob"]})),
+            |_ev| {},
+        );
+        assert!(res.is_ok(), "unexpected error: {res:?}");
         srv.join().unwrap();
     }
 }

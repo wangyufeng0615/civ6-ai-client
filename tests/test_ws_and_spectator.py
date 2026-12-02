@@ -169,3 +169,15 @@ class WebSocketAndLocatorTests(TestCase):
         finally:
             a.close()
             b.close()
+
+    def test_ws_gzip_decode_and_zip_bomb_guard(self):
+        import gzip
+        from unittest import mock
+        from civ6_ai_client import ws_transport as wt
+
+        payload = json.dumps({"hello": "world" * 1000}).encode("utf-8")
+        comp = gzip.compress(payload, compresslevel=1)
+        self.assertEqual(wt._decode_ws_payload(wt.OP_BIN, comp), payload.decode("utf-8"))
+        with mock.patch.object(wt, "MAX_WS_DECOMPRESSED_BYTES", 512):
+            with self.assertRaisesRegex(wt.WebSocketError, "Oversized"):
+                wt._decode_ws_payload(wt.OP_BIN, comp)

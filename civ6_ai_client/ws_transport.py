@@ -6,6 +6,7 @@ auth/BYOK headers kept strictly in memory and never logged to disk.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -14,10 +15,14 @@ import ssl
 import struct
 import threading
 import urllib.parse
+import zlib
 from typing import Any, Callable
 
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_GZIP_THRESHOLD = 2048
+MAX_WS_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+WS_COMPRESS_HEADER = "X-CivAI-WS-Compress"
 OP_CONT = 0x0
 OP_TEXT = 0x1
 OP_BIN = 0x2
@@ -44,6 +49,31 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
+def _xor_mask(payload: bytes, mask_key: bytes) -> bytes:
+    n = len(payload)
+    if not n:
+        return b""
+    rep = (mask_key * ((n + 3) // 4))[:n]
+    return (int.from_bytes(payload, "little") ^ int.from_bytes(rep, "little")).to_bytes(n, "little")
+
+
+def _decode_ws_payload(opcode: int, raw: bytes) -> str:
+    if opcode == OP_BIN and len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = decomp.decompress(raw, MAX_WS_DECOMPRESSED_BYTES + 1)
+        if len(out) > MAX_WS_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+            raise WebSocketError(
+                f"Oversized decompressed WebSocket message (>{MAX_WS_DECOMPRESSED_BYTES} bytes)"
+            )
+        tail = decomp.flush()
+        if len(out) + len(tail) > MAX_WS_DECOMPRESSED_BYTES or not decomp.eof:
+            raise WebSocketError(
+                f"Oversized or truncated gzip WebSocket message (>{MAX_WS_DECOMPRESSED_BYTES} bytes)"
+            )
+        raw = out + tail
+    return raw.decode("utf-8")
+
+
 def encode_client_frame(opcode: int, payload: bytes) -> bytes:
     fin_op = 0x80 | (opcode & 0x0F)
     mask_key = os.urandom(4)
@@ -58,7 +88,7 @@ def encode_client_frame(opcode: int, payload: bytes) -> bytes:
         header.append(0x80 | 127)
         header.extend(struct.pack("!Q", length))
     header.extend(mask_key)
-    masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    masked = _xor_mask(payload, mask_key)
     return bytes(header) + masked
 
 
@@ -77,11 +107,15 @@ def read_server_frame(sock: socket.socket) -> tuple[int, bytes, bool]:
     mask_key = _recv_exact(sock, 4) if masked else b""
     payload = _recv_exact(sock, length) if length else b""
     if masked:
-        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        payload = _xor_mask(payload, mask_key)
     return opcode, payload, fin
 
 
 def _enable_tcp_keepalive(sock: socket.socket) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError:
@@ -118,6 +152,7 @@ class WebSocketClient:
         self._sock: socket.socket | None = None
         self._send_lock = threading.Lock()
         self._closed = threading.Event()
+        self.supports_gzip = False
         self._connect()
 
     def _connect(self) -> None:
@@ -156,6 +191,9 @@ class WebSocketClient:
                 f"Sec-WebSocket-Key: {key}",
                 "Sec-WebSocket-Version: 13",
             ]
+            has_compress_hdr = any(k.lower() == WS_COMPRESS_HEADER.lower() for k in self.headers)
+            if not has_compress_hdr:
+                req_lines.append(f"{WS_COMPRESS_HEADER}: gzip")
             for k, v in self.headers.items():
                 if v is not None and str(v):
                     req_lines.append(f"{k}: {v}")
@@ -192,6 +230,11 @@ class WebSocketClient:
                     resp_headers[hk.strip().lower()] = hv.strip()
             if resp_headers.get("sec-websocket-accept") != expected_accept:
                 raise WebSocketError("Invalid Sec-WebSocket-Accept header")
+            self.supports_gzip = any(
+                tok.strip().lower() == "gzip"
+                for tok in resp_headers.get(WS_COMPRESS_HEADER.lower(), "").split(",")
+                if tok.strip()
+            )
 
             sock.settimeout(None)
             self._sock = sock
@@ -206,7 +249,13 @@ class WebSocketClient:
         self._send_raw(OP_TEXT, text.encode("utf-8"))
 
     def send_json(self, obj: Any) -> None:
-        self.send_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if self.supports_gzip and len(raw) >= WS_GZIP_THRESHOLD:
+            comp = gzip.compress(raw, compresslevel=1)
+            if len(comp) < len(raw):
+                self._send_raw(OP_BIN, comp)
+                return
+        self._send_raw(OP_TEXT, raw)
 
     def _send_raw(self, opcode: int, payload: bytes) -> None:
         sock = self._sock
@@ -222,6 +271,7 @@ class WebSocketClient:
             return None
         chunks: list[bytes] = []
         expecting_cont = False
+        first_opcode = OP_TEXT
         while True:
             opcode, payload, fin = read_server_frame(sock)
             if opcode == OP_PING:
@@ -240,14 +290,15 @@ class WebSocketClient:
                     raise ServerFatalError(f"Server closed connection with error code {close_code}")
                 return None
             if opcode in (OP_TEXT, OP_BIN):
+                first_opcode = opcode
                 chunks = [payload]
                 expecting_cont = not fin
                 if fin:
-                    return payload.decode("utf-8")
+                    return _decode_ws_payload(first_opcode, payload)
             elif opcode == OP_CONT and expecting_cont:
                 chunks.append(payload)
                 if fin:
-                    return b"".join(chunks).decode("utf-8")
+                    return _decode_ws_payload(first_opcode, b"".join(chunks))
             else:
                 raise WebSocketError(f"Unexpected WebSocket opcode {opcode}")
 

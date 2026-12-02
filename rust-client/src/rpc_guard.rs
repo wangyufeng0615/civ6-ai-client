@@ -98,6 +98,67 @@ fn classify_err(msg: String) -> (String, String) {
     }
 }
 
+fn collect_native_bundle(hooks: &mut dyn NativeHooksApi) -> Result<Value, String> {
+    let status = hooks.status()?;
+    let pending_congress = hooks.pending_congress()?;
+    let pending_diplomacy = hooks.pending_diplomacy()?;
+    let pending_deals = hooks.pending_deals()?;
+    let offered_deal_quotes = hooks.offered_deal_quotes()?;
+    Ok(json!({
+        "status": status,
+        "pending_congress": pending_congress,
+        "pending_diplomacy": pending_diplomacy,
+        "pending_deals": pending_deals,
+        "offered_deal_quotes": offered_deal_quotes,
+    }))
+}
+
+fn collect_journal_memory_bundle(
+    t: &mut dyn TunerExec,
+    game_id: &str,
+    human: i64,
+) -> Option<Value> {
+    if game_id.is_empty() {
+        return None;
+    }
+    let mut m = Map::new();
+    for key in ["CIVAI_DEAL_JOURNAL_V1", "CIVAI_DIPLOMACY_V1"] {
+        if let Ok(v) = local_queries::memory_get(t, game_id, human, key) {
+            m.insert(key.into(), v);
+        }
+    }
+    if m.is_empty() {
+        None
+    } else {
+        Some(Value::Object(m))
+    }
+}
+
+fn attach_snapshot_bundles(
+    snap: &mut Value,
+    t: &mut dyn TunerExec,
+    hooks: Option<&mut dyn NativeHooksApi>,
+) -> Result<(), String> {
+    let Some(obj) = snap.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(h) = hooks {
+        let nb = collect_native_bundle(h)?;
+        obj.insert("_native_bundle".into(), nb);
+    }
+    let gid = obj
+        .get("game_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if let Some(human) = obj.get("human_player_id").and_then(|v| v.as_i64()) {
+        if let Some(mb) = collect_journal_memory_bundle(t, &gid, human) {
+            obj.insert("_memory_bundle".into(), mb);
+        }
+    }
+    Ok(())
+}
+
 struct RpcInner {
     hooks: Option<Box<dyn NativeHooksApi>>,
     tuner: Option<Box<dyn TunerExec>>,
@@ -282,7 +343,18 @@ impl ClientRPCHandler {
         }
 
         match name {
-            "game.context" => self.assert_single_player_and_nonhuman(st, None),
+            "game.context" => {
+                let mut ctx = self.assert_single_player_and_nonhuman(st, None)?;
+                if args.get("include_native").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(ref mut h) = st.hooks {
+                        let nb = collect_native_bundle(h.as_mut()).map_err(rt_err)?;
+                        if let Some(obj) = ctx.as_object_mut() {
+                            obj.insert("_native_bundle".into(), nb);
+                        }
+                    }
+                }
+                Ok(ctx)
+            }
 
             "game.mark_session" => {
                 let ctx = self.assert_single_player_and_nonhuman(st, None)?;
@@ -437,11 +509,19 @@ impl ClientRPCHandler {
                 }
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
-                let h = match hooks {
+                let mut snap = {
+                    let h = match hooks {
+                        Some(b) => Some(&mut **b),
+                        None => None,
+                    };
+                    local_queries::snapshot_observe(t, h, player, for_int).map_err(classify_err)?
+                };
+                let h2: Option<&mut dyn NativeHooksApi> = match hooks {
                     Some(b) => Some(&mut **b),
                     None => None,
                 };
-                local_queries::snapshot_observe(t, h, player, for_int).map_err(classify_err)
+                attach_snapshot_bundles(&mut snap, t, h2).map_err(rt_err)?;
+                Ok(snap)
             }
 
             "snapshot.query" => {
@@ -553,10 +633,20 @@ impl ClientRPCHandler {
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 let h = hooks.as_mut().unwrap().as_mut();
-                local_executors::dispatch_single_action(
+                let mut res = local_executors::dispatch_single_action(
                     t, h, action, action_id, meta, watch_gp, settle_polls, want_full,
                 )
-                .map_err(classify_err)
+                .map_err(classify_err)?;
+                if want_full {
+                    if let Some(last) = res
+                        .get_mut("snapshots")
+                        .and_then(|v| v.as_array_mut())
+                        .and_then(|arr| arr.last_mut())
+                    {
+                        attach_snapshot_bundles(last, t, Some(h)).map_err(rt_err)?;
+                    }
+                }
+                Ok(res)
             }
 
             "action.execute_wave" => {
@@ -578,7 +668,14 @@ impl ClientRPCHandler {
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 let h = hooks.as_mut().unwrap().as_mut();
-                local_executors::dispatch_wave_batch(t, h, items, meta).map_err(classify_err)
+                let mut res =
+                    local_executors::dispatch_wave_batch(t, h, items, meta).map_err(classify_err)?;
+                if let Some(final_snap) = res.get_mut("final_snapshot") {
+                    if final_snap.is_object() {
+                        attach_snapshot_bundles(final_snap, t, Some(h)).map_err(rt_err)?;
+                    }
+                }
+                Ok(res)
             }
 
             "diplo.execute" => {
@@ -770,7 +867,20 @@ mod tests {
             .1
             .contains("human player 0"));
         // Populate cached human player via game.context then test native.op release targeting human
-        let _ = guard.handle("game.context", &json!({})).unwrap();
+        let ctx_plain = guard.handle("game.context", &json!({})).unwrap();
+        assert!(ctx_plain.get("_native_bundle").is_none());
+        let ctx_bundled = guard
+            .handle("game.context", &json!({"include_native": true}))
+            .unwrap();
+        let nb = ctx_bundled
+            .get("_native_bundle")
+            .and_then(|v| v.as_object())
+            .expect("include_native=true must attach _native_bundle");
+        assert!(nb.contains_key("status"));
+        assert!(nb.contains_key("pending_congress"));
+        assert!(nb.contains_key("pending_diplomacy"));
+        assert!(nb.contains_key("pending_deals"));
+        assert!(nb.contains_key("offered_deal_quotes"));
         assert!(guard.handle("native.op", &json!({"op": "release", "player": 0, "generation": 1})).unwrap_err().1.contains("human"));
 
         // test.human_op disabled by default, requires CivAI_ prefix when enabled

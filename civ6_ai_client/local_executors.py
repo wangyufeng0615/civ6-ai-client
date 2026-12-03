@@ -785,7 +785,13 @@ def execute_diplo_or_congress(t: Tuner, hooks, subop: str, params: dict[str, Any
         finally:
             hooks.clear_grant()
         session = int(next(x.split("|", 1)[1] for x in output if x.startswith("CIVAI_SESSION|")))
-        return {"session": session, "output": output + hooks.pump_diplomacy(t, actor, session)}
+        pump_out = hooks.pump_diplomacy(t, actor, session)
+        if native_peer:
+            t.execute(
+                f'if DiplomacyManager.IsSessionIDOpen({session}) then pcall(DiplomacyManager.CloseSession,{session}) end',
+                context="InGame",
+            )
+        return {"session": session, "output": output + pump_out}
 
     if subop == "diplomacy_add_response":
         actor = integer(params["actor"], "actor")
@@ -1070,7 +1076,7 @@ print("TEST_HUMAN_BALLOT_SUBMITTED")""",
         else:
             t.execute(
                 guard
-                + f'if DiplomacyManager.IsSessionIDOpen({sid}) then pcall(DiplomacyManager.AddResponse,{sid},{human},"POSITIVE"); pcall(DiplomacyManager.AddResponse,{sid},{human},"NEGATIVE"); pcall(DiplomacyManager.CloseSession,{sid}) end; if type(ExitConversationMode)=="function" then pcall(ExitConversationMode,true) end; if type(Close)=="function" and (not ContextPtr:IsHidden()) then pcall(Close) end',
+                + f'if DiplomacyManager.IsSessionIDOpen({sid}) then pcall(DiplomacyManager.AddResponse,{sid},{human},"NEGATIVE"); pcall(DiplomacyManager.CloseSession,{sid}) end; if type(ExitConversationMode)=="function" then pcall(ExitConversationMode,true) end; if type(OnClose)=="function" and (not ContextPtr:IsHidden()) then pcall(OnClose) end; if type(Close)=="function" and (not ContextPtr:IsHidden()) then pcall(Close) end',
                 context="DiplomacyActionView",
             )
         return {"ok": True}
@@ -1094,6 +1100,7 @@ print("TEST_HUMAN_BALLOT_SUBMITTED")""",
             "RockBandPopup",
             "GreatWorkShowcase",
             "GlobalResourcePopup",
+            "DiplomacyActionView",
         }:
             raise ValueError("Unsupported popup context")
         lines = t.execute(guard + 'if type(OnClose)=="function" then OnClose() elseif type(Close)=="function" then Close() else UIManager:DequeuePopup(ContextPtr) end', context=ctx)

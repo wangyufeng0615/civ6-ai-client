@@ -376,6 +376,7 @@ HUMAN_MODAL_POPUP_CONTEXTS = (
     "RockBandPopup",
     "GreatWorkShowcase",
     "GlobalResourcePopup",
+    "DiplomacyActionView",
 )
 
 HUMAN_SIDE_POPUP_LUA = r"""local queued = UIManager:IsInPopupQueue(ContextPtr)

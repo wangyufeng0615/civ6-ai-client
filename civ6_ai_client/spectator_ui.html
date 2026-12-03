@@ -373,8 +373,8 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px 18px;
-      margin-bottom: 14px;
+      padding: 14px 16px;
+      margin-bottom: 10px;
       box-shadow: var(--shadow-sm);
       transition: background-color .18s ease, border-color .18s ease;
     }
@@ -453,76 +453,84 @@
     .pill.gray   { background: var(--gray-soft); color: var(--gray-text); border-color: var(--gray-border); }
     .pill-wrap { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 
-    /* Settings Form */
-    .grid-cfg {
-      display: grid;
-      grid-template-columns: minmax(210px, 1.35fr) minmax(200px, 1.2fr) minmax(170px, 1fr) auto;
-      gap: 12px;
-      align-items: end;
-      margin-top: 14px;
-      padding-top: 14px;
+    /* Settings Form (compact single-row token bar + collapsible advanced) */
+    .cfg-main-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      padding-top: 10px;
       border-top: 1px solid var(--border);
+      flex-wrap: wrap;
     }
-    .grid-cfg[hidden] { display: none; }
-    @media (max-width: 860px) {
-      .grid-cfg { grid-template-columns: 1fr 1fr; }
+    .cfg-main-row[hidden] { display: none; }
+    .cfg-main-row input[type="password"] { flex: 1 1 260px; min-width: 180px; }
+    .adv-cfg {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 10px;
+      width: 100%;
+      margin-top: 6px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
     }
-    @media (max-width: 560px) {
-      .grid-cfg { grid-template-columns: 1fr; }
+    .adv-cfg[hidden] { display: none; }
+    @media (max-width: 640px) {
+      .adv-cfg { grid-template-columns: 1fr; }
     }
 
-    /* Lobby & Civ Picker */
+    /* 4-Step Beginner Wizard */
     .game-status-line {
       display: flex;
       align-items: center;
       gap: 7px;
       font-size: 13px;
-      color: var(--text-2);
-      margin-top: 6px;
+      font-weight: 600;
+      color: var(--text);
     }
     .setup-steps {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 10px;
-      margin-top: 14px;
-      padding-top: 14px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 12px;
       border-top: 1px solid var(--border);
     }
-    @media (max-width: 720px) {
-      .setup-steps { grid-template-columns: 1fr; }
+    @media (max-width: 780px) {
+      .setup-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     .step-item {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       gap: 9px;
-      padding: 10px 12px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      padding: 10px 11px;
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
       background: var(--surface-2);
       color: var(--muted);
+      transition: border-color .15s ease, background-color .15s ease;
     }
     .step-item.active {
-      background: var(--surface);
-      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      border-color: var(--accent);
       color: var(--text);
     }
     .step-item.done {
-      background: var(--surface-2);
-      border-color: var(--border);
+      background: var(--surface);
+      border-color: var(--ok-border);
       color: var(--text-2);
     }
     .step-num {
-      width: 20px;
-      height: 20px;
+      width: 24px;
+      height: 24px;
       border-radius: 50%;
-      border: 1px solid var(--border-strong);
-      font-size: 11px;
-      font-weight: 600;
+      border: 1.5px solid var(--border-strong);
+      font-size: 12px;
+      font-weight: 700;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       flex-shrink: 0;
-      margin-top: 1px;
       color: var(--muted);
       background: var(--surface);
     }
@@ -538,52 +546,118 @@
     }
     .step-title {
       font-size: 13px;
-      font-weight: 600;
-      line-height: 1.35;
+      font-weight: 700;
+      line-height: 1.3;
     }
     .step-desc {
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--muted);
       margin-top: 2px;
-      line-height: 1.45;
+      line-height: 1.3;
     }
     .civ-wait-box {
       margin-top: 12px;
-      padding: 14px 16px;
+      padding: 20px 16px;
       border: 1px dashed var(--border-strong);
-      border-radius: 8px;
+      border-radius: 10px;
       background: var(--surface-2);
-      font-size: 13px;
+      text-align: center;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .civ-wait-txt {
+      font-size: 13.5px;
+      font-weight: 500;
       color: var(--text-2);
-      line-height: 1.55;
+    }
+    .btn.lg {
+      padding: 10px 24px;
+      font-size: 14.5px;
+      border-radius: 10px;
     }
     .picker-bar {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
-      margin-top: 14px;
-      padding-top: 14px;
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 12px;
       border-top: 1px solid var(--border);
     }
     .civ-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
-      gap: 10px;
-      margin-top: 12px;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
     }
     .civ-opt {
       display: flex;
-      gap: 10px;
+      gap: 8px;
       align-items: flex-start;
-      padding: 11px 13px;
+      padding: 9px 11px;
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 9px;
       background: var(--surface-2);
       cursor: pointer;
       user-select: none;
       transition: border-color .14s ease, background-color .14s ease, box-shadow .14s ease;
+    }
+    /* Live War-Room Tabs */
+    .live-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .tab-bar {
+      display: inline-flex;
+      gap: 4px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    button.tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-2);
+      padding: 6px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: none;
+    }
+    button.tab-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); border-color: transparent; }
+    button.tab-btn.active,
+    button.tab-btn.active:hover:not(:disabled) {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: transparent;
+    }
+    button.tab-btn.active .pill {
+      background: rgba(255,255,255,.24);
+      color: var(--accent-fg);
+      border-color: transparent;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .overview-grid {
+      display: grid;
+      grid-template-columns: 1.18fr 1fr;
+      gap: 10px;
+      align-items: start;
+    }
+    @media (max-width: 900px) {
+      .overview-grid { grid-template-columns: 1fr; }
     }
     .civ-opt:hover:not(.human) {
       border-color: var(--accent-border);
@@ -648,8 +722,8 @@
     .kpis {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 14px;
+      gap: 10px;
+      margin-bottom: 10px;
     }
     @media (max-width: 880px) {
       .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -661,12 +735,12 @@
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 13px 15px;
+      padding: 10px 13px;
     }
     .kpi.green, .kpi.amber, .kpi.purple { border-color: var(--border); }
-    .kpi .k-lbl { font-size: 12px; font-weight: 600; color: var(--muted); }
-    .kpi .k-val { font-size: 21px; font-weight: 700; margin: 4px 0 2px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
-    .kpi .k-sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .kpi .k-lbl { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+    .kpi .k-val { font-size: 18px; font-weight: 700; margin: 2px 0 1px; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+    .kpi .k-sub { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
     /* Trend Chart */
     .chart-shell { position: relative; width: 100%; }
@@ -765,54 +839,56 @@
     }
 
     /* Comparison Table */
-    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 620px; }
+    .table-wrap { width: 100%; overflow-x: auto; max-height: 455px; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td {
       text-align: left;
-      padding: 10px 9px;
+      padding: 6px 7px;
       border-bottom: 1px solid var(--border);
       vertical-align: middle;
     }
     th {
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 600;
       color: var(--muted);
       background: var(--surface-2);
       white-space: nowrap;
+      position: sticky;
+      top: 0;
+      z-index: 1;
     }
     th:first-child { border-radius: 7px 0 0 7px; }
     th:last-child { border-radius: 0 7px 7px 0; }
     tbody tr:last-child td { border-bottom: none; }
     tbody tr:hover td { background: var(--surface-hover); }
     .bar-bg {
-      width: 100%;
-      max-width: 112px;
-      height: 6px;
+      width: 58px;
+      height: 5px;
       border-radius: 999px;
       background: var(--bar-track);
       overflow: hidden;
-      margin-top: 4px;
+      margin-top: 3px;
     }
     .bar-fill { height: 100%; border-radius: 999px; }
-    .yield-pair { display: flex; flex-wrap: wrap; gap: 4px 10px; font-variant-numeric: tabular-nums; }
+    .yield-pair { display: flex; flex-wrap: wrap; gap: 4px 8px; font-variant-numeric: tabular-nums; }
 
-    /* Civ Filter Bar for Live Dual-System */
+    /* Civ Filter Bar */
     .civ-filter-bar {
       display: none;
       align-items: center;
       flex-wrap: wrap;
-      gap: 7px;
-      margin-bottom: 14px;
+      gap: 6px;
+      margin-bottom: 10px;
     }
     .civ-filter-bar.show { display: flex; }
 
-    /* System 2 Leader Mind Cards */
+    /* Deep Thinking Cards */
     .scroll-box {
-      max-height: 460px;
+      max-height: 390px;
       overflow-y: auto;
       padding-right: 2px;
     }
-    .scroll-box.tall { max-height: 520px; }
+    .scroll-box.tall { max-height: 400px; }
     .mind-card {
       background: var(--mind-bg);
       border: 1px solid var(--mind-border-subtle);
@@ -1011,191 +1087,201 @@
     <div id="err-banner" class="banner err" role="alert"></div>
     <div id="victory-banner" class="banner ok" role="status"></div>
 
-    <!-- Onboarding & Connection Settings -->
+    <!-- Step 1: Invite Code -->
     <section class="card" id="settings-card">
       <div class="row-between">
         <div class="row">
-          <strong class="sec-title">账号与云端连接</strong>
-          <span id="cfg-status-pill" class="pill amber">待配置</span>
+          <strong class="sec-title">① 邀请码</strong>
+          <span id="cfg-status-pill" class="pill amber">待填写</span>
           <span id="cfg-summary" class="muted num"></span>
         </div>
         <button id="toggle-cfg-btn" class="sm" data-action="toggle-settings" type="button">收起</button>
       </div>
-      <form id="settings-form" class="grid-cfg" novalidate>
-        <label class="field">接入邀请码
-          <input id="inp-token" type="password" autocomplete="off" placeholder="粘贴管理员提供的邀请码（例如 civ6_...）" />
-        </label>
-        <label class="field">云端服务器地址
-          <input id="inp-server" type="url" placeholder="https://civ6.wangyufeng.org" />
-        </label>
-        <label class="field">地图视野模式
-          <select id="inp-map">
-            <option value="fog">正常战争迷雾（推荐）</option>
-            <option value="terrain">揭示全图地形轮廓</option>
-            <option value="live">全图实时视野（观战）</option>
-          </select>
-        </label>
-        <div>
-          <button id="btn-save-settings" class="primary" type="submit" style="width:100%;">验证并保存</button>
+      <form id="settings-form" class="cfg-main-row" novalidate>
+        <input id="inp-token" type="password" autocomplete="off" placeholder="粘贴邀请码（如 civ6_...）" />
+        <button id="btn-save-settings" class="primary" type="submit">验证并保存</button>
+        <button id="toggle-adv-btn" class="sm" data-action="toggle-adv" type="button">高级</button>
+        <div id="adv-settings" class="adv-cfg" hidden>
+          <label class="field">服务器地址
+            <input id="inp-server" type="url" placeholder="https://civ6.wangyufeng.org" />
+          </label>
+          <label class="field">地图视野
+            <select id="inp-map">
+              <option value="fog">正常战争迷雾（推荐）</option>
+              <option value="terrain">显示全图地形</option>
+              <option value="live">全图实时视野（观战）</option>
+            </select>
+          </label>
         </div>
       </form>
     </section>
 
-    <!-- Game Setup & Civ Picker -->
+    <!-- Steps 2-4: Game Launch & Civ Picker -->
     <section class="card" id="lobby-card">
       <div class="row-between">
-        <div>
-          <strong class="sec-title">启动游戏并选择托管文明</strong>
-          <div class="game-status-line">
-            <span id="game-dot" class="status-dot"></span>
-            <span id="game-state-txt">正在检测《文明 6》（DX11）运行状态...</span>
-          </div>
+        <div class="game-status-line">
+          <span id="game-dot" class="status-dot"></span>
+          <span id="game-state-txt">正在检测《文明 6》...</span>
         </div>
-        <div class="row">
-          <button id="btn-launch" class="primary" data-action="launch-game" type="button" style="display:none;">一键启动《文明 6》</button>
-          <button id="btn-refresh-game" data-action="refresh-game" type="button">刷新状态</button>
-        </div>
+        <button id="btn-refresh-game" class="sm" data-action="refresh-game" type="button">刷新状态</button>
       </div>
 
-      <div id="setup-steps" class="setup-steps" aria-label="接入步骤">
+      <div id="setup-steps" class="setup-steps" aria-label="上手步骤">
         <div id="setup-step-1" class="step-item active">
           <span class="step-num">1</span>
           <div>
-            <div class="step-title">启动《文明 6》</div>
-            <div class="step-desc">点右上角「一键启动」，不要直接从 Steam 打开</div>
+            <div class="step-title">填邀请码</div>
+            <div class="step-desc">上方粘贴并验证</div>
           </div>
         </div>
         <div id="setup-step-2" class="step-item">
           <span class="step-num">2</span>
           <div>
-            <div class="step-title">进入单人存档地图</div>
-            <div class="step-desc">在游戏里开新局或读档，进入地图画面</div>
+            <div class="step-title">启动游戏</div>
+            <div class="step-desc">点下方按钮打开</div>
           </div>
         </div>
         <div id="setup-step-3" class="step-item">
           <span class="step-num">3</span>
           <div>
-            <div class="step-title">勾选电脑文明并开始</div>
-            <div class="step-desc">进入地图后下方会自动列出电脑文明供勾选</div>
+            <div class="step-title">进单人存档</div>
+            <div class="step-desc">开新局或读档进地图</div>
+          </div>
+        </div>
+        <div id="setup-step-4" class="step-item">
+          <span class="step-num">4</span>
+          <div>
+            <div class="step-title">选文明开打</div>
+            <div class="step-desc">勾选电脑点开始</div>
           </div>
         </div>
       </div>
 
       <div id="civ-wait-box" class="civ-wait-box">
-        启动《文明 6》并进入单人存档地图后，本局所有电脑文明会自动显示在这里供勾选。
+        <button id="btn-launch" class="primary lg" data-action="launch-game" type="button" style="display:none;">一键启动《文明 6》</button>
+        <div id="civ-wait-txt" class="civ-wait-txt">正在检测《文明 6》运行状态...</div>
       </div>
 
       <div id="civ-picker-wrap" style="display:none;">
         <div class="picker-bar">
           <div class="row">
-            <button class="chip" data-preset="top1" type="button">仅选分数最高</button>
-            <button class="chip" data-preset="all" type="button">全选电脑文明</button>
-            <button class="chip" data-preset="none" type="button">清空选择</button>
-            <span id="sel-count" class="pill blue">已选 0 个文明</span>
+            <button class="chip" data-preset="top1" type="button">只选最高分</button>
+            <button class="chip" data-preset="all" type="button">全选电脑</button>
+            <button class="chip" data-preset="none" type="button">清空</button>
+            <span id="sel-count" class="pill blue">已选 0 家</span>
           </div>
           <div class="row">
             <span id="start-hint" class="muted"></span>
-            <button id="btn-start" class="primary" data-action="start-session" type="button">开始外部 AI 托管</button>
+            <button id="btn-start" class="primary" data-action="start-session" type="button">开始 AI 托管</button>
           </div>
         </div>
         <div id="civ-grid" class="civ-grid"></div>
       </div>
     </section>
 
-    <!-- Live Match Cockpit -->
+    <!-- Live Match War Room -->
     <div id="live-area" style="display:none;">
-      <section class="card">
+      <section class="card" style="padding:12px 16px;">
         <div class="live-head">
           <div class="live-title-row">
             <span id="live-dot" class="status-dot live"></span>
-            <strong id="meta-world" class="live-title">外部 AI 托管对局</strong>
+            <strong id="meta-world" class="live-title">AI 托管战报</strong>
             <span id="meta-status-pill" class="pill blue">对局中</span>
           </div>
-          <button id="btn-stop" class="danger" data-action="stop-session" type="button">停止托管（交还原版 AI）</button>
+          <button id="btn-stop" class="danger sm" data-action="stop-session" type="button">停止托管（交还原版 AI）</button>
         </div>
       </section>
 
-      <section class="kpis" aria-label="对局关键指标">
+      <section class="kpis" aria-label="对局概览">
         <div class="kpi">
           <div class="k-lbl">当前回合</div>
           <div id="kpi-turn" class="k-val">-</div>
           <div id="kpi-status" class="k-sub">-</div>
         </div>
         <div class="kpi green">
-          <div class="k-lbl">系统一 · 即时微操</div>
+          <div class="k-lbl">快速决策</div>
           <div id="kpi-s1" class="k-val">-</div>
           <div id="kpi-s1-sub" class="k-sub">-</div>
         </div>
         <div class="kpi amber">
-          <div class="k-lbl">系统二 · 战略推演</div>
+          <div class="k-lbl">深度思考</div>
           <div id="kpi-s2" class="k-val">-</div>
-          <div id="kpi-s2-sub" class="k-sub">长远大局推演与领袖自白</div>
+          <div id="kpi-s2-sub" class="k-sub">-</div>
         </div>
         <div class="kpi purple">
-          <div class="k-lbl">本局算力花费</div>
+          <div class="k-lbl">本局花费</div>
           <div id="kpi-cost" class="k-val">$0.0000</div>
           <div id="kpi-cost-sub" class="k-sub">-</div>
         </div>
       </section>
 
-      <section class="card">
-        <div class="sec-head">
-          <div class="sec-title">各文明国力演变趋势</div>
-          <div class="row" id="chart-tabs" role="tablist" aria-label="趋势维度切换">
-            <button class="chip active" data-metric="score" type="button" role="tab" aria-selected="true">综合总分</button>
-            <button class="chip" data-metric="science" type="button" role="tab" aria-selected="false">科研产出</button>
-            <button class="chip" data-metric="culture" type="button" role="tab" aria-selected="false">文化产出</button>
-            <button class="chip" data-metric="military" type="button" role="tab" aria-selected="false">军事实力</button>
+      <div class="live-tabs">
+        <div class="tab-bar" id="live-tab-bar" role="tablist">
+          <button class="tab-btn active" data-live-tab="overview" type="button" role="tab" aria-selected="true">局势与走势</button>
+          <button class="tab-btn" data-live-tab="plans" type="button" role="tab" aria-selected="false">深度思考 <span id="plans-count" class="pill amber">0</span></button>
+          <button class="tab-btn" data-live-tab="events" type="button" role="tab" aria-selected="false">操作记录 <span id="events-count" class="pill blue">0</span></button>
+        </div>
+        <div id="live-civ-filters" class="civ-filter-bar" style="margin-bottom:0;" aria-label="按托管文明筛选"></div>
+      </div>
+
+      <div id="tab-overview" class="tab-panel active">
+        <div class="overview-grid">
+          <section class="card">
+            <div class="sec-head">
+              <div class="sec-title">各国实力排名</div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>文明与领袖</th>
+                    <th>控制方</th>
+                    <th>总分</th>
+                    <th>科研 / 文化</th>
+                    <th>军力</th>
+                    <th>胜利进度</th>
+                  </tr>
+                </thead>
+                <tbody id="civ-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="sec-head">
+              <div class="sec-title">实力演变曲线</div>
+              <div class="row" id="chart-tabs" role="tablist" aria-label="趋势维度切换">
+                <button class="chip active" data-metric="score" type="button" role="tab" aria-selected="true">总分</button>
+                <button class="chip" data-metric="science" type="button" role="tab" aria-selected="false">科研</button>
+                <button class="chip" data-metric="culture" type="button" role="tab" aria-selected="false">文化</button>
+                <button class="chip" data-metric="military" type="button" role="tab" aria-selected="false">军力</button>
+              </div>
+            </div>
+            <div id="trend-chart" class="chart-shell"></div>
+          </section>
+        </div>
+      </div>
+
+      <div id="tab-plans" class="tab-panel">
+        <section class="card">
+          <div class="sec-head">
+            <div class="sec-title">领袖深度思考</div>
+            <button id="toggle-plans-btn" class="sm" data-action="toggle-plans" type="button">隐藏防剧透</button>
           </div>
-        </div>
-        <div id="trend-chart" class="chart-shell"></div>
-      </section>
+          <div id="plans-list" class="scroll-box tall"></div>
+        </section>
+      </div>
 
-      <section class="card">
-        <div class="sec-head">
-          <div class="sec-title">各文明当前局势对比</div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>文明与领袖</th>
-                <th>操盘方</th>
-                <th>综合总分</th>
-                <th>每回合科研 / 文化</th>
-                <th>军事实力</th>
-                <th>胜利冲刺进度</th>
-              </tr>
-            </thead>
-            <tbody id="civ-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
-      <div id="live-civ-filters" class="civ-filter-bar" aria-label="按托管文明筛选"></div>
-
-      <section class="card">
-        <div class="sec-head">
-          <div class="sec-title">
-            <span>系统二 · AI 领袖战略与心路密档</span>
-            <span id="plans-count" class="pill amber">0 份</span>
+      <div id="tab-events" class="tab-panel">
+        <section class="card">
+          <div class="sec-head">
+            <div class="sec-title">快速决策记录</div>
+            <span id="events-cadence" class="pill green" style="display:none;"></span>
           </div>
-          <button id="toggle-plans-btn" class="sm" data-action="toggle-plans" type="button">隐藏防剧透</button>
-        </div>
-        <div id="plans-list" class="scroll-box"></div>
-      </section>
-
-      <section class="card">
-        <div class="sec-head">
-          <div class="sec-title">
-            <span>系统一 · 即时高频战术决策流</span>
-            <span id="events-count" class="pill blue">0 波</span>
-          </div>
-          <span id="events-cadence" class="pill green" style="display:none;"></span>
-        </div>
-        <div id="s1-dist"></div>
-        <div id="events-list" class="scroll-box tall"></div>
-      </section>
+          <div id="s1-dist"></div>
+          <div id="events-list" class="scroll-box tall"></div>
+        </section>
+      </div>
     </div>
   </main>
 
@@ -1258,6 +1344,7 @@
     let isShuttingDown = false;
 
     let cfgOpen = null;
+    let advOpen = false;
     let settingsHydrated = false;
     const dirtyFields = { server: false, map: false };
 
@@ -1265,6 +1352,7 @@
     let lastLobbySig = '';
     const selectedIds = new Set();
 
+    let activeLiveTab = 'overview';
     let chartMetric = 'score';
     let plansOpen = true;
     let liveCivFilter = null;
@@ -1428,7 +1516,29 @@
       const form = $('settings-form');
       const btn = $('toggle-cfg-btn');
       form.hidden = !cfgOpen;
-      btn.textContent = cfgOpen ? '收起' : '修改设置';
+      btn.textContent = cfgOpen ? '收起' : '修改';
+    }
+
+    function syncAdvVisibility() {
+      const adv = $('adv-settings');
+      const btn = $('toggle-adv-btn');
+      if (adv) adv.hidden = !advOpen;
+      if (btn) btn.textContent = advOpen ? '收起高级' : '高级';
+    }
+
+    function switchLiveTab(tab) {
+      if (!['overview', 'plans', 'events'].includes(tab)) return;
+      activeLiveTab = tab;
+      document.querySelectorAll('#live-tab-bar [data-live-tab]').forEach(b => {
+        const on = b.dataset.liveTab === tab;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      ['overview', 'plans', 'events'].forEach(k => {
+        const panel = $('tab-' + k);
+        if (panel) panel.classList.toggle('active', k === tab);
+      });
+      if (latestState) renderLiveCivFilters(latestState);
     }
 
     async function handleSaveSettings(evt) {
@@ -1583,15 +1693,15 @@
       const cnt = $('sel-count');
       if (!btn || !cnt || !hint) return;
       const n = selectedIds.size;
-      cnt.textContent = `已选 ${n} 个文明`;
+      cnt.textContent = `已选 ${n} 家`;
       cnt.className = n > 0 ? 'pill blue' : 'pill gray';
       const tokenOk = !!(latestState && latestState.token_configured);
       if (!tokenOk) {
         btn.disabled = true;
-        hint.textContent = '请先在上方保存邀请码';
+        hint.textContent = '请先填邀请码';
       } else if (n === 0) {
         btn.disabled = true;
-        hint.textContent = '请至少勾选 1 个电脑文明';
+        hint.textContent = '至少选 1 家';
       } else {
         btn.disabled = false;
         hint.textContent = '';
@@ -1661,8 +1771,8 @@
         const isH = !!p.human;
         const isSel = !isH && selectedIds.has(p.id);
         const badgeHtml = isH
-          ? '<span class="pill green">玩家自己 · 不可接管</span>'
-          : (isSel ? '<span class="pill blue">外部 AI 托管</span>' : '<span class="pill gray">保持原版 AI</span>');
+          ? '<span class="pill green">玩家</span>'
+          : (isSel ? '<span class="pill blue">AI 托管</span>' : '<span class="pill gray">原版</span>');
         return `<label class="civ-opt ${isH ? 'human' : (isSel ? 'selected' : '')}" data-civ-card="${p.id}">
           <input type="checkbox" data-civ-id="${p.id}" ${isSel ? 'checked' : ''} ${isH ? 'disabled' : ''} />
           <div class="civ-opt-body">
@@ -1670,7 +1780,7 @@
               <strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong>
               ${badgeHtml}
             </div>
-            <div class="civ-opt-meta">${esc(p.leader_zh || '未知领袖')} · 综合分 ${p.score ?? 0}</div>
+            <div class="civ-opt-meta">${esc(p.leader_zh || '未知领袖')} · ${p.score ?? 0} 分</div>
           </div>
         </label>`;
       }).join('');
@@ -1739,8 +1849,8 @@
         return;
       }
 
-      // Multi-turn responsive SVG line chart (wide viewBox avoids desktop letterboxing)
-      const W = 1040, H = 240, PL = 50, PR = 20, PT = 16, PB = 30;
+      // Multi-turn responsive SVG line chart (sized cleanly for side-by-side layout)
+      const W = 640, H = 260, PL = 44, PR = 16, PT = 14, PB = 28;
       const turns = hist.map(h => h.turn);
       const minT = Math.min(...turns);
       const maxT = Math.max(...turns);
@@ -1897,7 +2007,7 @@
 
     // Comparison Table
     function renderBoardTable(data) {
-      const rows = data.players || [];
+      const rows = [...(data.players || [])].sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
       const nextSig = JSON.stringify(rows);
       if (nextSig === sigTable) return;
       sigTable = nextSig;
@@ -1917,12 +2027,12 @@
         const scPct = Math.round((scVal / maxScore) * 100);
         const milPct = Math.round((milVal / maxMil) * 100);
         return `<tr>
-          <td><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong><div class="muted">${esc(p.leader_zh || '')}</div></td>
+          <td><strong>${esc(p.civ_zh || ('文明 ' + p.id))}</strong><div class="muted" style="font-size:11px;">${esc(p.leader_zh || '')}</div></td>
           <td><span class="pill ${role.cls}">${esc(role.text)}</span></td>
           <td class="num"><div><strong>${p.score ?? '-'}</strong></div><div class="bar-bg"><div class="bar-fill" style="width:${scPct}%;background:var(--accent);"></div></div></td>
-          <td><div class="yield-pair"><span>科研 <strong>${p.science ?? '-'}</strong></span><span>文化 <strong>${p.culture ?? '-'}</strong></span></div></td>
+          <td class="num">${p.science ?? '-'} / ${p.culture ?? '-'}</td>
           <td class="num"><div>${p.military ?? '-'}</div><div class="bar-bg"><div class="bar-fill" style="width:${milPct}%;background:var(--warn);"></div></div></td>
-          <td><div class="pill-wrap">${pills || '<span class="muted">前期积累中</span>'}</div></td>
+          <td><div class="pill-wrap">${pills || '<span class="muted">-</span>'}</div></td>
         </tr>`;
       }).join('');
     }
@@ -1949,7 +2059,7 @@
         liveCivFilter = null;
       }
       const el = $('live-civ-filters');
-      if (aiMap.size <= 1) {
+      if (aiMap.size <= 1 || activeLiveTab === 'overview') {
         if (sigCivFilters !== 'hidden') {
           el.classList.remove('show');
           el.innerHTML = '';
@@ -1958,30 +2068,30 @@
         return;
       }
       const entries = Array.from(aiMap.entries());
-      const nextSig = `${liveCivFilter}|${entries.map(([id, n]) => id + ':' + n).join(',')}`;
+      const nextSig = `${activeLiveTab}|${liveCivFilter}|${entries.map(([id, n]) => id + ':' + n).join(',')}`;
       if (nextSig === sigCivFilters) return;
       sigCivFilters = nextSig;
 
       el.classList.add('show');
-      el.innerHTML = `<span class="muted">筛选托管文明：</span>` +
-        `<button class="chip ${liveCivFilter === null ? 'active' : ''}" data-filter-pid="" type="button">全部文明</button>` +
+      el.innerHTML =
+        `<button class="chip ${liveCivFilter === null ? 'active' : ''}" data-filter-pid="" type="button">全部</button>` +
         entries.map(([pid, name]) =>
           `<button class="chip ${liveCivFilter === pid ? 'active' : ''}" data-filter-pid="${pid}" type="button">${esc(name)}</button>`
         ).join('');
     }
 
-    // System 2: Leader Monologue Cards (persistent <details> open state)
+    // Deep Thinking: Leader Monologue Cards (persistent <details> open state)
     function renderPlans(data, force = false) {
       const listEl = $('plans-list');
       listEl.style.display = plansOpen ? 'block' : 'none';
-      $('toggle-plans-btn').textContent = plansOpen ? '隐藏防剧透' : '展开心路密档';
+      $('toggle-plans-btn').textContent = plansOpen ? '隐藏防剧透' : '展开深度思考';
 
       const allPlans = (data.plans || []).map((pl, idx) => ({ pl, origIdx: idx }));
       const filtered = liveCivFilter === null
         ? allPlans
         : allPlans.filter(item => item.pl.player_id === liveCivFilter);
 
-      $('plans-count').textContent = `${filtered.length} 份`;
+      $('plans-count').textContent = String(filtered.length);
       if (!plansOpen) return;
 
       const lastItem = filtered.length ? filtered[filtered.length - 1] : null;
@@ -1992,7 +2102,7 @@
       const prevScroll = listEl.scrollTop;
       const ordered = [...filtered].reverse();
       if (!ordered.length) {
-        listEl.innerHTML = '<div class="empty-box">将在首个战略推演节点生成 AI 领袖自白，请稍候</div>';
+        listEl.innerHTML = '<div class="empty-box">将在首个关键节点生成领袖深度思考，请稍候</div>';
         return;
       }
 
@@ -2002,17 +2112,17 @@
         const vp = pl.victory_path ? `<span class="pill blue">主攻：${esc(fmtVictoryPath(pl.victory_path))}</span>` : '';
         const stance = pl.diplomatic_stance ? `<span class="pill purple">外交：${esc(pl.diplomatic_stance)}</span>` : '';
         const gr = pl.gold_reserve && pl.gold_reserve.amount > 0
-          ? `<span class="pill green">国库预留 ${pl.gold_reserve.amount} 金${pl.gold_reserve.reason ? ' · ' + esc(pl.gold_reserve.reason) : ''}</span>`
+          ? `<span class="pill green">预留 ${pl.gold_reserve.amount} 金${pl.gold_reserve.reason ? ' · ' + esc(pl.gold_reserve.reason) : ''}</span>`
           : '';
         const wp = pl.war_prep && pl.war_prep.stage && pl.war_prep.stage !== 'NONE'
           ? `<span class="pill red">军情：${esc(WAR_ZH[pl.war_prep.stage] || pl.war_prep.stage)}${pl.war_prep.note ? ' · ' + esc(pl.war_prep.note) : ''}</span>`
           : '';
         const pris = (pl.priorities || []).slice(0, 4).map(x => `<span class="pill amber">${esc(x)}</span>`).join('');
-        const head = pl.headline_zh ? ` — <span class="mind-headline">${esc(pl.headline_zh)}</span>` : '';
+        const head = pl.headline_zh ? ` · <span class="mind-headline">${esc(pl.headline_zh)}</span>` : '';
         const hasSub = !!(pl.assessment || pl.research_plan || pl.civic_plan || pl.diplomacy_plan || pl.spending_plan);
         const subPlan = hasSub ? `
           <details class="mind-details" data-plan-key="${esc(key)}"${isOpen}>
-            <summary>查看本回合分线部署（局势 / 科研 / 市政 / 资金 / 外交）</summary>
+            <summary>查看分线规划（局势 / 科研 / 市政 / 资金 / 外交）</summary>
             <div class="mind-grid">
               ${pl.assessment ? `<div class="mind-grid-item"><strong>局势评估：</strong>${esc(pl.assessment)}</div>` : ''}
               ${pl.research_plan ? `<div class="mind-grid-item"><strong>科研规划：</strong>${esc(pl.research_plan)}</div>` : ''}
@@ -2025,9 +2135,9 @@
         return `<article class="mind-card">
           <div class="row-between">
             <div><strong>第 ${pl.turn ?? '?'} 回合 · ${esc(pl.civ_zh || '')}${pl.leader_zh ? '（' + esc(pl.leader_zh) + '）' : ''}</strong>${head}</div>
-            <span class="pill amber">系统二 · 战略推演</span>
+            <span class="pill amber">深度思考</span>
           </div>
-          <blockquote class="mind-quote">“${esc(pl.inner_monologue_zh || pl.strategy || '正在推演当前各国局势与下一阶段布局。')}”</blockquote>
+          <blockquote class="mind-quote">“${esc(pl.inner_monologue_zh || pl.strategy || '正在评估当前局势与下一阶段布局。')}”</blockquote>
           <div class="pill-wrap">${vp}${stance}${gr}${wp}${pris}</div>
           ${subPlan}
         </article>`;
@@ -2035,7 +2145,7 @@
       listEl.scrollTop = prevScroll;
     }
 
-    // System 1: Category Distribution & Tactical Wave Stream
+    // Fast Decisions: Category Distribution & Action Stream
     function renderS1Dist(data, filteredEvents) {
       const el = $('s1-dist');
       let cats = {};
@@ -2069,7 +2179,7 @@
         return `<span class="dist-leg-item"><i class="dist-swatch" style="background:${meta.color};"></i>${esc(meta.label)} ${n}</span>`;
       }).join('');
       el.innerHTML = `<div class="dist-wrap">
-        <div class="row-between"><span class="muted">微操分类占比</span><span class="muted num">累计 ${total} 项执行</span></div>
+        <div class="row-between"><span class="muted">操作分布</span><span class="muted num">共 ${total} 次</span></div>
         <div class="dist-bar">${segs}</div>
         <div class="dist-legend">${leg}</div>
       </div>`;
@@ -2084,12 +2194,12 @@
       renderS1Dist(data, filtered);
 
       const totalActions = filtered.reduce((acc, e) => acc + Number(e.actions_executed ?? (e.steps || []).length), 0);
-      $('events-count').textContent = `${filtered.length} 波 · ${totalActions} 条`;
+      $('events-count').textContent = String(totalActions);
       const latVals = filtered.map(e => Number(e.latency_ms || 0)).filter(x => x > 0);
       const cadenceEl = $('events-cadence');
       if (latVals.length) {
         const avg = (latVals.reduce((a, b) => a + b, 0) / latVals.length / 1000).toFixed(2);
-        cadenceEl.textContent = `平均 ${avg} 秒/波`;
+        cadenceEl.textContent = `均耗时 ${avg} 秒/轮`;
         cadenceEl.style.display = 'inline-flex';
       } else {
         cadenceEl.style.display = 'none';
@@ -2103,7 +2213,7 @@
       const listEl = $('events-list');
       const prevScroll = listEl.scrollTop;
       if (!filtered.length) {
-        listEl.innerHTML = '<div class="empty-box">等待外部 AI 接管首个回合后实时展示高频快思考决策</div>';
+        listEl.innerHTML = '<div class="empty-box">等待 AI 接管首个回合后实时显示操作记录</div>';
         return;
       }
 
@@ -2114,7 +2224,7 @@
         const latMs = Number(e.latency_ms || 0);
         const latTxt = latMs > 0 ? `耗时 ${(latMs / 1000).toFixed(2)} 秒` : '';
         const latCls = latMs > 2500 ? 'amber' : 'green';
-        const evalTxt = e.slots_evaluated ? `权衡 ${e.slots_evaluated} 项 → 执行 ${e.actions_executed ?? 0} 条` : '';
+        const evalTxt = e.slots_evaluated ? `候选 ${e.slots_evaluated} 项 · 执行 ${e.actions_executed ?? 0} 次` : '';
         const confTxt = e.end_turn && e.end_turn_confidence != null ? `收尾把握 ${e.end_turn_confidence}%` : '';
 
         const stepsHtml = (e.steps && e.steps.length)
@@ -2127,11 +2237,11 @@
                 <span class="pill ${stCls}">${esc(st.status_zh || '已生效')}</span>
               </li>`;
             }).join('')}</ul>`
-          : `<div style="margin-top:6px;font-size:13px;color:var(--text-2);">${esc(e.text_zh || '完成本波战术决策')}</div>`;
+          : `<div style="margin-top:6px;font-size:13px;color:var(--text-2);">${esc(e.text_zh || '完成本轮操作')}</div>`;
 
         return `<article class="wave-card">
           <div class="row-between">
-            <div><strong>第 ${e.turn ?? '?'} 回合${e.wave ? ' · 第 ' + e.wave + ' 波' : ''}</strong> · ${esc(e.civ_zh || '')}${e.leader_zh ? '（' + esc(e.leader_zh) + '）' : ''}</div>
+            <div><strong>第 ${e.turn ?? '?'} 回合${e.wave ? ' · 第 ' + e.wave + ' 轮' : ''}</strong> · ${esc(e.civ_zh || '')}${e.leader_zh ? '（' + esc(e.leader_zh) + '）' : ''}</div>
             <div class="pill-wrap">
               ${latTxt ? `<span class="pill ${latCls}">${latTxt}</span>` : ''}
               ${evalTxt ? `<span class="pill blue">${evalTxt}</span>` : ''}
@@ -2143,7 +2253,7 @@
       }).join('');
 
       const moreHtml = hiddenCount > 0
-        ? `<div class="more-row"><button class="sm" data-action="more-events" type="button">加载更早记录（剩余 ${hiddenCount} 波）</button></div>`
+        ? `<div class="more-row"><button class="sm" data-action="more-events" type="button">加载更早记录（剩余 ${hiddenCount} 轮）</button></div>`
         : '';
 
       listEl.innerHTML = cardsHtml + moreHtml;
@@ -2168,31 +2278,32 @@
       }
       tInp.placeholder = data.token_configured
         ? '已保存邀请码（留空保持不变）'
-        : '粘贴管理员提供的邀请码（例如 civ6_...）';
+        : '粘贴邀请码（如 civ6_...）';
       settingsHydrated = true;
 
       if (cfgOpen === null) cfgOpen = !data.token_configured;
       syncSettingsVisibility();
+      syncAdvVisibility();
 
       // Top bar badges & status dot
       const acct = data.account;
       $('badge-acct').textContent = acct
         ? `${acct.label || '已登录'} · 余额 $${Number(acct.remaining_usd || 0).toFixed(2)}`
-        : (data.token_configured ? '已配置邀请码' : '未填邀请码');
+        : (data.token_configured ? '已填邀请码' : '未填邀请码');
 
       const cfgPill = $('cfg-status-pill');
       if (acct) {
         cfgPill.textContent = '已连接';
         cfgPill.className = 'pill green';
-        $('cfg-summary').textContent = `${acct.label || '已激活'} · 总额 $${Number(acct.budget_usd || 0).toFixed(2)} · 已用 $${Number(acct.spent_usd || 0).toFixed(4)}`;
+        $('cfg-summary').textContent = `${acct.label || '已激活'} · 余额 $${Number(acct.remaining_usd || 0).toFixed(2)}`;
       } else if (data.token_configured) {
-        cfgPill.textContent = '已填邀请码';
+        cfgPill.textContent = '已保存';
         cfgPill.className = 'pill blue';
         $('cfg-summary').textContent = data.server_url || '';
       } else {
-        cfgPill.textContent = '待配置';
+        cfgPill.textContent = '待填写';
         cfgPill.className = 'pill amber';
-        $('cfg-summary').textContent = '请填写邀请码连接云端大脑';
+        $('cfg-summary').textContent = '粘贴邀请码后点击保存';
       }
 
       const statusText = data.status_zh || '等待连接';
@@ -2233,7 +2344,7 @@
       if (data.victory && data.victory.won) {
         const names = (data.victory.winners || []).map(w => `${w.civ_zh || ''}${w.leader_zh ? '（' + w.leader_zh + '）' : ''}`).join('、');
         vb.className = 'banner ok show';
-        vb.innerHTML = `<span class="banner-body"><strong>第 ${data.victory.turn} 回合 · 达成${esc(data.victory.victory_zh || '最终胜利')}</strong> — 胜者：${esc(names)}</span>`;
+        vb.innerHTML = `<span class="banner-body"><strong>第 ${data.victory.turn} 回合 · ${esc(data.victory.victory_zh || '最终胜利')}</strong> · 胜者：${esc(names)}</span>`;
       } else if (data.budget_fallback) {
         vb.className = 'banner warn show';
         vb.innerHTML = `<span class="banner-body">${esc(data.budget_fallback)}</span>`;
@@ -2241,76 +2352,78 @@
         vb.className = 'banner ok';
       }
 
-      // Lobby & Game Status
+      // Lobby & Game Status (4-step wizard)
       const g = data.game || {};
+      const tokenOk = !!data.token_configured;
       const gMap = {
         not_running: {
           dot: 'warn',
-          txt: '未启动《文明 6》，请点击右上角「一键启动《文明 6》」',
-          wait: '启动《文明 6》并进入单人存档地图后，本局所有电脑文明会自动显示在这里供勾选。',
-          step: 1,
+          txt: '《文明 6》未启动',
+          wait: tokenOk ? '点上方按钮打开《文明 6》，进单人存档即可选文明' : '先在上方填好邀请码，再点按钮打开《文明 6》',
         },
         launching: {
           dot: 'blue',
-          txt: '正在启动《文明 6》，等待游戏初始化就绪（通常需要 15–45 秒）...',
-          wait: '《文明 6》正在启动中，请稍候。打开游戏后进入单人存档地图，下方会自动出现可选的电脑文明。',
-          step: 1,
+          txt: '正在启动《文明 6》（约 15–45 秒）...',
+          wait: '游戏打开后请点「单人游戏」，进入地图即可勾选电脑文明',
         },
         loading: {
           dot: 'blue',
-          txt: '《文明 6》正在加载存档或切换画面，请稍候...',
-          wait: '正在等待游戏加载完成，进入地图画面后会自动读取本局的电脑文明列表。',
-          step: 2,
+          txt: '正在加载存档...',
+          wait: '进入地图画面后会自动列出可选的电脑文明',
         },
         running_no_tuner: {
           dot: 'warn',
-          txt: '检测到《文明 6》已运行，但不是通过本客户端启动的，暂时无法接管',
-          wait: '请先关闭当前《文明 6》，再点右上角「一键启动《文明 6》」重新打开，进入单人存档后即可在这里勾选文明。',
-          step: 1,
+          txt: '检测到手动打开的《文明 6》',
+          wait: '请先关闭当前《文明 6》，关闭后点这里的按钮重新启动',
         },
         menu: {
           dot: 'blue',
-          txt: '《文明 6》已就绪，请在游戏内新开单人游戏或读取存档进入地图',
-          wait: '已连接到游戏主菜单。请在游戏里点「单人游戏」开新局或读档，进入地图画面后这里会自动列出所有电脑文明供勾选。',
-          step: 2,
+          txt: '《文明 6》已就绪，请进单人存档',
+          wait: '请在游戏内点「单人游戏」开新局或读档，进地图后自动识别文明',
         },
         multiplayer_blocked: {
           dot: 'err',
-          txt: '检测到多人联机对局：为保证联机公平性，本工具仅支持单人模式',
-          wait: '当前为多人联机模式，外部 AI 托管仅支持单人游戏。请返回主菜单切换单人存档。',
-          step: 2,
+          txt: '仅支持单人模式',
+          wait: '当前是联机模式，请返回主菜单切换单人游戏',
         },
         ingame_ready: {
           dot: 'ok',
-          txt: `已识别单人游戏 · 当前第 ${g.turn ?? '?'} 回合，请在下方勾选要托管的电脑文明`,
+          txt: `已进单人存档 · 第 ${g.turn ?? '?'} 回合`,
           wait: '',
-          step: 3,
         },
       };
       const gInfo = gMap[g.status] || {
         dot: '',
-        txt: '正在检测《文明 6》（DX11）运行状态...',
-        wait: '正在检测本地游戏状态，进入单人存档地图后会自动显示可选的电脑文明。',
-        step: 1,
+        txt: '正在检测《文明 6》...',
+        wait: '进入单人存档地图后会自动显示可选的电脑文明',
       };
       $('game-dot').className = 'status-dot ' + gInfo.dot;
       $('game-state-txt').textContent = gInfo.txt;
       $('btn-launch').style.display = (g.status === 'not_running') ? 'inline-flex' : 'none';
+      $('settings-card').style.display = data.running ? 'none' : 'block';
       $('lobby-card').style.display = data.running ? 'none' : 'block';
 
-      for (let i = 1; i <= 3; i++) {
+      const gameLaunched = ['menu', 'loading', 'multiplayer_blocked', 'ingame_ready'].includes(g.status);
+      const inSave = g.status === 'ingame_ready';
+      const stepDone = [tokenOk, gameLaunched, inSave, false];
+      const activeStepIdx = stepDone.findIndex(done => !done); // 0..3
+      for (let i = 1; i <= 4; i++) {
         const stepEl = $('setup-step-' + i);
         if (!stepEl) continue;
+        const done = stepDone[i - 1];
+        const active = (i - 1) === activeStepIdx;
         const numEl = stepEl.querySelector('.step-num');
-        stepEl.classList.toggle('done', i < gInfo.step);
-        stepEl.classList.toggle('active', i === gInfo.step);
-        if (numEl) numEl.textContent = i < gInfo.step ? '✓' : String(i);
+        stepEl.classList.toggle('done', done);
+        stepEl.classList.toggle('active', active);
+        if (numEl) numEl.textContent = done ? '✓' : String(i);
       }
+
       const waitBox = $('civ-wait-box');
       if (waitBox) {
         const showWait = !data.running && g.status !== 'ingame_ready';
-        waitBox.style.display = showWait ? 'block' : 'none';
-        if (showWait) waitBox.textContent = gInfo.wait;
+        waitBox.style.display = showWait ? 'flex' : 'none';
+        const waitTxt = $('civ-wait-txt');
+        if (waitTxt && showWait) waitTxt.textContent = gInfo.wait;
       }
       renderCivGrid(data);
 
@@ -2321,7 +2434,7 @@
 
       // Live Header & KPIs
       $('live-dot').className = data.running ? 'status-dot live' : (data.victory ? 'status-dot ok' : 'status-dot');
-      $('meta-world').textContent = (data.game_id ? `对局 ${data.game_id}` : '外部 AI 托管对局') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
+      $('meta-world').textContent = (data.game_id ? `对局 ${data.game_id}` : 'AI 托管战报') + (data.turn ? ` · 第 ${data.turn} 回合` : '');
       const mPill = $('meta-status-pill');
       mPill.textContent = statusText;
       mPill.className = data.running ? 'pill green' : (data.fatal_error ? 'pill red' : 'pill gray');
@@ -2336,12 +2449,12 @@
 
       $('kpi-turn').textContent = data.turn ? `第 ${data.turn} 回合` : '等待首回合';
       $('kpi-status').textContent = statusText;
-      $('kpi-s1').textContent = `${waves} 波 / ${s1.actions || 0} 条`;
-      $('kpi-s1-sub').textContent = avgSec ? `平均每波耗时 ${avgSec} 秒` : '等待首次快思考扫盘';
-      $('kpi-s2').textContent = `${plansArr.length} 份领袖密档`;
-      $('kpi-s2-sub').textContent = latestPlanTurn != null ? `最新于第 ${latestPlanTurn} 回合推演` : '长远局势推演与领袖自白';
+      $('kpi-s1').textContent = `${waves} 轮 · ${s1.actions || 0} 次`;
+      $('kpi-s1-sub').textContent = avgSec ? `均耗时 ${avgSec} 秒/轮` : '等待首个回合';
+      $('kpi-s2').textContent = `${plansArr.length} 份`;
+      $('kpi-s2-sub').textContent = latestPlanTurn != null ? `最新第 ${latestPlanTurn} 回合` : '按局势定期推演';
       $('kpi-cost').textContent = `$${spend}`;
-      $('kpi-cost-sub').textContent = typeof data.cap_usd === 'number' ? `本局封顶上限 $${data.cap_usd.toFixed(2)}` : '按账号余额实时扣减';
+      $('kpi-cost-sub').textContent = typeof data.cap_usd === 'number' ? `上限 $${data.cap_usd.toFixed(2)}` : '按余额实时扣减';
 
       renderTrendChart(data);
       renderBoardTable(data);
@@ -2413,6 +2526,9 @@
         } else if (act === 'toggle-settings') {
           cfgOpen = !cfgOpen;
           syncSettingsVisibility();
+        } else if (act === 'toggle-adv') {
+          advOpen = !advOpen;
+          syncAdvVisibility();
         } else if (act === 'launch-game') {
           handleLaunchGame(actionEl);
         } else if (act === 'refresh-game') {
@@ -2433,6 +2549,12 @@
         } else if (act === 'dismiss-toast') {
           showToast('');
         }
+        return;
+      }
+
+      const liveTabEl = evt.target.closest('[data-live-tab]');
+      if (liveTabEl) {
+        switchLiveTab(liveTabEl.dataset.liveTab);
         return;
       }
 
@@ -2489,7 +2611,7 @@
         const pill = card.querySelector('.pill');
         if (pill) {
           pill.className = cb.checked ? 'pill blue' : 'pill gray';
-          pill.textContent = cb.checked ? '外部 AI 托管' : '保持原版 AI';
+          pill.textContent = cb.checked ? 'AI 托管' : '原版';
         }
       }
       const visible = ((latestState && latestState.game && latestState.game.players) || []).filter(p => p.id < 62 && p.alive);

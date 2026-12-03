@@ -308,7 +308,7 @@ fn start_session_no_deadlock_passes_map_mode_and_clean_stop_without_fatal_error(
     let uri = seen_ws_uri.lock().unwrap().clone();
     assert!(uri.contains("players=1%2C2"), "uri={uri}");
     assert!(uri.contains("map_mode=live"), "uri={uri}");
-    assert!(uri.contains("client_version=0.0.1"), "uri={uri}");
+    assert!(uri.contains(&format!("client_version={}", civ6_ai_client::VERSION)), "uri={uri}");
     assert_eq!(*seen_ws_auth.lock().unwrap(), "Bearer civ6_tok_live");
 
     // Intentional stop MUST NOT show fatal_error banner!
@@ -367,7 +367,7 @@ fn real_compiled_binary_headless_lifecycle_and_clean_exit() {
     let st_resp = agent.get(&format!("{base}/api/state")).call().unwrap();
     let etag = st_resp.header("ETag").unwrap().to_string();
     let st_json: Value = st_resp.into_json().unwrap();
-    assert_eq!(st_json["app_version"], "0.0.1");
+    assert_eq!(st_json["app_version"], civ6_ai_client::VERSION);
 
     // 304 via ETag
     let r304 = agent

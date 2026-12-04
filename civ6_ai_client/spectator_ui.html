@@ -430,6 +430,8 @@
       opacity: .75;
     }
     .banner-close:hover:not(:disabled) { opacity: 1; background: rgba(128,128,128,.12); border-color: transparent; }
+    .banner-diag { padding: 3px 9px; font-size: 12px; border-radius: 6px; background: transparent; color: inherit; border: 1px solid currentColor; opacity: .85; }
+    .banner-diag:hover:not(:disabled) { opacity: 1; }
 
     /* Pills */
     .pill {
@@ -1075,6 +1077,7 @@
         </span>
         <span class="status-badge acct" id="badge-acct">未填邀请码</span>
         <button id="btn-theme" class="sm theme-btn" data-action="toggle-theme" type="button" title="切换浅色或深色主题" aria-label="切换浅色或深色主题"></button>
+        <button id="btn-diag" class="sm" data-action="copy-diagnostics" type="button" title="复制版本、游戏校验和最近日志，发到内测群方便排查">复制诊断信息</button>
         <button id="btn-update" class="sm" data-action="check-update" type="button">检查更新</button>
         <button id="btn-shutdown" class="sm ghost-danger" data-action="shutdown" type="button">安全退出</button>
       </div>
@@ -1454,7 +1457,7 @@
         el.innerHTML = '';
         return;
       }
-      el.innerHTML = `<span class="banner-body">${esc(msg)}</span><button class="banner-close" data-action="dismiss-error" type="button" aria-label="关闭错误提示">×</button>`;
+      el.innerHTML = `<span class="banner-body">${esc(msg)}</span><button class="banner-diag" data-action="copy-diagnostics" type="button">复制诊断信息</button><button class="banner-close" data-action="dismiss-error" type="button" aria-label="关闭错误提示">×</button>`;
       el.classList.add('show');
     }
 
@@ -1494,8 +1497,8 @@
     }
 
     // API Helpers (strict CSRF + JSON headers)
-    async function postApi(url, body = {}) {
-      showErr('');
+    async function postApi(url, body = {}, keepErr = false) {
+      if (!keepErr) showErr('');
       const res = await fetch(url, {
         method: 'POST',
         cache: 'no-store',
@@ -1569,6 +1572,39 @@
         await refresh(true);
       } catch (e) {
         showErr(e.message);
+      }
+    }
+
+    async function copyText(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch (_) {}
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (_) {}
+      document.body.removeChild(ta);
+      return ok;
+    }
+
+    async function handleCopyDiagnostics(btn) {
+      try {
+        const res = await withBusy(btn, '收集中...', async () => postApi('/api/app/diagnostics', {}, true));
+        if (await copyText(res.report || '')) {
+          showToast('诊断信息已复制，直接粘贴到内测群即可（不含邀请码）。', 5000);
+        } else {
+          showErr('复制失败，请手动把日志文件发到群里：' + ((res.report || '').match(/日志文件：(.*)/) || ['', '%LOCALAPPDATA%\\h2o-civ6-ai\\client.log'])[1]);
+        }
+      } catch (e) {
+        showErr('收集诊断信息失败：' + e.message);
       }
     }
 
@@ -2337,7 +2373,7 @@
       }
 
       if (data.fatal_error && data.fatal_error !== dismissedFatalError) {
-        showErr('云端连接异常：' + data.fatal_error);
+        showErr('托管已中止：' + data.fatal_error);
       }
 
       // Victory / Budget Fallback Banner
@@ -2513,6 +2549,8 @@
         const act = actionEl.dataset.action;
         if (act === 'toggle-theme') {
           setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+        } else if (act === 'copy-diagnostics') {
+          handleCopyDiagnostics(actionEl);
         } else if (act === 'check-update') {
           handleCheckUpdate(actionEl);
         } else if (act === 'apply-update') {

@@ -709,7 +709,9 @@ impl SpectatorState {
                 } else {
                     format!("{etype}: {emsg}")
                 };
-                g.state.insert("fatal_error".into(), json!(full));
+                crate::diag::append_log(&format!("[fatal_error] {full}"));
+                g.state
+                    .insert("fatal_error".into(), json!(crate::diag::friendly_error(&full)));
                 g.state
                     .insert("status_zh".into(), json!("云端异常（已中止）"));
             }
@@ -1078,7 +1080,15 @@ fn handle_http_request(
 
     match handler(path, payload) {
         Ok(res) => respond_json(req, 200, &res, vec![]),
-        Err(e) => respond_json(req, 400, &json!({"ok": false, "error": e}), vec![]),
+        Err(e) => {
+            crate::diag::append_log(&format!("[action error] {path}: {e}"));
+            respond_json(
+                req,
+                400,
+                &json!({"ok": false, "error": crate::diag::friendly_error(&e)}),
+                vec![],
+            )
+        }
     }
 }
 

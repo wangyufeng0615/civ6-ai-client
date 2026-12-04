@@ -6,7 +6,7 @@ from pathlib import Path
 
 __all__ = ["APP_NAME_ZH", "DEFAULT_SERVER_URL", "__version__", "package_root"]
 
-__version__ = "0.0.4"
+__version__ = "0.0.5"
 APP_NAME_ZH = "h2o的文明6外接AI（客户端）"
 DEFAULT_SERVER_URL = "https://civ6.wangyufeng.org"
 

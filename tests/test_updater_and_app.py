@@ -135,7 +135,7 @@ class UpdaterAndAppTests(unittest.TestCase):
                 httpd.server_close()
 
     def test_version_settings_preserve_token_and_portal_url_guard(self) -> None:
-        self.assertEqual(__version__, "0.0.4")
+        self.assertEqual(__version__, "0.0.5")
         with TemporaryDirectory() as td:
             cfg_path = Path(td) / "settings.json"
             initial = {"server_url": "https://example.org", "token": "civ6_saved_token_1", "remember_token": True, "map_mode": "fog"}

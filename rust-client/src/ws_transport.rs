@@ -201,8 +201,22 @@ impl WebSocketClient {
         cfg.max_message_size = Some(64 * 1024 * 1024);
         cfg.max_frame_size = Some(64 * 1024 * 1024);
 
-        let (mut ws, resp) = client_with_config(req, stream, Some(cfg))
-            .map_err(|e| WsError::Transport(format!("WebSocket upgrade failed: {e}")))?;
+        let (mut ws, resp) = client_with_config(req, stream, Some(cfg)).map_err(|e| match e {
+            // Keep the server's rejection reason (e.g. "Token quota exhausted") instead of a bare "403 Forbidden".
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => {
+                let body = r
+                    .body()
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).trim().to_string())
+                    .unwrap_or_default();
+                WsError::Transport(format!(
+                    "WebSocket upgrade failed: HTTP {}: {}",
+                    r.status().as_u16(),
+                    if body.is_empty() { r.status().canonical_reason().unwrap_or("") } else { body.as_str() }
+                ))
+            }
+            other => WsError::Transport(format!("WebSocket upgrade failed: {other}")),
+        })?;
         let supports_gzip = resp
             .headers()
             .get("x-civai-ws-compress")

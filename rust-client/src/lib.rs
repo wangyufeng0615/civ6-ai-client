@@ -1,4 +1,4 @@
-pub const VERSION: &str = "0.0.4";
+pub const VERSION: &str = "0.0.5";
 pub const APP_NAME_ZH: &str = "h2o的文明6外接AI（客户端）";
 pub const DEFAULT_SERVER_URL: &str = "https://civ6.wangyufeng.org";
 
@@ -11,6 +11,7 @@ pub mod asset_loader;
 pub mod civ6_locator;
 pub mod controller;
 pub mod desktop;
+pub mod diag;
 pub mod local_executors;
 pub mod local_queries;
 pub mod local_spectator;

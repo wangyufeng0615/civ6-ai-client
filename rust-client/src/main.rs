@@ -3,19 +3,15 @@
 use civ6_ai_client::controller::DesktopController;
 use civ6_ai_client::desktop::{focus_existing_window, run_native_desktop, SingleInstanceGuard};
 use civ6_ai_client::local_spectator::{ActionHandler, SpectatorHttpServer, SpectatorState};
-use civ6_ai_client::settings::settings_dir;
+use civ6_ai_client::diag::{append_log, friendly_error, install_panic_hook, report_fatal};
 use civ6_ai_client::{APP_NAME_ZH, VERSION};
 use serde_json::json;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-
-const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
-const KEEP_LOG_BYTES: usize = 256 * 1024;
 
 struct CliArgs {
     port: u16,
@@ -59,24 +55,8 @@ fn parse_args() -> CliArgs {
     args
 }
 
-fn append_log(line: &str) {
-    let dir = settings_dir();
-    let _ = fs::create_dir_all(&dir);
-    let log_file = dir.join("client.log");
-    if let Ok(meta) = fs::metadata(&log_file) {
-        if meta.len() > MAX_LOG_BYTES {
-            if let Ok(bytes) = fs::read(&log_file) {
-                let start = bytes.len().saturating_sub(KEEP_LOG_BYTES);
-                let _ = fs::write(&log_file, &bytes[start..]);
-            }
-        }
-    }
-    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&log_file) {
-        let _ = writeln!(fh, "{line}");
-    }
-}
-
 fn main() {
+    install_panic_hook();
     let args = parse_args();
 
     let (_mutex_guard, already_running) = SingleInstanceGuard::acquire(args.port);
@@ -97,7 +77,7 @@ fn main() {
     let mut httpd = match SpectatorHttpServer::start("127.0.0.1", args.port, spectator.clone(), Some(action_handler)) {
         Ok(s) => s,
         Err(e) => {
-            append_log(&format!("[fatal] {e}"));
+            report_fatal(&format!("本地控制台端口启动失败：{e}"));
             std::process::exit(1);
         }
     };
@@ -116,7 +96,8 @@ fn main() {
             if let Err(e) = ctrl_init.sync_server_state() {
                 ctrl_init
                     .spectator
-                    .update_control(json!({"status_zh": format!("连接云端失败：{e}")}));
+                    .update_control(json!({"status_zh": format!("连接云端失败：{}", friendly_error(&e))}));
+                append_log(&format!("[init sync] {e}"));
             }
         })
         .ok();
@@ -131,7 +112,7 @@ fn main() {
         ctrl.stop_session();
         httpd.shutdown();
     } else if let Err(e) = run_native_desktop(url, Arc::clone(&ctrl), httpd) {
-        append_log(&format!("[desktop ui error] {e}"));
         ctrl.stop_session();
+        report_fatal(&format!("[desktop ui error] {e}"));
     }
 }

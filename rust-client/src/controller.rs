@@ -577,8 +577,37 @@ impl DesktopController {
                 Ok(json!({"ok": true}))
             }
 
+            "/api/app/diagnostics" => Ok(json!({"ok": true, "report": self.diagnostics_report()})),
+
             other => Err(format!("Unsupported endpoint: {other}")),
         }
+    }
+
+    /// Copy-paste report for the QQ group (no token / key material).
+    pub fn diagnostics_report(&self) -> String {
+        let cfg = self.current_settings();
+        let snap = self.spectator.snapshot();
+        let s = |k: &str| match snap.get(k) {
+            Some(Value::Null) | None => "无".to_string(),
+            Some(Value::String(v)) => v.clone(),
+            Some(v) => v.to_string(),
+        };
+        let game = snap.get("game").cloned().unwrap_or(Value::Null);
+        let extra = vec![
+            format!("服务器：{}", cfg.server_url),
+            format!("邀请码：{}", if cfg.token.trim().is_empty() { "未填写" } else { "已填写" }),
+            format!("托管中：{}", s("running")),
+            format!("状态：{}", s("status_zh")),
+            format!("对局：game_id={} 回合={}", s("game_id"), s("turn")),
+            format!(
+                "游戏状态：{}",
+                game.get("status").and_then(|v| v.as_str()).unwrap_or("未知")
+            ),
+            format!("托管文明：{}", s("selected_players")),
+            format!("已用额度：${}", s("used_usd")),
+            format!("最近错误：{}", s("fatal_error")),
+        ];
+        crate::diag::build_report(&extra)
     }
 
     pub fn start_session(self: &Arc<Self>, payload: &Value) -> Result<Value, String> {
@@ -874,10 +903,11 @@ impl DesktopController {
                 if let Err(err) = run_res {
                     let user_stopped = this.inner.lock().unwrap().stop_requested;
                     if !user_stopped {
+                        crate::diag::append_log(&format!("[session fatal] {err}"));
                         this.spectator.push(&json!({
                             "kind": "fatal_error",
                             "error_type": "SessionError",
-                            "message": err.to_string(),
+                            "message": crate::diag::friendly_error(&err.to_string()),
                         }));
                     }
                 }

@@ -328,7 +328,7 @@ fn write_icon_and_res(out_dir: &Path) -> PathBuf {
     // RT_MANIFEST = 24 (ID 1): PerMonitorV2 DPI awareness + Win10/11 compatibility
     let manifest = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.0.4.0" processorArchitecture="amd64" name="h2o.civ6.ai.client" type="win32"/>
+  <assemblyIdentity version="0.0.5.0" processorArchitecture="amd64" name="h2o.civ6.ai.client" type="win32"/>
   <description>h2o Civ 6 Cloud AI Companion</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>

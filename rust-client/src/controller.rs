@@ -254,11 +254,10 @@ impl DesktopController {
         self.inner.lock().unwrap().settings.clone()
     }
 
-    pub fn sync_server_state(&self) -> Result<Value, String> {
-        let (server_url, tok) = {
-            let g = self.inner.lock().unwrap();
-            (g.settings.server_url.clone(), g.settings.token.trim().to_string())
-        };
+    /// Fetches `/v1/bootstrap` and the signed update manifest. Needs no invite code, so a player
+    /// whose code was rejected can still see and apply an update.
+    fn sync_bootstrap_and_update(&self) -> Result<(String, Value, Value), String> {
+        let server_url = self.inner.lock().unwrap().settings.server_url.clone();
         let base = normalize_http_base(&server_url)?;
         let boot = fetch_json(&format!("{base}/v1/bootstrap"), &[], 8)?;
         let cfg = boot
@@ -269,6 +268,25 @@ impl DesktopController {
         register_runtime_profile_overrides(cfg.get("native_profiles_override"));
         self.spectator.update_control(json!({"bootstrap": cfg}));
 
+        let min_cv = cfg.get("min_client_version").and_then(|v| v.as_str());
+        let upd = check_for_update(&base, VERSION, min_cv, &self.public_key_b64)?;
+        let manifest = upd.get("manifest").filter(|v| !v.is_null()).cloned();
+        let mut upd_public = upd.as_object().cloned().unwrap_or_default();
+        upd_public.remove("manifest");
+        let upd_val = Value::Object(upd_public);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.latest_manifest = manifest;
+        }
+        self.spectator.update_control(json!({"update": upd_val}));
+        Ok((base, cfg, upd_val))
+    }
+
+    /// Bootstrap + update check first, then the invite code (`/v1/me`). An invalid code is still
+    /// an error, but only after the update banner has been refreshed.
+    pub fn sync_server_state(&self) -> Result<Value, String> {
+        let (base, cfg, upd_val) = self.sync_bootstrap_and_update()?;
+        let tok = self.inner.lock().unwrap().settings.token.trim().to_string();
         let mut account = Value::Null;
         if !tok.is_empty() {
             let auth = format!("Bearer {tok}");
@@ -285,19 +303,6 @@ impl DesktopController {
             "account": account,
             "token_configured": !tok.is_empty(),
         }));
-
-        let min_cv = cfg.get("min_client_version").and_then(|v| v.as_str());
-        let upd = check_for_update(&base, VERSION, min_cv, &self.public_key_b64)?;
-        let manifest = upd.get("manifest").filter(|v| !v.is_null()).cloned();
-        let mut upd_public = upd.as_object().cloned().unwrap_or_default();
-        upd_public.remove("manifest");
-        let upd_val = Value::Object(upd_public);
-
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.latest_manifest = manifest;
-        }
-        self.spectator.update_control(json!({"update": upd_val}));
         Ok(json!({
             "bootstrap": cfg,
             "account": account,
@@ -609,16 +614,15 @@ impl DesktopController {
             }
 
             "/api/update/check" => {
-                let synced = self.sync_server_state()?;
-                let mut resp = synced.as_object().cloned().unwrap_or_default();
-                resp.insert("ok".into(), json!(true));
-                Ok(Value::Object(resp))
+                // Version check only: an invalid or expired invite code must not block updating.
+                let (_, cfg, upd_val) = self.sync_bootstrap_and_update()?;
+                Ok(json!({"ok": true, "bootstrap": cfg, "update": upd_val}))
             }
 
             "/api/update/apply" => {
                 let mut mf = self.inner.lock().unwrap().latest_manifest.clone();
                 if mf.is_none() {
-                    self.sync_server_state()?;
+                    self.sync_bootstrap_and_update()?;
                     mf = self.inner.lock().unwrap().latest_manifest.clone();
                 }
                 let Some(manifest) = mf else {
@@ -1231,6 +1235,78 @@ mod tests {
         let err = ctrl.handle_action("/api/game/restart", json!({})).unwrap_err();
         assert!(err.contains("不需要重启"));
         assert_eq!(env.terminate_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn update_check_works_with_rejected_invite_code() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        use crate::updater::canonical_manifest_bytes;
+
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let sk = SigningKey::from_bytes(&secret);
+        let pub_b64 = B64.encode(sk.verifying_key().to_bytes());
+        let mut mf = json!({
+            "version": "9.9.9",
+            "min_required_version": "0.0.1",
+            "url": "/v1/releases/app.exe",
+            "sha256": "a".repeat(64),
+            "size": 10,
+            "release_notes_zh": "new",
+        });
+        let sig = sk.sign(&canonical_manifest_bytes(&mf).unwrap());
+        mf["signature"] = Value::String(B64.encode(sig.to_bytes()));
+
+        let srv = Server::http("127.0.0.1:0").unwrap();
+        let port = srv.server_addr().to_ip().unwrap().port();
+        let me_calls = Arc::new(AtomicU64::new(0));
+        let me_calls_bg = Arc::clone(&me_calls);
+        let srv_handle = thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok(Some(req)) = srv.recv_timeout(Duration::from_secs(3)) else { break };
+                let (code, body) = match req.url() {
+                    "/v1/bootstrap" => (200, json!({"config": {"default_map_mode": "fog", "min_client_version": "0.0.1"}})),
+                    "/v1/update/manifest.json" => (200, mf.clone()),
+                    "/v1/me" => {
+                        me_calls_bg.fetch_add(1, Ordering::SeqCst);
+                        (401, json!({"ok": false, "error": "Invalid bearer token"}))
+                    }
+                    _ => (404, json!({"error": "404"})),
+                };
+                let resp = Response::from_string(body.to_string())
+                    .with_status_code(code)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+                let _ = req.respond(resp);
+            }
+        });
+
+        let st = SpectatorState::new(Some(HashMap::new()), false);
+        let ctrl = DesktopController::with_env(
+            st.clone(),
+            ClientSettings {
+                server_url: format!("http://127.0.0.1:{port}"),
+                token: "civ6_revoked".into(),
+                remember_token: true,
+                map_mode: "fog".into(),
+            },
+            FakeEnv::new(100.0),
+            false,
+            &pub_b64,
+        );
+
+        // Full sync still reports the bad invite code, but only after publishing the update banner.
+        let err = ctrl.sync_server_state().unwrap_err();
+        assert!(err.contains("邀请码验证失败"), "{err}");
+        assert_eq!(st.snapshot()["update"]["available"], json!(true));
+
+        // "检查更新" never touches the invite code.
+        let calls_before = me_calls.load(Ordering::SeqCst);
+        let res = ctrl.handle_action("/api/update/check", json!({})).unwrap();
+        assert_eq!(res["update"]["available"], json!(true));
+        assert_eq!(res["update"]["latest_version"], json!("9.9.9"));
+        assert_eq!(me_calls.load(Ordering::SeqCst), calls_before);
+        drop(ctrl);
+        let _ = srv_handle.join();
     }
 
     #[test]

@@ -455,7 +455,7 @@
     .pill.gray   { background: var(--gray-soft); color: var(--gray-text); border-color: var(--gray-border); }
     .pill-wrap { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 
-    /* Settings Form (compact single-row token bar + collapsible advanced) */
+    /* Settings Form (token bar + always-visible server / map fields) */
     .cfg-main-row {
       display: flex;
       align-items: center;
@@ -465,7 +465,6 @@
       border-top: 1px solid var(--border);
       flex-wrap: wrap;
     }
-    .cfg-main-row[hidden] { display: none; }
     .cfg-main-row input[type="password"] { flex: 1 1 260px; min-width: 180px; }
     .adv-cfg {
       display: grid;
@@ -476,7 +475,6 @@
       padding-top: 10px;
       border-top: 1px dashed var(--border);
     }
-    .adv-cfg[hidden] { display: none; }
     @media (max-width: 640px) {
       .adv-cfg { grid-template-columns: 1fr; }
     }
@@ -1099,13 +1097,11 @@
           <span id="cfg-status-pill" class="pill amber">待填写</span>
           <span id="cfg-summary" class="muted num"></span>
         </div>
-        <button id="toggle-cfg-btn" class="sm" data-action="toggle-settings" type="button">收起</button>
       </div>
       <form id="settings-form" class="cfg-main-row" novalidate>
         <input id="inp-token" type="password" autocomplete="off" placeholder="粘贴邀请码（如 civ6_...）" />
         <button id="btn-save-settings" class="primary" type="submit">验证并保存</button>
-        <button id="toggle-adv-btn" class="sm" data-action="toggle-adv" type="button">高级</button>
-        <div id="adv-settings" class="adv-cfg" hidden>
+        <div id="adv-settings" class="adv-cfg">
           <label class="field">服务器地址
             <input id="inp-server" type="url" placeholder="https://civ6.wangyufeng.org" />
           </label>
@@ -1348,8 +1344,6 @@
     let pollInFlight = false;
     let isShuttingDown = false;
 
-    let cfgOpen = null;
-    let advOpen = false;
     // Restart force-closes the game, so the first click only arms the button.
     let restartArmedAt = 0;
     let settingsHydrated = false;
@@ -1518,21 +1512,7 @@
       return data;
     }
 
-    // Settings Visibility & Actions
-    function syncSettingsVisibility() {
-      const form = $('settings-form');
-      const btn = $('toggle-cfg-btn');
-      form.hidden = !cfgOpen;
-      btn.textContent = cfgOpen ? '收起' : '修改';
-    }
-
-    function syncAdvVisibility() {
-      const adv = $('adv-settings');
-      const btn = $('toggle-adv-btn');
-      if (adv) adv.hidden = !advOpen;
-      if (btn) btn.textContent = advOpen ? '收起高级' : '高级';
-    }
-
+    // Settings Actions
     function switchLiveTab(tab) {
       if (!['overview', 'plans', 'events'].includes(tab)) return;
       activeLiveTab = tab;
@@ -1569,8 +1549,6 @@
         $('inp-token').value = '';
         dirtyFields.server = false;
         dirtyFields.map = false;
-        cfgOpen = false;
-        syncSettingsVisibility();
         showToast('连接配置验证通过，已保存设置。');
         await refresh(true);
       } catch (e) {
@@ -2341,10 +2319,6 @@
         : '粘贴邀请码（如 civ6_...）';
       settingsHydrated = true;
 
-      if (cfgOpen === null) cfgOpen = !data.token_configured;
-      syncSettingsVisibility();
-      syncAdvVisibility();
-
       // Top bar badges & status dot
       const acct = data.account;
       $('badge-acct').textContent = acct
@@ -2597,12 +2571,6 @@
           closeExitModal();
         } else if (act === 'confirm-exit') {
           performShutdown(actionEl);
-        } else if (act === 'toggle-settings') {
-          cfgOpen = !cfgOpen;
-          syncSettingsVisibility();
-        } else if (act === 'toggle-adv') {
-          advOpen = !advOpen;
-          syncAdvVisibility();
         } else if (act === 'launch-game') {
           handleLaunchGame(actionEl);
         } else if (act === 'restart-game') {

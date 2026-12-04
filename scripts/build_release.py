@@ -2,7 +2,7 @@
 
 Hardening pipeline:
 1. `rust-client/build.rs` compacts, zlib-compresses, and AES-256-GCM seals all 15 runtime
-   assets (`hooks/*.js`, `hooks/profiles/*.json`, `lua_ops/*.lua`, `spectator_ui.html`) into
+   assets (`assets/hooks/*.js`, `assets/hooks/profiles/*.json`, `assets/lua_ops/*.lua`, `assets/spectator_ui.html`) into
    compile-time machine data with a 4-way XOR-split random key, plus embeds a crisp multi-size
    Win32 `.ico` and PerMonitorV2 DPI-aware manifest directly in the PE resources.
 2. `cargo build --release` compiles the entire client into a single native x86-64 Windows GUI
@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -29,10 +30,27 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUST_DIR = REPO_ROOT / "rust-client"
-sys.path.insert(0, str(REPO_ROOT))
 
-from civ6_ai_client import APP_NAME_ZH, __version__  # noqa: E402
-from civ6_ai_client.updater import canonical_manifest_bytes  # noqa: E402
+# Fields covered by the Ed25519 signature; must match `rust-client/src/updater.rs::canonical_manifest_bytes`.
+_MANIFEST_SIGNED_KEYS = ("version", "min_required_version", "url", "sha256", "size", "release_notes_zh")
+
+
+def _rust_const(name: str) -> str:
+    """Read a `pub const NAME: &str = "...";` from `rust-client/src/lib.rs` (single source of truth)."""
+    src = (RUST_DIR / "src" / "lib.rs").read_text(encoding="utf-8")
+    m = re.search(rf'pub const {name}: &str = "([^"]+)";', src)
+    if not m:
+        raise RuntimeError(f"{name} not found in rust-client/src/lib.rs")
+    return m.group(1)
+
+
+def canonical_manifest_bytes(manifest: dict[str, object]) -> bytes:
+    payload = {k: manifest.get(k) for k in _MANIFEST_SIGNED_KEYS if k in manifest}
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+APP_NAME_ZH = _rust_const("APP_NAME_ZH")
+__version__ = _rust_const("VERSION")
 
 # Strings unique to our 15 encrypted runtime assets (hooks/*.js, hooks/profiles/*.json,
 # lua_ops/*.lua, spectator_ui.html) that must NEVER appear in plaintext inside the release PE.
@@ -104,6 +122,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = ap.parse_args(argv)
+
+    cargo_ver = re.search(r'^version = "([^"]+)"', (RUST_DIR / "Cargo.toml").read_text(encoding="utf-8"), re.M)
+    if not cargo_ver or cargo_ver.group(1) != __version__:
+        raise RuntimeError(f"Cargo.toml version {cargo_ver and cargo_ver.group(1)} != lib.rs VERSION {__version__}")
+    if args.version != __version__:
+        raise RuntimeError(f"--version {args.version} != lib.rs VERSION {__version__}; bump rust-client first")
 
     cargo = _find_cargo()
     env = dict(os.environ)

@@ -1163,6 +1163,7 @@
 
       <div id="civ-wait-box" class="civ-wait-box">
         <button id="btn-launch" class="primary lg" data-action="launch-game" type="button" style="display:none;">一键启动《文明 6》</button>
+        <button id="btn-restart" class="primary lg" data-action="restart-game" type="button" style="display:none;">关闭游戏并重新启动</button>
         <div id="civ-wait-txt" class="civ-wait-txt">正在检测《文明 6》运行状态...</div>
       </div>
 
@@ -1349,6 +1350,8 @@
 
     let cfgOpen = null;
     let advOpen = false;
+    // Restart force-closes the game, so the first click only arms the button.
+    let restartArmedAt = 0;
     let settingsHydrated = false;
     const dirtyFields = { server: false, map: false };
 
@@ -1650,6 +1653,26 @@
         await refresh(true);
       } catch (e) {
         showErr(e.message);
+      }
+    }
+
+    async function handleRestartGame(btn) {
+      if (Date.now() - restartArmedAt > 6000) {
+        restartArmedAt = Date.now();
+        btn.textContent = '再点一次确认（游戏会被直接关闭，未保存的进度会丢失）';
+        return;
+      }
+      restartArmedAt = 0;
+      try {
+        await withBusy(btn, '正在关闭并重启...', async () => {
+          await postApi('/api/game/restart');
+        });
+        showToast('已重新启动《文明 6》，进入单人游戏后会自动识别文明列表。', 5000);
+        await refresh(true);
+      } catch (e) {
+        showErr(e.message);
+      } finally {
+        btn.textContent = '关闭游戏并重新启动';
       }
     }
 
@@ -2408,10 +2431,14 @@
           txt: '正在加载存档...',
           wait: '进入地图画面后会自动列出可选的电脑文明',
         },
-        running_no_tuner: {
+        running_no_tuner: (g.tuner_option === 'enabled') ? {
           dot: 'warn',
-          txt: '检测到手动打开的《文明 6》',
-          wait: '请先关闭当前《文明 6》，关闭后点这里的按钮重新启动',
+          txt: '客户端连不上当前的《文明 6》',
+          wait: '这个游戏可能不是从客户端打开的（比如直接从 Steam 启动），点下方按钮让客户端关掉它并重新打开',
+        } : {
+          dot: 'warn',
+          txt: '游戏的调试接口（FireTuner）没打开',
+          wait: '客户端需要这个开关才能接管电脑文明。点下方按钮，客户端会关掉游戏、自动打开开关并重新启动',
         },
         menu: {
           dot: 'blue',
@@ -2437,6 +2464,14 @@
       $('game-dot').className = 'status-dot ' + gInfo.dot;
       $('game-state-txt').textContent = gInfo.txt;
       $('btn-launch').style.display = (g.status === 'not_running') ? 'inline-flex' : 'none';
+      const restartBtn = $('btn-restart');
+      if (g.status === 'running_no_tuner') {
+        restartBtn.style.display = 'inline-flex';
+      } else {
+        restartBtn.style.display = 'none';
+        restartArmedAt = 0;
+        if (!restartBtn.disabled) restartBtn.textContent = '关闭游戏并重新启动';
+      }
       $('settings-card').style.display = data.running ? 'none' : 'block';
       $('lobby-card').style.display = data.running ? 'none' : 'block';
 
@@ -2570,6 +2605,8 @@
           syncAdvVisibility();
         } else if (act === 'launch-game') {
           handleLaunchGame(actionEl);
+        } else if (act === 'restart-game') {
+          handleRestartGame(actionEl);
         } else if (act === 'refresh-game') {
           handleRefreshGame(actionEl);
         } else if (act === 'start-session') {

@@ -703,7 +703,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FRIDA_DEVKIT_DIR");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let pkg_dir = manifest_dir.parent().unwrap().join("civ6_ai_client");
+    let pkg_dir = manifest_dir.parent().unwrap().join("assets");
 
     let assets = collect_assets(&pkg_dir);
     write_vault(&out_dir, &assets);

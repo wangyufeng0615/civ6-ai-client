@@ -152,6 +152,13 @@ impl ControllerEnv for StaticReadyEnv {
     fn now_secs(&self) -> f64 { 100.0 }
     fn find_civ6_pids(&self) -> Result<Vec<u32>, String> { Ok(vec![1234]) }
     fn launch_civ6(&self) -> Result<u32, String> { Ok(1234) }
+    fn ensure_tuner_enabled(&self) -> Result<civ6_ai_client::civ6_locator::TunerEnsure, String> {
+        Ok(civ6_ai_client::civ6_locator::TunerEnsure::AlreadyEnabled)
+    }
+    fn read_tuner_option(&self) -> Result<civ6_ai_client::civ6_locator::TunerOption, String> {
+        Ok(civ6_ai_client::civ6_locator::TunerOption::Enabled)
+    }
+    fn terminate_civ6(&self) -> Result<usize, String> { Err("not expected in integration tests".into()) }
     fn probe_tuner(&self) -> TunerProbeResult {
         TunerProbeResult::Connected {
             states: HashSet::from(["InGame".into(), "GameCore_Tuner".into()]),

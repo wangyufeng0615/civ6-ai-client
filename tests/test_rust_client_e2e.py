@@ -1,7 +1,7 @@
 """Cross-language E2E & differential contract tests: Real Rust Client <-> Real Python `civ6-ai-server`.
 
 Verifies:
-1. DPAPI cross-compatibility between Python `settings.py` and Rust `settings.rs`.
+1. Rust `settings.rs` persists the invite token DPAPI-encrypted (never plaintext on disk).
 2. Real compiled Rust `civ6-ai-client.exe` talking over live HTTP + WebSocket to a real
    `civ6-ai-server` instance (`/v1/bootstrap`, `/v1/me`, `/v1/update/manifest.json`,
    `/v1/player/ticket`, `/v1/session` auth & upgrade, and `/api/app/shutdown` clean exit).
@@ -31,13 +31,11 @@ SERVER_REPO = CLIENT_REPO.parent / "civ6-ai-server"
 RUST_DEBUG_EXE = CLIENT_REPO / "rust-client" / "target" / "debug" / "civ6-ai-client.exe"
 RUST_RELEASE_EXE = CLIENT_REPO / "rust-client" / "target" / "release" / "civ6-ai-client.exe"
 
-sys.path.insert(0, str(CLIENT_REPO))
 if SERVER_REPO.is_dir():
     sys.path.insert(0, str(SERVER_REPO))
+sys.path.insert(0, str(CLIENT_REPO / "scripts"))
 
-from civ6_ai_client import __version__ as CLIENT_VERSION
-from civ6_ai_client.settings import load_settings as py_load_settings, save_settings as py_save_settings
-from civ6_ai_client.updater import PUBLIC_KEY_B64, canonical_manifest_bytes
+from build_release import __version__ as CLIENT_VERSION, canonical_manifest_bytes  # noqa: E402
 
 
 def _pick_rust_exe() -> Path:
@@ -137,20 +135,12 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 ws_srv.start()
                 srv_port = ws_srv.bound_port
 
-                # Pre-seed settings.json using PYTHON DPAPI so we also prove Python -> Rust DPAPI interoperability!
+                # Point the client at the local test server before it starts (no token yet).
                 settings_file = td_path / "settings.json"
-                py_save_settings(
-                    {
-                        "server_url": f"http://127.0.0.1:{srv_port}",
-                        "token": token,
-                        "remember_token": True,
-                        "map_mode": "live",
-                    },
-                    path=settings_file,
+                settings_file.write_text(
+                    json.dumps({"server_url": f"http://127.0.0.1:{srv_port}", "remember_token": True}),
+                    encoding="utf-8",
                 )
-                disk_raw = settings_file.read_text(encoding="utf-8")
-                self.assertIn("dpapi:", disk_raw)
-                self.assertNotIn(token, disk_raw)
 
                 ready_file = td_path / "ready.txt"
                 proc = subprocess.Popen(
@@ -180,8 +170,30 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 self.assertIsNotNone(m)
                 csrf = m.group(1)
 
-                # 2. Wait for Rust client's initial sync against REAL civ6-ai-server
-                #    (proves Rust decrypted Python's DPAPI token + verified real Ed25519 manifest + authenticated /v1/me!)
+                post_hdrs = {
+                    "X-Civ6-CSRF": csrf,
+                    "Origin": client_base,
+                    "Sec-Fetch-Site": "same-origin",
+                }
+                # 2. Save server URL + invite token through the UI API; Rust must store the token DPAPI-encrypted.
+                code, res = _http_json(
+                    f"{client_base}/api/settings",
+                    method="POST",
+                    body={
+                        "server_url": f"http://127.0.0.1:{srv_port}",
+                        "token": token,
+                        "remember_token": True,
+                        "map_mode": "live",
+                    },
+                    headers=post_hdrs,
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(res["ok"])
+                disk_raw = settings_file.read_text(encoding="utf-8")
+                self.assertIn("dpapi:", disk_raw)
+                self.assertNotIn(token, disk_raw)
+
+                #    Sync against the REAL civ6-ai-server (real Ed25519 manifest check + authenticated /v1/me).
                 state = {}
                 dl2 = time.monotonic() + 6.0
                 while time.monotonic() < dl2:
@@ -198,12 +210,7 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 self.assertEqual(state["update"]["latest_version"], CLIENT_VERSION)
                 self.assertFalse(state["update"]["available"])
 
-                # 3. POST /api/settings from Rust -> saves DPAPI settings -> verify Python reads Rust's DPAPI back!
-                post_hdrs = {
-                    "X-Civ6-CSRF": csrf,
-                    "Origin": client_base,
-                    "Sec-Fetch-Site": "same-origin",
-                }
+                # 3. Partial settings update keeps the stored token.
                 code, res = _http_json(
                     f"{client_base}/api/settings",
                     method="POST",
@@ -212,9 +219,9 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
                 self.assertTrue(res["ok"])
-                reloaded_by_py = py_load_settings(path=settings_file)
-                self.assertEqual(reloaded_by_py["token"], token, "Python must decrypt Rust DPAPI token!")
-                self.assertEqual(reloaded_by_py["map_mode"], "terrain")
+                _, state = _http_json(f"{client_base}/api/state")
+                self.assertTrue(state["token_configured"], "partial update must keep the invite token")
+                self.assertEqual(state["map_mode"], "terrain")
 
                 # 4. Now publish the Ed25519-signed manifest in server DB and verify Rust checks & validates it!
                 db.set_config("update_manifest", manifest)

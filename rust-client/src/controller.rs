@@ -73,6 +73,9 @@ pub trait ControllerEnv: Send + Sync {
     fn now_secs(&self) -> f64;
     fn find_civ6_pids(&self) -> Result<Vec<u32>, String>;
     fn launch_civ6(&self) -> Result<u32, String>;
+    fn ensure_tuner_enabled(&self) -> Result<civ6_locator::TunerEnsure, String>;
+    fn read_tuner_option(&self) -> Result<civ6_locator::TunerOption, String>;
+    fn terminate_civ6(&self) -> Result<usize, String>;
     fn probe_tuner(&self) -> TunerProbeResult;
     fn open_url(&self, url: &str) -> Result<(), String>;
     fn save_settings_disk(&self, cfg: &ClientSettings) -> Result<(), String>;
@@ -104,6 +107,18 @@ impl ControllerEnv for RealControllerEnv {
     fn launch_civ6(&self) -> Result<u32, String> {
         let child = civ6_locator::launch_civ6_dx11("127.0.0.2")?;
         Ok(child.id())
+    }
+
+    fn ensure_tuner_enabled(&self) -> Result<civ6_locator::TunerEnsure, String> {
+        civ6_locator::ensure_tuner_enabled()
+    }
+
+    fn read_tuner_option(&self) -> Result<civ6_locator::TunerOption, String> {
+        civ6_locator::read_tuner_option()
+    }
+
+    fn terminate_civ6(&self) -> Result<usize, String> {
+        civ6_locator::terminate_civ6(Duration::from_secs(20))
     }
 
     fn probe_tuner(&self) -> TunerProbeResult {
@@ -290,6 +305,37 @@ impl DesktopController {
         }))
     }
 
+    /// Turns on FireTuner in `AppOptions.txt` (game must be closed), then launches Civ 6 DX11.
+    fn launch_game_with_tuner(&self) -> Result<Value, String> {
+        let tuner = match self.env.ensure_tuner_enabled()? {
+            civ6_locator::TunerEnsure::AlreadyEnabled => "already_enabled",
+            civ6_locator::TunerEnsure::Enabled { backup } => {
+                crate::diag::append_log(&format!(
+                    "[game] enabled FireTuner in AppOptions.txt (backup: {})",
+                    backup.display()
+                ));
+                "enabled_now"
+            }
+            civ6_locator::TunerEnsure::FileMissing => {
+                crate::diag::append_log("[game] AppOptions.txt missing (first run); game will create it");
+                "file_missing"
+            }
+        };
+        let pid = self.env.launch_civ6()?;
+        let now = self.env.now_secs();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.launched_at = Some(now);
+            if pid > 0 {
+                g.seen_pids.insert(pid, now);
+            }
+        }
+        self.spectator.update_control(json!({
+            "game": {"status": "launching", "turn": null, "game_id": null, "players": []}
+        }));
+        Ok(json!({"ok": true, "pid": pid, "tuner": tuner}))
+    }
+
     pub fn poll_game_once(&self, allow_while_starting: bool) -> Result<Value, String> {
         let _probe = self.probe_lock.lock().unwrap();
         let launched_at = {
@@ -351,7 +397,14 @@ impl DesktopController {
                 } else {
                     "running_no_tuner"
                 };
-                let info = json!({"status": status, "turn": null, "game_id": null, "players": []});
+                let mut info = json!({"status": status, "turn": null, "game_id": null, "players": []});
+                if status == "running_no_tuner" {
+                    // Tell the UI *why* FireTuner is silent: switch off vs. game not opened by us.
+                    info["tuner_option"] = match self.env.read_tuner_option() {
+                        Ok(opt) => json!(opt.code()),
+                        Err(e) => json!(format!("error: {e}")),
+                    };
+                }
                 self.spectator.update_control(json!({"game": info}));
                 Ok(info)
             }
@@ -520,19 +573,31 @@ impl DesktopController {
                             .to_string(),
                     );
                 }
-                let pid = self.env.launch_civ6()?;
-                let now = self.env.now_secs();
+                self.launch_game_with_tuner()
+            }
+
+            "/api/game/restart" => {
                 {
-                    let mut g = self.inner.lock().unwrap();
-                    g.launched_at = Some(now);
-                    if pid > 0 {
-                        g.seen_pids.insert(pid, now);
+                    let g = self.inner.lock().unwrap();
+                    if g.starting || g.session_active.load(Ordering::SeqCst) {
+                        return Err("托管进行中，不能重启游戏；请先停止托管。".to_string());
                     }
                 }
-                self.spectator.update_control(json!({
-                    "game": {"status": "launching", "turn": null, "game_id": null, "players": []}
-                }));
-                Ok(json!({"ok": true, "pid": pid}))
+                {
+                    let _probe = self.probe_lock.lock().unwrap();
+                    if let TunerProbeResult::Connected { .. } = self.env.probe_tuner() {
+                        return Err("游戏已经和客户端连上了，不需要重启。".to_string());
+                    }
+                }
+                let closed = self.env.terminate_civ6()?;
+                crate::diag::append_log(&format!("[game] restart: closed {closed} CivilizationVI.exe process(es)"));
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.seen_pids.clear();
+                    g.tuner_ok_pids.clear();
+                    g.launched_at = None;
+                }
+                self.launch_game_with_tuner()
             }
 
             "/api/game/refresh" => {
@@ -987,6 +1052,9 @@ mod tests {
         probe_mode: Mutex<u8>, // 0=io_err, 1=menu, 2=ingame
         opened_urls: Mutex<Vec<String>>,
         saved_cfgs: Mutex<Vec<ClientSettings>>,
+        tuner_opt: Mutex<civ6_locator::TunerOption>,
+        ensure_calls: AtomicU64,
+        terminate_calls: AtomicU64,
     }
 
     impl FakeEnv {
@@ -997,6 +1065,9 @@ mod tests {
                 probe_mode: Mutex::new(0),
                 opened_urls: Mutex::new(vec![]),
                 saved_cfgs: Mutex::new(vec![]),
+                tuner_opt: Mutex::new(civ6_locator::TunerOption::Disabled),
+                ensure_calls: AtomicU64::new(0),
+                terminate_calls: AtomicU64::new(0),
             })
         }
         fn set_now(&self, t_sec: f64) {
@@ -1013,6 +1084,25 @@ mod tests {
         }
         fn launch_civ6(&self) -> Result<u32, String> {
             Ok(4242)
+        }
+        fn ensure_tuner_enabled(&self) -> Result<civ6_locator::TunerEnsure, String> {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            let mut opt = self.tuner_opt.lock().unwrap();
+            if *opt == civ6_locator::TunerOption::Enabled {
+                return Ok(civ6_locator::TunerEnsure::AlreadyEnabled);
+            }
+            *opt = civ6_locator::TunerOption::Enabled;
+            Ok(civ6_locator::TunerEnsure::Enabled { backup: PathBuf::from("AppOptions.txt.h2o-backup") })
+        }
+        fn read_tuner_option(&self) -> Result<civ6_locator::TunerOption, String> {
+            Ok(self.tuner_opt.lock().unwrap().clone())
+        }
+        fn terminate_civ6(&self) -> Result<usize, String> {
+            self.terminate_calls.fetch_add(1, Ordering::SeqCst);
+            let mut p = self.pids.lock().unwrap();
+            let n = p.len();
+            p.clear();
+            Ok(n)
         }
         fn probe_tuner(&self) -> TunerProbeResult {
             match *self.probe_mode.lock().unwrap() {
@@ -1069,6 +1159,8 @@ mod tests {
 
         let res = ctrl.handle_action("/api/game/launch", json!({})).unwrap();
         assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["tuner"], json!("enabled_now"));
+        assert_eq!(env.ensure_calls.load(Ordering::SeqCst), 1);
         assert_eq!(st.snapshot()["game"]["status"], "launching");
 
         // Steam handoff empty PID within 15s -> launching
@@ -1080,9 +1172,11 @@ mod tests {
         env.set_now(1020.0);
         assert_eq!(ctrl.poll_game_once(false).unwrap()["status"], "launching");
 
-        // Past 90s grace -> running_no_tuner
+        // Past 90s grace -> running_no_tuner, reporting the AppOptions switch state
         env.set_now(1100.0);
-        assert_eq!(ctrl.poll_game_once(false).unwrap()["status"], "running_no_tuner");
+        let info = ctrl.poll_game_once(false).unwrap();
+        assert_eq!(info["status"], "running_no_tuner");
+        assert_eq!(info["tuner_option"], "enabled");
 
         // FireTuner reaches menu, then transient freeze -> loading
         *env.probe_mode.lock().unwrap() = 1;
@@ -1092,6 +1186,48 @@ mod tests {
         *env.probe_mode.lock().unwrap() = 0;
         env.set_now(1110.0);
         assert_eq!(ctrl.poll_game_once(false).unwrap()["status"], "loading");
+    }
+
+    #[test]
+    fn restart_enables_tuner_then_relaunches() {
+        let st = SpectatorState::new(Some(HashMap::new()), false);
+        let env = FakeEnv::new(2000.0);
+        let ctrl = DesktopController::with_env(
+            st.clone(),
+            ClientSettings {
+                server_url: "https://example.org".into(),
+                token: "civ6_tok".into(),
+                remember_token: true,
+                map_mode: "fog".into(),
+            },
+            env.clone(),
+            false,
+            PUBLIC_KEY_B64,
+        );
+
+        // Game opened outside the client long ago with FireTuner switched off.
+        *env.pids.lock().unwrap() = vec![77];
+        env.set_now(2001.0);
+        ctrl.poll_game_once(false).unwrap();
+        env.set_now(2100.0);
+        let info = ctrl.poll_game_once(false).unwrap();
+        assert_eq!(info["status"], "running_no_tuner");
+        assert_eq!(info["tuner_option"], "disabled");
+
+        // Plain launch refuses while the game runs.
+        assert!(ctrl.handle_action("/api/game/launch", json!({})).is_err());
+
+        let res = ctrl.handle_action("/api/game/restart", json!({})).unwrap();
+        assert_eq!(res["tuner"], json!("enabled_now"));
+        assert_eq!(env.terminate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(st.snapshot()["game"]["status"], "launching");
+
+        // Restart is refused once FireTuner answers.
+        *env.pids.lock().unwrap() = vec![4242];
+        *env.probe_mode.lock().unwrap() = 1;
+        let err = ctrl.handle_action("/api/game/restart", json!({})).unwrap_err();
+        assert!(err.contains("不需要重启"));
+        assert_eq!(env.terminate_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

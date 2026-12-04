@@ -225,6 +225,186 @@ pub fn launch_civ6_dx11(tuner_ip: &str) -> Result<Child, String> {
         .map_err(|e| format!("启动文明6失败: {e}"))
 }
 
+/// State of the `EnableTuner` switch in Civ 6's `AppOptions.txt` (FireTuner only listens when it is `1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunerOption {
+    Enabled,
+    Disabled,
+    /// No active `EnableTuner` line in the file (game default is off).
+    Absent,
+    /// The game has never run on this account, so `AppOptions.txt` does not exist yet.
+    FileMissing,
+}
+
+impl TunerOption {
+    pub fn code(&self) -> &'static str {
+        match self {
+            TunerOption::Enabled => "enabled",
+            TunerOption::Disabled => "disabled",
+            TunerOption::Absent => "absent",
+            TunerOption::FileMissing => "file_missing",
+        }
+    }
+}
+
+/// Outcome of `ensure_tuner_enabled`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunerEnsure {
+    AlreadyEnabled,
+    /// File rewritten with `EnableTuner 1`; the original was copied to `backup`.
+    Enabled { backup: PathBuf },
+    /// `AppOptions.txt` does not exist yet; the game creates it on first run.
+    FileMissing,
+}
+
+pub fn app_options_path() -> Result<PathBuf, String> {
+    let local = std::env::var("LOCALAPPDATA").map_err(|_| "读取 LOCALAPPDATA 环境变量失败".to_string())?;
+    if local.trim().is_empty() {
+        return Err("LOCALAPPDATA 环境变量为空".to_string());
+    }
+    Ok(PathBuf::from(local)
+        .join("Firaxis Games")
+        .join("Sid Meier's Civilization VI")
+        .join("AppOptions.txt"))
+}
+
+/// Returns the value token of the active (non-`;`-comment) `EnableTuner` line, if any.
+fn active_tuner_value(line: &str) -> Option<&str> {
+    let t = line.trim();
+    if t.starts_with(';') {
+        return None;
+    }
+    let mut it = t.split_whitespace();
+    let key = it.next()?;
+    if !key.eq_ignore_ascii_case("EnableTuner") {
+        return None;
+    }
+    Some(it.next().unwrap_or(""))
+}
+
+pub fn parse_tuner_option(text: &str) -> TunerOption {
+    // The game reads options top to bottom; the last active line wins.
+    match text.lines().filter_map(active_tuner_value).last() {
+        Some("1") => TunerOption::Enabled,
+        Some(_) => TunerOption::Disabled,
+        None => TunerOption::Absent,
+    }
+}
+
+/// Rewrites every active `EnableTuner` line to `1` (or appends one), keeping all other bytes and the
+/// file's line endings unchanged. Returns `None` when the text already enables the tuner.
+pub fn enable_tuner_in_text(text: &str) -> Option<String> {
+    if parse_tuner_option(text) == TunerOption::Enabled
+        && text.lines().filter_map(active_tuner_value).all(|v| v == "1")
+    {
+        return None;
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut replaced = false;
+    for seg in text.split_inclusive('\n') {
+        let body = seg.trim_end_matches(['\r', '\n']);
+        let ending = &seg[body.len()..];
+        if active_tuner_value(body).is_some() {
+            let indent = &body[..body.len() - body.trim_start().len()];
+            out.push_str(indent);
+            out.push_str("EnableTuner 1");
+            out.push_str(ending);
+            replaced = true;
+        } else {
+            out.push_str(seg);
+        }
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push_str(";Enable FireTuner (h2o Civ6 AI client).");
+        out.push_str(eol);
+        out.push_str("EnableTuner 1");
+        out.push_str(eol);
+    }
+    Some(out)
+}
+
+pub fn read_tuner_option_at(path: &Path) -> Result<TunerOption, String> {
+    match fs::read(path) {
+        Ok(raw) => {
+            let text = String::from_utf8(raw)
+                .map_err(|_| format!("{} 不是 UTF-8/ASCII 文本，无法识别 FireTuner 开关", path.display()))?;
+            Ok(parse_tuner_option(&text))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TunerOption::FileMissing),
+        Err(e) => Err(format!("读取 {} 失败：{e}", path.display())),
+    }
+}
+
+pub fn read_tuner_option() -> Result<TunerOption, String> {
+    read_tuner_option_at(&app_options_path()?)
+}
+
+/// Turns on FireTuner in `AppOptions.txt` before launch. Must only run while the game is closed:
+/// the game reads the file once at startup.
+pub fn ensure_tuner_enabled_at(path: &Path) -> Result<TunerEnsure, String> {
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TunerEnsure::FileMissing),
+        Err(e) => return Err(format!("读取 {} 失败：{e}", path.display())),
+    };
+    let text = String::from_utf8(raw)
+        .map_err(|_| format!("{} 不是 UTF-8/ASCII 文本，无法自动开启 FireTuner", path.display()))?;
+    let Some(updated) = enable_tuner_in_text(&text) else {
+        return Ok(TunerEnsure::AlreadyEnabled);
+    };
+    let backup = path.with_file_name("AppOptions.txt.h2o-backup");
+    fs::write(&backup, text.as_bytes())
+        .map_err(|e| format!("备份 {} 失败：{e}", path.display()))?;
+    fs::write(path, updated.as_bytes()).map_err(|e| {
+        format!(
+            "自动开启 FireTuner 失败：写入 {} 出错（{e}）。请检查该文件是否被设为只读，或手动把其中的 EnableTuner 改成 1。",
+            path.display()
+        )
+    })?;
+    if read_tuner_option_at(path)? != TunerOption::Enabled {
+        return Err(format!("写入后复查 {} 仍未开启 FireTuner", path.display()));
+    }
+    Ok(TunerEnsure::Enabled { backup })
+}
+
+pub fn ensure_tuner_enabled() -> Result<TunerEnsure, String> {
+    ensure_tuner_enabled_at(&app_options_path()?)
+}
+
+/// Force-closes every running `CivilizationVI.exe` and waits up to `wait` for them to exit.
+pub fn terminate_civ6(wait: std::time::Duration) -> Result<usize, String> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let pids = find_civ6_pids()?;
+    for &pid in &pids {
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                return Err(format!(
+                    "关闭《文明 6》失败（进程 {pid}，Win32 错误 {}）。游戏可能是以管理员身份运行的，请手动关闭游戏。",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let ok = TerminateProcess(h, 1);
+            CloseHandle(h);
+            if ok == 0 {
+                return Err(format!("关闭《文明 6》失败（进程 {pid}）：{}", std::io::Error::last_os_error()));
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + wait;
+    while !find_civ6_pids()?.is_empty() {
+        if std::time::Instant::now() >= deadline {
+            return Err("《文明 6》在规定时间内没有退出，请手动关闭游戏后再试。".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(pids.len())
+}
+
 pub fn sha256_file(path: &Path) -> Result<(String, u64), String> {
     let data = fs::read(path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
     let len = data.len() as u64;
@@ -653,6 +833,50 @@ pub fn load_or_build_zh_dict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuner_option_parse_and_rewrite() {
+        let crlf = ";Enable FireTuner.\r\nEnableTuner 0\r\n\r\n;Other\r\nFoo 1\r\n";
+        assert_eq!(parse_tuner_option(crlf), TunerOption::Disabled);
+        let fixed = enable_tuner_in_text(crlf).unwrap();
+        assert_eq!(fixed, ";Enable FireTuner.\r\nEnableTuner 1\r\n\r\n;Other\r\nFoo 1\r\n");
+        assert_eq!(parse_tuner_option(&fixed), TunerOption::Enabled);
+        assert!(enable_tuner_in_text(&fixed).is_none());
+
+        // Commented-only line counts as absent; append keeps the existing line ending.
+        let commented = ";EnableTuner 1\nFoo 2";
+        assert_eq!(parse_tuner_option(commented), TunerOption::Absent);
+        assert_eq!(
+            enable_tuner_in_text(commented).unwrap(),
+            ";EnableTuner 1\nFoo 2\n;Enable FireTuner (h2o Civ6 AI client).\nEnableTuner 1\n"
+        );
+
+        // Duplicate active lines: last wins when reading, all get fixed when writing.
+        let dup = "EnableTuner 1\n  enabletuner   0\n";
+        assert_eq!(parse_tuner_option(dup), TunerOption::Disabled);
+        assert_eq!(enable_tuner_in_text(dup).unwrap(), "EnableTuner 1\n  EnableTuner 1\n");
+    }
+
+    #[test]
+    fn ensure_tuner_enabled_backs_up_and_rewrites() {
+        let dir = std::env::temp_dir().join(format!("civ6_appopt_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("AppOptions.txt");
+        assert_eq!(read_tuner_option_at(&path).unwrap(), TunerOption::FileMissing);
+        assert_eq!(ensure_tuner_enabled_at(&path).unwrap(), TunerEnsure::FileMissing);
+        assert!(!path.exists());
+
+        fs::write(&path, "A 1\r\nEnableTuner 0\r\n").unwrap();
+        match ensure_tuner_enabled_at(&path).unwrap() {
+            TunerEnsure::Enabled { backup } => {
+                assert_eq!(fs::read_to_string(backup).unwrap(), "A 1\r\nEnableTuner 0\r\n");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A 1\r\nEnableTuner 1\r\n");
+        assert_eq!(ensure_tuner_enabled_at(&path).unwrap(), TunerEnsure::AlreadyEnabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn vdf_parser_hash_fail_closed_and_toolhelp_pids() {

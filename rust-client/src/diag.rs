@@ -3,7 +3,9 @@
 //!
 //! The report never contains the invite token, API keys or the contents of `settings.json`.
 
-use crate::civ6_locator::{find_civ6_exe, find_civ6_pids, find_civ6_root, sha256_file, GAMECORE_REL};
+use crate::civ6_locator::{
+    find_civ6_exe, find_civ6_pids, find_civ6_root, sha256_file, TunerOption, GAMECORE_REL,
+};
 use crate::native_hooks::{resolve_build_profile, CURRENT_STEAM_BUILD};
 use crate::settings::settings_dir;
 use crate::{APP_NAME_ZH, VERSION};
@@ -123,7 +125,7 @@ pub fn friendly_error(raw: &str) -> String {
     } else if any(&["未找到本地 steam《文明6》"]) {
         Some("没找到 Steam 版《文明6》。目前只支持 Steam 正版；如果装在非常规位置，可以在 Steam 里校验一次游戏文件后重试。")
     } else if any(&["firetuner", "tuner connect", "127.0.0.2:4318"]) {
-        Some("连不上游戏的调试接口（FireTuner）。请用客户端里的「一键启动」打开游戏；如果提示过要开启 FireTuner，改完后需要完全退出游戏再重新打开一次。")
+        Some("连不上游戏的调试接口（FireTuner）。请关掉《文明 6》，再用客户端里的「一键启动」打开游戏，客户端会自动打开 FireTuner 开关。")
     } else if any(&["frida", "access is denied", "拒绝访问", "unable to inject", "failed to attach"]) {
         Some("连接游戏进程失败，最常见的原因是杀毒软件（360、火绒、电脑管家、Windows 安全中心）拦截了。请把本客户端加入信任/白名单后重启客户端；如果游戏是用管理员身份启动的，客户端也需要右键「以管理员身份运行」。")
     } else if any(&["ismultiplayer", "multiplayer", "联机"]) {
@@ -298,6 +300,14 @@ pub fn game_install_lines() -> Vec<String> {
         (Some(Ok(_)), Err(e)) => format!("无校验配置：{e}"),
     };
     out.push(format!("GameCore_XP2 校验：{gc_check}"));
+    let tuner = match crate::civ6_locator::read_tuner_option() {
+        Ok(TunerOption::Enabled) => "已开启".to_string(),
+        Ok(TunerOption::Disabled) => "未开启（EnableTuner 不是 1）".to_string(),
+        Ok(TunerOption::Absent) => "未开启（没有 EnableTuner 这一行）".to_string(),
+        Ok(TunerOption::FileMissing) => "AppOptions.txt 不存在（游戏还没运行过）".to_string(),
+        Err(e) => format!("读取失败：{e}"),
+    };
+    out.push(format!("FireTuner 开关：{tuner}"));
     match find_civ6_pids() {
         Ok(p) if p.is_empty() => out.push("游戏进程：未运行".to_string()),
         Ok(p) => out.push(format!("游戏进程：运行中（{} 个）", p.len())),

@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     release_dir = dist_dir / "release"
     release_dir.mkdir(parents=True, exist_ok=True)
 
-    built_exe = dist_dir / f"{APP_NAME_ZH}.exe"
+    built_exe = dist_dir / f"{APP_NAME_ZH}-v{args.version}.exe"
     built_exe_updated = True
     try:
         shutil.copy2(rust_exe, built_exe)

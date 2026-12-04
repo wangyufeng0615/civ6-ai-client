@@ -306,6 +306,7 @@ impl DesktopController {
     }
 
     /// Turns on FireTuner in `AppOptions.txt` (game must be closed), then launches Civ 6 DX11.
+    /// Callers hold `probe_lock`.
     fn launch_game_with_tuner(&self) -> Result<Value, String> {
         let tuner = match self.env.ensure_tuner_enabled()? {
             civ6_locator::TunerEnsure::AlreadyEnabled => "already_enabled",
@@ -567,6 +568,8 @@ impl DesktopController {
             }
 
             "/api/game/launch" => {
+                // Held across the launch so an in-flight poll cannot overwrite `launching` with stale state.
+                let _probe = self.probe_lock.lock().unwrap();
                 if !self.env.find_civ6_pids()?.is_empty() {
                     return Err(
                         "检测到《文明 6》已在运行；如果是从 Steam 直接点开的，请先关闭后再点击一键启动。"
@@ -583,11 +586,11 @@ impl DesktopController {
                         return Err("托管进行中，不能重启游戏；请先停止托管。".to_string());
                     }
                 }
-                {
-                    let _probe = self.probe_lock.lock().unwrap();
-                    if let TunerProbeResult::Connected { .. } = self.env.probe_tuner() {
-                        return Err("游戏已经和客户端连上了，不需要重启。".to_string());
-                    }
+                // Held for probe + close + relaunch: a poll that started before the restart would
+                // otherwise publish its stale `running_no_tuner` over the new `launching` state.
+                let _probe = self.probe_lock.lock().unwrap();
+                if let TunerProbeResult::Connected { .. } = self.env.probe_tuner() {
+                    return Err("游戏已经和客户端连上了，不需要重启。".to_string());
                 }
                 let closed = self.env.terminate_civ6()?;
                 crate::diag::append_log(&format!("[game] restart: closed {closed} CivilizationVI.exe process(es)"));

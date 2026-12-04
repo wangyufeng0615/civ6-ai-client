@@ -299,7 +299,12 @@ impl WebSocketClient {
                     let code = frame.as_ref().map(|f| u16::from(f.code));
                     self.close();
                     if let Some(c) = code {
-                        if c != 1000 && c != 1001 {
+                        if c == 1001 || c == 4012 {
+                            return Err(WsError::Transport(format!(
+                                "Server draining or reloading (close code {c})"
+                            )));
+                        }
+                        if c != 1000 {
                             return Err(WsError::Fatal(format!(
                                 "Server closed connection with error code {c}"
                             )));

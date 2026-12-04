@@ -12,15 +12,17 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
-use tungstenite::{accept_hdr, Message};
+use tungstenite::{accept, accept_hdr, Message};
 
 /// 1. Verify our Rust Ed25519 verifier accepts the real Python-signed `dist/release/manifest.json`
 #[test]
@@ -443,4 +445,108 @@ fn live_https_and_wss_tls_handshake_against_sg_server() {
         "Expected HTTP auth rejection over valid TLS, got: {msg}"
     );
 }
+
+/// 7. Verify mid-session WebSocket Close 1001 (server drain/reload) triggers automatic seamless
+///    reconnect without clearing live spectator state or raising a fatal_error banner.
+#[test]
+fn controller_auto_reconnects_after_server_1001_drain_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pub_b64 = PUBLIC_KEY_B64.to_string();
+    let mf = json!({"available": false});
+    let ws_accepts = Arc::new(AtomicUsize::new(0));
+    let ws_accepts_bg = Arc::clone(&ws_accepts);
+
+    let srv = thread::spawn(move || {
+        listener.set_nonblocking(false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut peek = [0u8; 4096];
+            let Ok(n) = stream.peek(&mut peek) else { continue };
+            let head = String::from_utf8_lossy(&peek[..n]).to_string();
+            if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                let Ok(mut ws) = accept(stream) else { continue };
+                let idx = ws_accepts_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if idx == 1 {
+                    let _ = ws.send(Message::Text(
+                        json!({"kind": "event", "payload": {"kind": "status", "status_zh": "第1回合运行中"}}).to_string(),
+                    ));
+                    // Simulate graceful server drain/restart (close code 1001 Going Away)
+                    let _ = ws.close(Some(CloseFrame {
+                        code: CloseCode::Away,
+                        reason: "draining".into(),
+                    }));
+                    let _ = ws.flush();
+                } else {
+                    let _ = ws.send(Message::Text(
+                        json!({"kind": "event", "payload": {"kind": "status", "status_zh": "重连后继续运行"}}).to_string(),
+                    ));
+                    while let Ok(msg) = ws.read() {
+                        if msg.is_close() {
+                            let _ = ws.close(Some(CloseFrame {
+                                code: CloseCode::Normal,
+                                reason: "bye".into(),
+                            }));
+                            break;
+                        }
+                    }
+                    break;
+                }
+            } else {
+                let mut req_buf = vec![0u8; n];
+                let _ = stream.read(&mut req_buf);
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let body = match path {
+                    "/v1/bootstrap" => json!({"config": {"default_map_mode": "fog", "min_client_version": "0.0.1"}}).to_string(),
+                    "/v1/me" => json!({"account": {"label": "ok", "quota_usd": 5.0}}).to_string(),
+                    "/v1/update/manifest.json" => mf.to_string(),
+                    _ => json!({"error": "not found"}).to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let st = SpectatorState::new(Some(HashMap::new()), false);
+    let ctrl = DesktopController::with_env(
+        st.clone(),
+        ClientSettings {
+            server_url: format!("http://127.0.0.1:{port}"),
+            token: "civ6_tok_reconn".into(),
+            remember_token: true,
+            map_mode: "fog".into(),
+        },
+        Arc::new(StaticReadyEnv),
+        false,
+        &pub_b64,
+    );
+
+    ctrl.handle_action("/api/session/start", json!({"players": [1], "map_mode": "fog"}))
+        .unwrap();
+
+    let dl = Instant::now() + Duration::from_secs(8);
+    while ws_accepts.load(std::sync::atomic::Ordering::SeqCst) < 2 && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        ws_accepts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "Expected automatic reconnect after WS 1001 close"
+    );
+    thread::sleep(Duration::from_millis(120));
+    let snap = st.snapshot();
+    assert!(snap["fatal_error"].is_null(), "Unexpected fatal_error: {:?}", snap["fatal_error"]);
+    assert_eq!(snap["running"], json!(true));
+
+    ctrl.stop_session();
+    let _ = srv.join();
+}
+
 

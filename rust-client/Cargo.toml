@@ -1,6 +1,6 @@
 [package]
 name = "civ6-ai-client"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 description = "h2o Civilization VI Cloud AI Companion — Native Rust Windows Thin Client"
 license = "MIT"
@@ -51,12 +51,14 @@ windows-sys = { version = "0.59", features = [
 [build-dependencies]
 aes-gcm = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+hex = "0.4"
 rand = "0.8"
 serde_json = "1"
+sha2 = "0.10"
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
+lto = "fat"
 strip = true
 codegen-units = 1
 panic = "abort"

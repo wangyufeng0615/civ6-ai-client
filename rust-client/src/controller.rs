@@ -753,7 +753,7 @@ impl DesktopController {
             .name("civ6-ws-session".into())
             .spawn(move || {
                 let headers = vec![("Authorization".to_string(), auth_hdr)];
-                let backoff_secs: [u64; 3] = [2, 5, 10];
+                let backoff_secs: [u64; 6] = [2, 3, 5, 8, 12, 15];
                 let mut ever_connected = false;
                 let mut retry_idx: usize = 0;
 
@@ -766,6 +766,10 @@ impl DesktopController {
                         || low.contains("404")
                         || low.contains("426")
                 };
+                let is_fast_server_reload = |msg: &str| {
+                    let low = msg.to_ascii_lowercase();
+                    low.contains("503") || low.contains("1001") || low.contains("4012") || low.contains("draining")
+                };
 
                 let run_res: Result<(), crate::ws_transport::WsError> = loop {
                     if this.inner.lock().unwrap().stop_requested {
@@ -776,16 +780,21 @@ impl DesktopController {
                         Ok(ws) => ws,
                         Err(err) => {
                             let user_stopped = this.inner.lock().unwrap().stop_requested;
-                            let can_retry = ever_connected
-                                && !user_stopped
-                                && retry_idx < backoff_secs.len()
+                            let max_tries = if ever_connected { backoff_secs.len() } else { 2 };
+                            let can_retry = !user_stopped
+                                && retry_idx < max_tries
                                 && matches!(&err, crate::ws_transport::WsError::Transport(m) if !is_non_retryable_http(m));
                             if can_retry {
-                                let wait_s = backoff_secs[retry_idx];
+                                let fast = matches!(&err, crate::ws_transport::WsError::Transport(m) if is_fast_server_reload(m));
+                                let wait_s = if fast && retry_idx == 0 { 1 } else { backoff_secs[retry_idx] };
                                 retry_idx += 1;
                                 this.spectator.push(&json!({
                                     "kind": "status",
-                                    "status_zh": format!("网络波动，正在自动重连 ({retry_idx}/{})...", backoff_secs.len()),
+                                    "status_zh": if ever_connected {
+                                        format!("网络波动，正在自动重连 ({retry_idx}/{max_tries})...")
+                                    } else {
+                                        format!("云端繁忙，正在重试连接 ({retry_idx}/{max_tries})...")
+                                    },
                                 }));
                                 let mut elapsed_ms = 0u64;
                                 while elapsed_ms < wait_s * 1000 {
@@ -836,11 +845,16 @@ impl DesktopController {
                                 && retry_idx < backoff_secs.len()
                                 && matches!(&err, crate::ws_transport::WsError::Transport(m) if !is_non_retryable_http(m));
                             if can_retry {
-                                let wait_s = backoff_secs[retry_idx];
+                                let fast = matches!(&err, crate::ws_transport::WsError::Transport(m) if is_fast_server_reload(m));
+                                let wait_s = if fast && retry_idx == 0 { 1 } else { backoff_secs[retry_idx] };
                                 retry_idx += 1;
                                 this.spectator.push(&json!({
                                     "kind": "status",
-                                    "status_zh": format!("网络波动，正在自动重连 ({retry_idx}/{})...", backoff_secs.len()),
+                                    "status_zh": if fast {
+                                        format!("云端平滑切换中，正在无感重连 ({retry_idx}/{})...", backoff_secs.len())
+                                    } else {
+                                        format!("网络波动，正在自动重连 ({retry_idx}/{})...", backoff_secs.len())
+                                    },
                                 }));
                                 let mut elapsed_ms = 0u64;
                                 while elapsed_ms < wait_s * 1000 {

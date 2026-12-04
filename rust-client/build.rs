@@ -4,10 +4,11 @@ use aes_gcm::{
 };
 use flate2::{write::ZlibEncoder, Compression};
 use rand::RngCore;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const VAULT_AAD: &[u8] = b"h2o-civ6-ai-vault-v1";
@@ -327,7 +328,7 @@ fn write_icon_and_res(out_dir: &Path) -> PathBuf {
     // RT_MANIFEST = 24 (ID 1): PerMonitorV2 DPI awareness + Win10/11 compatibility
     let manifest = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.0.1.0" processorArchitecture="amd64" name="h2o.civ6.ai.client" type="win32"/>
+  <assemblyIdentity version="0.0.4.0" processorArchitecture="amd64" name="h2o.civ6.ai.client" type="win32"/>
   <description>h2o Civ 6 Cloud AI Companion</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -356,6 +357,348 @@ fn write_icon_and_res(out_dir: &Path) -> PathBuf {
     res_path
 }
 
+// --- Slim x86_64-only Frida embedded blob extractor (strips ~39 MB unused x86/iOS + zlib-compresses x64) ---
+
+fn find_frida_core_lib() -> Option<PathBuf> {
+    if let Ok(dir) = env::var("FRIDA_DEVKIT_DIR") {
+        let p = PathBuf::from(dir).join("frida-core.lib");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(flags) = env::var("CARGO_ENCODED_RUSTFLAGS") {
+        let parts: Vec<&str> = flags.split('\x1f').collect();
+        for (i, part) in parts.iter().enumerate() {
+            let candidate_dir = if let Some(rest) = part.strip_prefix("native=") {
+                Some(rest)
+            } else if let Some(rest) = part.strip_prefix("-Lnative=") {
+                Some(rest)
+            } else if *part == "-L" {
+                parts
+                    .get(i + 1)
+                    .and_then(|next| next.strip_prefix("native=").or(Some(*next)))
+            } else {
+                None
+            };
+            if let Some(d) = candidate_dir {
+                let p = PathBuf::from(d).join("frida-core.lib");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_ar_members(lib_path: &Path, suffixes: &[&str]) -> HashMap<String, Vec<u8>> {
+    let mut f = File::open(lib_path).expect("open frida-core.lib");
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).expect("read ar magic");
+    assert_eq!(&magic, b"!<arch>\n", "Invalid COFF archive magic");
+
+    let mut longnames = Vec::new();
+    let mut out = HashMap::new();
+    let mut hdr = [0u8; 60];
+
+    while out.len() < suffixes.len() {
+        let pos = f.stream_position().unwrap();
+        if pos % 2 == 1 {
+            let mut pad = [0u8; 1];
+            if f.read(&mut pad).unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        if f.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let raw_name = std::str::from_utf8(&hdr[..16]).unwrap_or("").trim();
+        let size: u64 = std::str::from_utf8(&hdr[48..58])
+            .unwrap_or("0")
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if raw_name == "//" {
+            longnames = vec![0u8; size as usize];
+            f.read_exact(&mut longnames).unwrap();
+            continue;
+        }
+        let resolved_name = if let Some(off_str) = raw_name.strip_prefix('/') {
+            if let Ok(off) = off_str.parse::<usize>() {
+                let end = longnames[off..]
+                    .iter()
+                    .position(|&b| b == 0 || b == b'\n')
+                    .map(|p| off + p)
+                    .unwrap_or(longnames.len());
+                String::from_utf8_lossy(&longnames[off..end]).into_owned()
+            } else {
+                raw_name.to_string()
+            }
+        } else {
+            raw_name.trim_end_matches('/').to_string()
+        };
+
+        if let Some(&matched) = suffixes.iter().find(|&&suf| resolved_name.ends_with(suf)) {
+            let mut buf = vec![0u8; size as usize];
+            f.read_exact(&mut buf).unwrap();
+            out.insert(matched.to_string(), buf);
+        } else {
+            f.seek(SeekFrom::Current(size as i64)).unwrap();
+        }
+    }
+    out
+}
+
+fn extract_coff_section_blobs<'a>(obj: &'a [u8], wanted: &[&str]) -> HashMap<String, &'a [u8]> {
+    let nsec = u16::from_le_bytes([obj[2], obj[3]]) as usize;
+    let sym_off = u32::from_le_bytes([obj[8], obj[9], obj[10], obj[11]]) as usize;
+    let nsym = u32::from_le_bytes([obj[12], obj[13], obj[14], obj[15]]) as usize;
+    let opt_sz = u16::from_le_bytes([obj[16], obj[17]]) as usize;
+
+    let mut sec_slices: Vec<(usize, usize)> = Vec::with_capacity(nsec);
+    let sec_base = 20 + opt_sz;
+    for s in 0..nsec {
+        let sh = &obj[sec_base + s * 40..sec_base + (s + 1) * 40];
+        let raw_sz = u32::from_le_bytes([sh[16], sh[17], sh[18], sh[19]]) as usize;
+        let raw_ptr = u32::from_le_bytes([sh[20], sh[21], sh[22], sh[23]]) as usize;
+        sec_slices.push((raw_ptr, raw_sz));
+    }
+
+    let str_off = sym_off + nsym * 18;
+    let mut by_sec: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
+    let mut i = 0usize;
+    while i < nsym {
+        let so = sym_off + i * 18;
+        let val = u32::from_le_bytes([obj[so + 8], obj[so + 9], obj[so + 10], obj[so + 11]]) as usize;
+        let secnum = i16::from_le_bytes([obj[so + 12], obj[so + 13]]);
+        let sclass = obj[so + 16];
+        let naux = obj[so + 17] as usize;
+        if sclass == 2 && secnum > 0 {
+            let name = if obj[so..so + 4] == [0, 0, 0, 0] {
+                let st = u32::from_le_bytes([obj[so + 4], obj[so + 5], obj[so + 6], obj[so + 7]]) as usize;
+                let end = obj[str_off + st..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|p| str_off + st + p)
+                    .unwrap_or(obj.len());
+                String::from_utf8_lossy(&obj[str_off + st..end]).into_owned()
+            } else {
+                let end = obj[so..so + 8].iter().position(|&b| b == 0).unwrap_or(8);
+                String::from_utf8_lossy(&obj[so..so + end]).into_owned()
+            };
+            by_sec.entry(secnum as usize).or_default().push((val, name));
+        }
+        i += 1 + naux;
+    }
+
+    let mut result = HashMap::new();
+    for (sec_idx, mut syms) in by_sec {
+        syms.sort_by_key(|(v, _)| *v);
+        let (raw_ptr, raw_sz) = sec_slices[sec_idx - 1];
+        for (idx, (start, name)) in syms.iter().enumerate() {
+            if wanted.contains(&name.as_str()) {
+                let end = syms.get(idx + 1).map(|(v, _)| *v).unwrap_or(raw_sz);
+                result.insert(name.clone(), &obj[raw_ptr + *start..raw_ptr + end]);
+            }
+        }
+    }
+    result
+}
+
+fn try_generate_slim_frida_blobs(out_dir: &Path) -> bool {
+    println!("cargo:rustc-check-cfg=cfg(frida_slim_blobs)");
+    println!("cargo:rerun-if-env-changed=CIV6_FULL_FRIDA_BLOBS");
+    if env::var("CIV6_FULL_FRIDA_BLOBS").as_deref() == Ok("1") {
+        return false;
+    }
+    let Some(lib_path) = find_frida_core_lib() else {
+        return false;
+    };
+
+    let blob_dir = out_dir.join("frida_x64");
+    fs::create_dir_all(&blob_dir).unwrap();
+    let rs_path = out_dir.join("frida_slim_blobs.rs");
+
+    let lib_meta = fs::metadata(&lib_path).unwrap();
+    let stamp_val = format!("{}:{}", lib_path.display(), lib_meta.len());
+    let stamp_path = blob_dir.join("stamp.txt");
+    let specs: &[(&str, &str, &str, &str)] = &[
+        (
+            "frida_data_agent_get_frida_agent_x86_64_dll_blob",
+            "_frida_data_agent_frida_agent_x86_64_dll",
+            "frida-agent-x86_64.dll",
+            "agent",
+        ),
+        (
+            "frida_data_agent_get_dbghelp_x86_64_dll_blob",
+            "_frida_data_agent_dbghelp_x86_64_dll",
+            "dbghelp-x86_64.dll",
+            "agent",
+        ),
+        (
+            "frida_data_agent_get_symsrv_x86_64_dll_blob",
+            "_frida_data_agent_symsrv_x86_64_dll",
+            "symsrv-x86_64.dll",
+            "agent",
+        ),
+        (
+            "frida_data_helper_get_frida_helper_x86_64_exe_blob",
+            "_frida_data_helper_frida_helper_x86_64_exe",
+            "frida-helper-x86_64.exe",
+            "helper",
+        ),
+    ];
+
+    let cache_valid = fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp_val.as_str())
+        && rs_path.is_file()
+        && specs
+            .iter()
+            .all(|(_, _, fname, _)| blob_dir.join(format!("{fname}.zlib")).is_file());
+
+    if !cache_valid {
+        let members = read_ar_members(
+            &lib_path,
+            &[
+                "frida-data-agent-blob.obj",
+                "frida-data-helper-process-blob.obj",
+                "frida-data-agent.c.obj",
+                "frida-data-helper-process.c.obj",
+            ],
+        );
+        let agent_blob = members
+            .get("frida-data-agent-blob.obj")
+            .expect("missing frida-data-agent-blob.obj");
+        let helper_blob = members
+            .get("frida-data-helper-process-blob.obj")
+            .expect("missing frida-data-helper-process-blob.obj");
+        let agent_c = members
+            .get("frida-data-agent.c.obj")
+            .expect("missing frida-data-agent.c.obj");
+        let helper_c = members
+            .get("frida-data-helper-process.c.obj")
+            .expect("missing frida-data-helper-process.c.obj");
+
+        let agent_slices = extract_coff_section_blobs(
+            agent_blob,
+            &[
+                "_frida_data_agent_frida_agent_x86_64_dll",
+                "_frida_data_agent_dbghelp_x86_64_dll",
+                "_frida_data_agent_symsrv_x86_64_dll",
+            ],
+        );
+        let helper_slices = extract_coff_section_blobs(
+            helper_blob,
+            &["_frida_data_helper_frida_helper_x86_64_exe"],
+        );
+
+        let mut code = String::from(
+            "use flate2::read::ZlibDecoder;\n\
+             use std::io::Read;\n\
+             use std::sync::OnceLock;\n\n\
+             #[repr(C)]\n\
+             pub struct FridaDataBlob {\n\
+                 pub name: *const u8,\n\
+                 pub data: *const u8,\n\
+                 pub size: u32,\n\
+                 pub uncompressed_size: u32,\n\
+                 pub sha256: *const u8,\n\
+             }\n\n\
+             static EMPTY_BYTES: [u8; 1] = [0];\n\
+             const EMPTY_SHA256: &[u8] = b\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\\0\";\n\n\
+             fn inflate_blob(slot: &'static OnceLock<Vec<u8>>, zbytes: &[u8], expected_len: usize) -> &'static [u8] {\n\
+                 slot.get_or_init(|| {\n\
+                     let mut dec = ZlibDecoder::new(zbytes);\n\
+                     let mut buf = Vec::with_capacity(expected_len);\n\
+                     dec.read_to_end(&mut buf).expect(\"inflate frida x64 blob\");\n\
+                     assert_eq!(buf.len(), expected_len, \"frida x64 blob size mismatch\");\n\
+                     buf\n\
+                 }).as_slice()\n\
+             }\n\n",
+        );
+
+        let mut keep_fns: Vec<String> = Vec::new();
+        for &(fn_name, sym_name, file_name, group) in specs {
+            let (raw, verifier) = if group == "agent" {
+                (*agent_slices.get(sym_name).expect("missing agent x64 slice"), agent_c.as_slice())
+            } else {
+                (*helper_slices.get(sym_name).expect("missing helper x64 slice"), helper_c.as_slice())
+            };
+            let digest = hex::encode(Sha256::digest(raw));
+            assert!(
+                verifier.windows(digest.len()).any(|w| w == digest.as_bytes()),
+                "SHA-256 mismatch for {file_name}: computed {digest} not found in frida-core.lib"
+            );
+
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(raw).unwrap();
+            let comp = enc.finish().unwrap();
+            let zpath = blob_dir.join(format!("{file_name}.zlib"));
+            fs::write(&zpath, &comp).unwrap();
+
+            let upper = file_name
+                .to_ascii_uppercase()
+                .replace(['-', '.'], "_");
+            code.push_str(&format!(
+                "static SLOT_{upper}: OnceLock<Vec<u8>> = OnceLock::new();\n\
+                 static ZDATA_{upper}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/frida_x64/{file_name}.zlib\"));\n\
+                 #[no_mangle]\n\
+                 pub unsafe extern \"C\" fn {fn_name}(out: *mut FridaDataBlob) {{\n\
+                     let bytes = inflate_blob(&SLOT_{upper}, ZDATA_{upper}, {raw_len});\n\
+                     *out = FridaDataBlob {{\n\
+                         name: b\"{file_name}\\0\".as_ptr(),\n\
+                         data: bytes.as_ptr(),\n\
+                         size: {raw_len}u32,\n\
+                         uncompressed_size: {raw_len}u32,\n\
+                         sha256: b\"{digest}\\0\".as_ptr(),\n\
+                     }};\n\
+                 }}\n\n",
+                raw_len = raw.len(),
+            ));
+            keep_fns.push(fn_name.to_string());
+        }
+
+        let empty_specs: &[(&str, &str)] = &[
+            ("frida_data_agent_get_frida_agent_x86_dll_blob", "frida-agent-x86.dll"),
+            ("frida_data_agent_get_frida_agent_arm64_dll_blob", "frida-agent-arm64.dll"),
+            ("frida_data_agent_get_dbghelp_x86_dll_blob", "dbghelp-x86.dll"),
+            ("frida_data_agent_get_dbghelp_arm64_dll_blob", "dbghelp-arm64.dll"),
+            ("frida_data_agent_get_symsrv_x86_dll_blob", "symsrv-x86.dll"),
+            ("frida_data_agent_get_symsrv_arm64_dll_blob", "symsrv-arm64.dll"),
+            ("frida_data_helper_get_frida_helper_x86_exe_blob", "frida-helper-x86.exe"),
+            ("frida_data_helper_get_frida_helper_arm64_exe_blob", "frida-helper-arm64.exe"),
+            ("frida_data_idund_get_idund_exe_blob", "idund.exe"),
+        ];
+        for &(fn_name, file_name) in empty_specs {
+            code.push_str(&format!(
+                "#[no_mangle]\n\
+                 pub unsafe extern \"C\" fn {fn_name}(out: *mut FridaDataBlob) {{\n\
+                     *out = FridaDataBlob {{\n\
+                         name: b\"{file_name}\\0\".as_ptr(),\n\
+                         data: EMPTY_BYTES.as_ptr(),\n\
+                         size: 0,\n\
+                         uncompressed_size: 0,\n\
+                         sha256: EMPTY_SHA256.as_ptr(),\n\
+                     }};\n\
+                 }}\n\n"
+            ));
+            keep_fns.push(fn_name.to_string());
+        }
+
+        code.push_str(&format!(
+            "#[used]\n\
+             static _KEEP_FRIDA_SLIM_GETTERS: [unsafe extern \"C\" fn(*mut FridaDataBlob); {}] = [\n    {}\n];\n",
+            keep_fns.len(),
+            keep_fns.join(",\n    ")
+        ));
+
+        fs::write(&rs_path, code).unwrap();
+        fs::write(&stamp_path, &stamp_val).unwrap();
+    }
+
+    println!("cargo:rustc-cfg=frida_slim_blobs");
+    true
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=FRIDA_DEVKIT_DIR");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -365,6 +708,7 @@ fn main() {
     let assets = collect_assets(&pkg_dir);
     write_vault(&out_dir, &assets);
     let res_path = write_icon_and_res(&out_dir);
+    let _slim_enabled = try_generate_slim_frida_blobs(&out_dir);
 
     if let Ok(frida_dir) = env::var("FRIDA_DEVKIT_DIR") {
         println!("cargo:rustc-link-search=native={frida_dir}");

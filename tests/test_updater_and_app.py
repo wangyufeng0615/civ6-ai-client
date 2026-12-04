@@ -135,7 +135,7 @@ class UpdaterAndAppTests(unittest.TestCase):
                 httpd.server_close()
 
     def test_version_settings_preserve_token_and_portal_url_guard(self) -> None:
-        self.assertEqual(__version__, "0.0.2")
+        self.assertEqual(__version__, "0.0.3")
         with TemporaryDirectory() as td:
             cfg_path = Path(td) / "settings.json"
             initial = {"server_url": "https://example.org", "token": "civ6_saved_token_1", "remember_token": True, "map_mode": "fog"}
@@ -561,7 +561,7 @@ class UpdaterAndAppTests(unittest.TestCase):
         with mock.patch("sys.frozen", True, create=True), \
              mock.patch("civ6_ai_client.updater.download_verified_update", return_value=Path("fake.new")), \
              mock.patch("subprocess.Popen") as mock_popen:
-            updater.apply_update_and_restart({"version": "0.0.2"}, server_url="https://civ6.wangyufeng.org", exit_now=False)
+            updater.apply_update_and_restart({"version": "9.9.9"}, server_url="https://civ6.wangyufeng.org", exit_now=False)
             mock_popen.assert_called_once()
             flags = mock_popen.call_args.kwargs.get("creationflags", 0)
             self.assertTrue(flags & 0x08000000, "CREATE_NO_WINDOW must be set")

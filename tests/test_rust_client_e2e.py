@@ -35,6 +35,7 @@ sys.path.insert(0, str(CLIENT_REPO))
 if SERVER_REPO.is_dir():
     sys.path.insert(0, str(SERVER_REPO))
 
+from civ6_ai_client import __version__ as CLIENT_VERSION
 from civ6_ai_client.settings import load_settings as py_load_settings, save_settings as py_save_settings
 from civ6_ai_client.updater import PUBLIC_KEY_B64, canonical_manifest_bytes
 
@@ -93,7 +94,7 @@ class RustClientRealServerE2ETests(unittest.TestCase):
             priv = serialization.load_pem_private_key(priv_key_path.read_bytes(), password=None)
             assert isinstance(priv, Ed25519PrivateKey)
             manifest = {
-                "version": "0.0.1",
+                "version": CLIENT_VERSION,
                 "min_required_version": "0.0.1",
                 "url": "/v1/releases/h2o-civ6-ai-client-v0.0.1.exe",
                 "sha256": hashlib.sha256(fake_bin).hexdigest(),
@@ -194,7 +195,7 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 self.assertEqual(state["account"].get("budget_usd", state["account"].get("quota_usd")), 5.0)
                 self.assertTrue(state["token_configured"])
                 self.assertEqual(state["map_mode"], "live")
-                self.assertEqual(state["update"]["latest_version"], "0.0.1")
+                self.assertEqual(state["update"]["latest_version"], CLIENT_VERSION)
                 self.assertFalse(state["update"]["available"])
 
                 # 3. POST /api/settings from Rust -> saves DPAPI settings -> verify Python reads Rust's DPAPI back!
@@ -225,7 +226,7 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 )
                 self.assertEqual(code_u, 200)
                 self.assertTrue(res_u["ok"])
-                self.assertEqual(res_u["update"]["latest_version"], "0.0.1")
+                self.assertEqual(res_u["update"]["latest_version"], CLIENT_VERSION)
                 self.assertEqual(res_u["update"]["release_notes_zh"], "Rust E2E 联调版本")
 
                 # 5. Clean shutdown via /api/app/shutdown -> rc=0

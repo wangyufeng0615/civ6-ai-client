@@ -753,27 +753,109 @@ impl DesktopController {
             .name("civ6-ws-session".into())
             .spawn(move || {
                 let headers = vec![("Authorization".to_string(), auth_hdr)];
-                let run_res = (|| {
-                    let mut ws =
-                        WebSocketClient::connect(&ws_url_str, &headers, Duration::from_secs(20))?;
+                let backoff_secs: [u64; 3] = [2, 5, 10];
+                let mut ever_connected = false;
+                let mut retry_idx: usize = 0;
+
+                let is_non_retryable_http = |msg: &str| {
+                    let low = msg.to_ascii_lowercase();
+                    low.contains("401")
+                        || low.contains("402")
+                        || low.contains("403")
+                        || low.contains("400")
+                        || low.contains("404")
+                        || low.contains("426")
+                };
+
+                let run_res: Result<(), crate::ws_transport::WsError> = loop {
+                    if this.inner.lock().unwrap().stop_requested {
+                        break Ok(());
+                    }
+                    let conn_res = WebSocketClient::connect(&ws_url_str, &headers, Duration::from_secs(20));
+                    let mut ws = match conn_res {
+                        Ok(ws) => ws,
+                        Err(err) => {
+                            let user_stopped = this.inner.lock().unwrap().stop_requested;
+                            let can_retry = ever_connected
+                                && !user_stopped
+                                && retry_idx < backoff_secs.len()
+                                && matches!(&err, crate::ws_transport::WsError::Transport(m) if !is_non_retryable_http(m));
+                            if can_retry {
+                                let wait_s = backoff_secs[retry_idx];
+                                retry_idx += 1;
+                                this.spectator.push(&json!({
+                                    "kind": "status",
+                                    "status_zh": format!("网络波动，正在自动重连 ({retry_idx}/{})...", backoff_secs.len()),
+                                }));
+                                let mut elapsed_ms = 0u64;
+                                while elapsed_ms < wait_s * 1000 {
+                                    if this.inner.lock().unwrap().stop_requested {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(200));
+                                    elapsed_ms += 200;
+                                }
+                                continue;
+                            }
+                            break Err(err);
+                        }
+                    };
+
+                    let was_reconnect = ever_connected;
+                    ever_connected = true;
+                    retry_idx = 0;
+
                     let ch = ws.close_handle();
                     {
                         let mut g = this.inner.lock().unwrap();
                         if g.stop_requested {
                             ws.close();
-                            return Ok(());
+                            break Ok(());
                         }
                         g.ws_close = Some(ch);
                     }
-                    this.spectator
-                        .push(&json!({"kind": "status", "status_zh": "已连云端大脑"}));
-                    ws.run_rpc_loop(
+                    this.spectator.push(&json!({
+                        "kind": "status",
+                        "status_zh": if was_reconnect { "已自动重连云端大脑" } else { "已连云端大脑" }
+                    }));
+
+                    match ws.run_rpc_loop(
                         |method, params| guard_bg.handle(method, params),
                         |ev| {
                             this.spectator.push(ev);
                         },
-                    )
-                })();
+                    ) {
+                        Ok(()) => break Ok(()),
+                        Err(err) => {
+                            {
+                                let mut g = this.inner.lock().unwrap();
+                                g.ws_close = None;
+                            }
+                            let user_stopped = this.inner.lock().unwrap().stop_requested;
+                            let can_retry = !user_stopped
+                                && retry_idx < backoff_secs.len()
+                                && matches!(&err, crate::ws_transport::WsError::Transport(m) if !is_non_retryable_http(m));
+                            if can_retry {
+                                let wait_s = backoff_secs[retry_idx];
+                                retry_idx += 1;
+                                this.spectator.push(&json!({
+                                    "kind": "status",
+                                    "status_zh": format!("网络波动，正在自动重连 ({retry_idx}/{})...", backoff_secs.len()),
+                                }));
+                                let mut elapsed_ms = 0u64;
+                                while elapsed_ms < wait_s * 1000 {
+                                    if this.inner.lock().unwrap().stop_requested {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(200));
+                                    elapsed_ms += 200;
+                                }
+                                continue;
+                            }
+                            break Err(err);
+                        }
+                    }
+                };
 
                 if let Err(err) = run_res {
                     let user_stopped = this.inner.lock().unwrap().stop_requested;

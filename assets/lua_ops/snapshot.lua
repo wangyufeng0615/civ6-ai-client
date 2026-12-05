@@ -121,6 +121,8 @@ if not GI or not GI.unlocksReady then
   end
   CIVAI_SNAP_GI_CACHE=GI
 end
+local treeShuffled=GameConfiguration.GetValue('GAMEMODE_TREE_RANDOMIZER')
+treeShuffled=(treeShuffled==1 or treeShuffled==true)
 for r in GameInfo.Technologies()do
   if techs:HasTech(r.Index) then out.completed_techs[#out.completed_techs+1]=r.TechnologyType
   elseif techs:CanResearch(r.Index) then
@@ -132,7 +134,7 @@ for r in GameInfo.Technologies()do
     local item={type=r.TechnologyType,cost=techs:GetResearchCost(r.Index),progress=techs:GetResearchProgress(r.Index),boosted=boosted,unlocks=unlocks}
     if not boosted and GI.techBoosts[r.TechnologyType] then item.boost_trigger=GI.techBoosts[r.TechnologyType] end
     if not boosted and GI.techBoostPct[r.TechnologyType] then item.boost_pct=GI.techBoostPct[r.TechnologyType] end
-    if GI.techLeads[r.TechnologyType] then
+    if not treeShuffled and GI.techLeads[r.TechnologyType] then
       local lt=arr(); for _,x in ipairs(GI.techLeads[r.TechnologyType]) do lt[#lt+1]=x end
       item.leads_to=lt
     end
@@ -142,8 +144,10 @@ end
 for r in GameInfo.Civics()do
   if culture:HasCivic(r.Index)then out.completed_civics[#out.completed_civics+1]=r.CivicType
   else
+    -- In Tech & Civic Shuffle mode, static CivicPrereqs do not match the randomized tree;
+    -- emit all uncompleted civics here so InGame CanProgress() filters exact legal options.
     local legal=true
-    if GI.civicPrereqs[r.CivicType] then
+    if not treeShuffled and GI.civicPrereqs[r.CivicType] then
       for _,preIdx in ipairs(GI.civicPrereqs[r.CivicType]) do
         if not culture:HasCivic(preIdx) then legal=false; break end
       end
@@ -153,7 +157,7 @@ for r in GameInfo.Civics()do
       local item={type=r.CivicType,cost=culture:GetCultureCost(r.Index),boosted=boosted}
       if not boosted and GI.civicBoosts[r.CivicType] then item.boost_trigger=GI.civicBoosts[r.CivicType] end
       if not boosted and GI.civicBoostPct[r.CivicType] then item.boost_pct=GI.civicBoostPct[r.CivicType] end
-      if GI.civicLeads[r.CivicType] then
+      if not treeShuffled and GI.civicLeads[r.CivicType] then
         local lc=arr(); for _,x in ipairs(GI.civicLeads[r.CivicType]) do lc[#lc+1]=x end
         item.leads_to=lc
       end

@@ -439,13 +439,27 @@ for _,u in p:GetUnits():Members()do
     end
     if #previews>0 then item.melee_attack_previews=previews end
   end
+  -- Target/parameterized operations must not be probed with empty params={} (avoids spurious Pathfinder/null-deref in DLC modes).
+  local skipEmptyOp={
+    UNITOPERATION_MOVE_TO=true,UNITOPERATION_ROUTE_TO=true,UNITOPERATION_MOVE_TO_UNIT=true,
+    UNITOPERATION_RANGE_ATTACK=true,UNITOPERATION_AIR_ATTACK=true,UNITOPERATION_WMD_STRIKE=true,
+    UNITOPERATION_TELEPORT_TO=true,UNITOPERATION_TELEPORT_TO_CITY=true,UNITOPERATION_SWAP_UNITS=true,
+    UNITOPERATION_BUILD_IMPROVEMENT=true,UNITOPERATION_BUILD_IMPROVEMENT_ADJACENT=true,UNITOPERATION_BUILD_ROUTE=true,
+    UNITOPERATION_MAKE_TRADE_ROUTE=true,UNITOPERATION_DEPLOY=true,UNITOPERATION_REBASE=true,
+    UNITOPERATION_AIRLIFT=true,UNITOPERATION_PARADROP=true,UNITOPERATION_COASTAL_RAID=true,
+    UNITOPERATION_DESIGNATE_PARK=true,UNITOPERATION_PLANT_FOREST=true,UNITOPERATION_SOOTHSAYER_SACRIFICE=true,
+  }
   for row in GameInfo.UnitOperations()do
     -- Automatic exploration delegates future choices to the native AI.
     if row.OperationType~='UNITOPERATION_AUTOMATE_EXPLORE' and row.OperationType~='UNITOPERATION_EXECUTE_SCRIPT' then
-    local ok,can=pcall(UnitManager.CanStartOperation,u,row.Hash,nil,{},false)
-    -- Include parameterized interfaces too; legal_without_parameters is only a fact, not a recommendation.
     local entry={type=row.OperationType,description=Locale.Lookup(row.Description)}
-    if p:IsTurnActive() and ok then entry.legal_without_parameters=can==true end
+    local isParamOp=skipEmptyOp[row.OperationType] or (row.OperationType:find('UNITOPERATION_SPY_')==1)
+    if p:IsTurnActive() and not isParamOp then
+      local ok,can=pcall(UnitManager.CanStartOperation,u,row.Hash,nil,{},false)
+      if ok then entry.legal_without_parameters=can==true end
+    elseif p:IsTurnActive() then
+      entry.legal_without_parameters=false
+    end
     local targetField=religionTargetFields[row.OperationType]
     if targetField and entry.legal_without_parameters
        and item.spread_charges and item.spread_charges>0 and item.religion>=0 then
@@ -460,12 +474,21 @@ for _,u in p:GetUnits():Members()do
     item.operations[#item.operations+1]=entry
     end
   end
+  local skipEmptyCmd={
+    UNITCOMMAND_PROMOTE=true,UNITCOMMAND_NAME_UNIT=true,UNITCOMMAND_FORM_CORPS=true,UNITCOMMAND_FORM_ARMY=true,
+    UNITCOMMAND_KILL_WEAKER_UNIT=true,UNITCOMMAND_TRANSFORM_UNIT=true,UNITCOMMAND_RESTORE_UNIT_MOVES=true,UNITCOMMAND_NAVAL_GOLD_RAID=true,
+  }
   for row in GameInfo.UnitCommands()do
     -- Arbitrary script dispatch has no bounded normal-play action catalogue.
     if row.CommandType~='UNITCOMMAND_EXECUTE_SCRIPT' and row.CommandType~='UNITCOMMAND_AUTOMATE' then
-      local ok,can=pcall(UnitManager.CanStartCommand,u,row.Hash,{},false)
       local entry={type=row.CommandType,description=Locale.Lookup(row.Description)}
-      if p:IsTurnActive() and ok then entry.legal_without_parameters=can==true end
+      local ok,can=false,false
+      if p:IsTurnActive() and not skipEmptyCmd[row.CommandType] then
+        ok,can=pcall(UnitManager.CanStartCommand,u,row.Hash,{},false)
+        if ok then entry.legal_without_parameters=can==true end
+      elseif p:IsTurnActive() then
+        entry.legal_without_parameters=false
+      end
       if row.CommandType=='UNITCOMMAND_UPGRADE' and p:IsTurnActive() and ok and can==true then
         -- Normal UnitPanel result includes the actual replacement unit type.
         local success,legal,results=pcall(UnitManager.CanStartCommand,u,row.Hash,{},true)

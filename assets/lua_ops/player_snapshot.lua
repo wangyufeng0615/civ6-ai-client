@@ -22,11 +22,9 @@ for key,value in pairs(PlayerOperations) do
   if key:find('PARAM_')==1 then out.player_operation_parameters[#out.player_operation_parameters+1]=key
   elseif key:find('VALUE_')==1 then out.player_operation_constants[key]=value
   elseif key~='EXECUTE_SCRIPT' and key~='START_OBSERVER_MODE' then
-   local item={type=key,hash=value}
-   if p:IsTurnActive() then
-    item.legal_without_parameters=read('operation.'..key,function()return UI.CanStartPlayerOperation(pid,value,{},false)end)
-   end
-   out.player_operations[#out.player_operations+1]=item
+   -- Catalogue operation names/hashes without probing UI.CanStartPlayerOperation with empty params:
+   -- DLC modes (Barbarian Clans, Monopolies, etc.) and parameterized ops can dereference null in C++ when params={}.
+   out.player_operations[#out.player_operations+1]={type=key,hash=value}
   end
  end
 end

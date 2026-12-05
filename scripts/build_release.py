@@ -49,6 +49,22 @@ def canonical_manifest_bytes(manifest: dict[str, object]) -> bytes:
     return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def canonical_signed_bytes(doc: dict[str, object]) -> bytes:
+    """All fields except `signature`, matching `updater.rs::canonical_manifest_bytes` (used for probe packs)."""
+    payload = {k: v for k, v in doc.items() if k != "signature"}
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _previous_min_required(default: str) -> str:
+    """Keep the last published floor unless --force-update: most releases should not lock out older clients."""
+    prev = REPO_ROOT / "dist" / "release" / "manifest.json"
+    try:
+        val = str(json.loads(prev.read_text(encoding="utf-8")).get("min_required_version") or "").strip()
+    except (OSError, ValueError):
+        val = ""
+    return val or default
+
+
 APP_NAME_ZH = _rust_const("APP_NAME_ZH")
 __version__ = _rust_const("VERSION")
 
@@ -109,7 +125,16 @@ def _find_cargo() -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Build hardened native Rust Windows thin client release")
     ap.add_argument("--version", default=__version__)
-    ap.add_argument("--min-required-version", default=__version__)
+    ap.add_argument(
+        "--min-required-version",
+        default=None,
+        help="Oldest client still allowed to play. Default: keep the previous manifest's value.",
+    )
+    ap.add_argument(
+        "--force-update",
+        action="store_true",
+        help="Require every client to update to this version (only for protocol-breaking releases).",
+    )
     ap.add_argument(
         "--release-notes",
         default="初始测试版本（Rust 原生桌面端）：独立 WebView2 窗口与系统托盘、零黑框弹窗、原生静态编译与内存资源库、DPAPI 加密，并优化弱网通信压缩、高频请求合并与内存回收。",
@@ -122,6 +147,11 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = ap.parse_args(argv)
+    if args.force_update:
+        args.min_required_version = args.version
+    elif not args.min_required_version:
+        args.min_required_version = _previous_min_required(args.version)
+    print(f"[build] min_required_version = {args.min_required_version}", flush=True)
 
     cargo_ver = re.search(r'^version = "([^"]+)"', (RUST_DIR / "Cargo.toml").read_text(encoding="utf-8"), re.M)
     if not cargo_ver or cargo_ver.group(1) != __version__:

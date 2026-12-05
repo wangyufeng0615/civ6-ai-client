@@ -6,7 +6,7 @@
 use crate::civ6_locator::{
     find_civ6_exe, find_civ6_pids, find_civ6_root, sha256_file, TunerOption, GAMECORE_REL,
 };
-use crate::native_hooks::{resolve_build_profile, CURRENT_STEAM_BUILD};
+use crate::native_hooks::{current_steam_build, resolve_build_profile};
 use crate::settings::settings_dir;
 use crate::{APP_NAME_ZH, VERSION};
 use std::fs::{self, OpenOptions};
@@ -289,7 +289,8 @@ pub fn game_install_lines() -> Vec<String> {
         .map(|r| r.join("DLC").join("Expansion2").is_dir())
         .unwrap_or(false);
     out.push(format!("风云变幻 DLC 目录：{}", if xp2 { "有" } else { "未找到" }));
-    let profile = resolve_build_profile(CURRENT_STEAM_BUILD);
+    let build = current_steam_build();
+    let profile = resolve_build_profile(build);
     let exe_check = match (sha256_file(&exe), &profile) {
         (Ok((sha, _)), Ok(p)) => {
             if p.get("executable_sha256").and_then(|v| v.as_str()) == Some(sha.as_str()) {
@@ -301,7 +302,7 @@ pub fn game_install_lines() -> Vec<String> {
         (Err(e), _) => format!("读取失败：{e}"),
         (_, Err(e)) => format!("无校验配置：{e}"),
     };
-    out.push(format!("CivilizationVI.exe 校验（{CURRENT_STEAM_BUILD}）：{exe_check}"));
+    out.push(format!("CivilizationVI.exe 校验（{build}）：{exe_check}"));
     let gc_check = match (gamecore.as_ref().map(|p| sha256_file(p)), &profile) {
         (None, _) => "未找到 GameCore_XP2_FinalRelease.dll（可能没有风云变幻 DLC）".to_string(),
         (Some(Ok((sha, size))), Ok(p)) => {
@@ -338,6 +339,10 @@ pub fn build_report(extra: &[String]) -> String {
     let mut lines = vec![
         format!("== {APP_NAME_ZH} 诊断信息 =="),
         format!("客户端版本：v{VERSION}"),
+        match crate::asset_pack::active_version() {
+            0 => "探针包：内置".to_string(),
+            v => format!("探针包：v{v}"),
+        },
         format!("生成时间：{}", utc_stamp()),
         format!("系统：{}", windows_version()),
         format!("WebView2：{}", webview2_version()),

@@ -8,6 +8,7 @@ mod frida_slim_blobs {
 }
 
 pub mod asset_loader;
+pub mod asset_pack;
 pub mod civ6_locator;
 pub mod controller;
 pub mod desktop;

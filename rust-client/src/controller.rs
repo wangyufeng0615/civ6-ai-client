@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use crate::civ6_locator;
 use crate::local_queries;
 use crate::local_spectator::SpectatorState;
-use crate::native_hooks::{register_runtime_profile_overrides, CURRENT_STEAM_BUILD};
+use crate::native_hooks::current_steam_build;
 use crate::rpc_guard::ClientRPCHandler;
 use crate::settings::{
     load_settings, normalize_map_mode, normalize_route, normalize_scenario, now_unix_secs,
@@ -607,7 +607,6 @@ impl DesktopController {
             .filter(|v| v.is_object())
             .cloned()
             .unwrap_or_else(|| json!({}));
-        register_runtime_profile_overrides(cfg.get("native_profiles_override"));
         self.spectator.update_control(json!({"bootstrap": cfg}));
 
         let min_cv = cfg.get("min_client_version").and_then(|v| v.as_str());
@@ -660,6 +659,28 @@ impl DesktopController {
         Ok((base, cfg, upd_val))
     }
 
+    /// Fetch and install a newer signed probe pack when the bootstrap advertises one for this
+    /// client version. Never fatal: on any failure the current probes stay in use.
+    fn sync_probe_pack(&self, base: &str, cfg: &Value, auth: &str) {
+        let Some(info) = cfg.get("probe_pack").filter(|v| v.is_object()) else { return };
+        let offered = info.get("pack_version").and_then(|v| v.as_u64()).unwrap_or(0);
+        let in_range = |k: &str, newer_ok: bool| {
+            info.get(k).and_then(|v| v.as_str()).is_some_and(|b| {
+                if newer_ok { !version_lt(VERSION, b) } else { !version_lt(b, VERSION) }
+            })
+        };
+        if offered <= crate::asset_pack::active_version() || !in_range("min_client_version", true) || !in_range("max_client_version", false) {
+            return;
+        }
+        let res = fetch_json(&format!("{base}/v1/assets/probe-pack"), &[("Authorization", auth)], 15).and_then(|pack| {
+            crate::asset_pack::install(&pack, VERSION, &self.public_key_b64, &crate::asset_pack::state_dir())
+        });
+        match res {
+            Ok(outcome) => crate::diag::append_log(&format!("[probe pack] {outcome:?}")),
+            Err(e) => crate::diag::append_log(&format!("[probe pack] not applied: {e}")),
+        }
+    }
+
     /// Bootstrap + update check first, then the invite code (`/v1/me`). An invalid code is still
     /// an error, but only after the update banner has been refreshed.
     pub fn sync_server_state(&self) -> Result<Value, String> {
@@ -671,6 +692,7 @@ impl DesktopController {
             match fetch_json(&format!("{base}/v1/me"), &[("Authorization", &auth)], 8) {
                 Ok(me) => {
                     account = me.get("account").cloned().unwrap_or(Value::Null);
+                    self.sync_probe_pack(&base, &cfg, &auth);
                 }
                 Err(e) => {
                     return Err(format!("邀请码验证失败 ({e})"));
@@ -1399,7 +1421,8 @@ impl DesktopController {
             let mut qp = ws_url.query_pairs_mut();
             qp.append_pair("players", &players_spec)
                 .append_pair("map_mode", &map_mode)
-                .append_pair("client_version", VERSION);
+                .append_pair("client_version", VERSION)
+                .append_pair("probe_pack", &crate::asset_pack::active_version().to_string());
             if let Some(sc_raw) = payload
                 .get("scenario")
                 .and_then(|v| v.as_str())
@@ -1497,7 +1520,7 @@ impl DesktopController {
 
         let guard = Arc::new(ClientRPCHandler::new(
             Some(self.spectator.clone()),
-            Some(CURRENT_STEAM_BUILD),
+            Some(current_steam_build()),
             self.allow_test_human,
         ));
         let session_active = Arc::new(AtomicBool::new(true));

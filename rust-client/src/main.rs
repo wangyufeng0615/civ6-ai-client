@@ -67,6 +67,17 @@ fn main() {
         return;
     }
 
+    // Re-activate the last verified probe pack (if it targets this exe) before anything reads assets.
+    let pack_dir = args
+        .settings_path
+        .as_ref()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(civ6_ai_client::settings::settings_dir);
+    civ6_ai_client::asset_pack::set_state_dir(pack_dir.clone());
+    if let Some(v) = civ6_ai_client::asset_pack::load_cached(VERSION, civ6_ai_client::updater::PUBLIC_KEY_B64, &pack_dir) {
+        append_log(&format!("[probe pack] using cached v{v}"));
+    }
+
     let spectator = SpectatorState::new(None, true);
     let ctrl = DesktopController::new(spectator.clone(), args.settings_path, args.allow_test_human);
 

@@ -14,7 +14,7 @@ use crate::civ6_locator;
 use crate::local_executors;
 use crate::local_queries::{self, req_i32, req_i64, req_str};
 use crate::local_spectator::SpectatorState;
-use crate::native_hooks::{NativeHooks, NativeHooksApi, CURRENT_STEAM_BUILD};
+use crate::native_hooks::{current_steam_build, NativeHooks, NativeHooksApi};
 use crate::tuner::{Tuner, TunerExec};
 
 pub const ALLOWED_RPC_METHODS: &[&str] = &[
@@ -194,7 +194,7 @@ impl ClientRPCHandler {
     ) -> Self {
         Self::with_factories(
             spectator,
-            native_build.unwrap_or(CURRENT_STEAM_BUILD),
+            native_build.unwrap_or(current_steam_build()),
             allow_test_human,
             Box::new(|| {
                 let t = Tuner::connect_default()?;
@@ -922,7 +922,7 @@ mod tests {
         });
         let g = ClientRPCHandler::with_factories(
             Some(spec.clone()),
-            CURRENT_STEAM_BUILD,
+            current_steam_build(),
             allow_test_human,
             Box::new(move || {
                 Ok(Box::new(MockTuner {
@@ -1037,7 +1037,7 @@ mod tests {
         let cls = Arc::new(AtomicUsize::new(0));
         let guard = ClientRPCHandler::with_factories(
             None,
-            CURRENT_STEAM_BUILD,
+            crate::native_hooks::CURRENT_STEAM_BUILD,
             false,
             Box::new(|| Err("tuner down".into())),
             Box::new(|_, _, _, _, _, _, _| Err("unused".into())),
@@ -1096,7 +1096,7 @@ mod tests {
 
         let guard = ClientRPCHandler::with_factories(
             None,
-            CURRENT_STEAM_BUILD,
+            crate::native_hooks::CURRENT_STEAM_BUILD,
             false,
             Box::new(move || {
                 let id = connects_c.fetch_add(1, Ordering::SeqCst) + 1;

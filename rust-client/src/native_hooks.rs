@@ -4,7 +4,7 @@
 //! - Never touches the local human player or multiplayer games.
 //! - Verifies `GameCore_XP2_FinalRelease.dll` + `CivilizationVI.exe` SHA-256, image size, and
 //!   in-memory entry bytes before loading any interceptor script.
-//! - Supports server-pushed `native_profiles_override` without rebuilding the binary.
+//! - New game patches ship as signed probe-pack profiles (`asset_pack`) without rebuilding the binary.
 //! - Guarantees bounded disarm + script unload + session detach on exit or disconnect.
 
 use regex::{Captures, Regex};
@@ -29,15 +29,10 @@ pub const STEAM_BUILDS: &[&str] = &["steam-26407122", "steam-26595377"];
 const FRIDA_DEVICE_TYPE_LOCAL: c_int = 0;
 const FRIDA_SCRIPT_RUNTIME_QJS: c_int = 1;
 
-static RUNTIME_PROFILE_OVERRIDES: OnceLock<Mutex<HashMap<String, Value>>> = OnceLock::new();
-
-fn overrides_map() -> &'static Mutex<HashMap<String, Value>> {
-    RUNTIME_PROFILE_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// A server-pushed profile is spliced into Frida source by `remap_source`, so every string in it
-/// must be pure hex: anything else could break out of the JS literal and inject code into the game.
-fn is_safe_profile(v: &Value) -> bool {
+/// A profile is spliced into Frida source by `remap_source`, so every address and pinned byte
+/// string in it must be pure hex: anything else could break out of the JS literal and inject
+/// code into the game. Checked even for signed probe-pack profiles.
+pub(crate) fn is_safe_profile(v: &Value) -> bool {
     let is_addr = |s: &str| {
         s.len() > 2 && s.len() <= 18 && s.starts_with("0x") && s[2..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
@@ -52,38 +47,24 @@ fn is_safe_profile(v: &Value) -> bool {
     map_ok("address_map", &is_addr) && map_ok("check_bytes", &is_hex)
 }
 
-pub fn register_runtime_profile_overrides(overrides: Option<&Value>) {
-    let Some(obj) = overrides.and_then(|v| v.as_object()) else {
-        return;
-    };
-    let mut map = overrides_map().lock().unwrap();
-    for (k, v) in obj {
-        let name = k.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if is_safe_profile(v) {
-            map.insert(name.to_string(), v.clone());
-        } else {
-            crate::diag::append_log(&format!("rejected unsafe native profile override for build {name:?}"));
-        }
-    }
+/// The Civ 6 build the hooks target: the built-in default, unless a signed probe pack moved it
+/// to a newer game patch.
+pub fn current_steam_build() -> &'static str {
+    crate::asset_pack::current_build_override().unwrap_or(CURRENT_STEAM_BUILD)
+}
+
+/// Builds with a verified profile: compiled in, or shipped in a signed probe pack.
+pub fn is_verified_build(native_build: &str) -> bool {
+    STEAM_BUILDS.contains(&native_build) || crate::asset_pack::has_profile(native_build)
 }
 
 pub fn resolve_build_profile(native_build: &str) -> Result<Value, String> {
-    if let Some(prof) = overrides_map().lock().unwrap().get(native_build).cloned() {
-        return Ok(prof);
-    }
-    if STEAM_BUILDS.contains(&native_build) {
+    if is_verified_build(native_build) {
         let text = read_asset_text(&format!("hooks/profiles/{native_build}.json"))?;
         return serde_json::from_str(text)
-            .map_err(|e| format!("Invalid embedded profile {native_build}: {e}"));
+            .map_err(|e| format!("Invalid profile {native_build}: {e}"));
     }
     Err(format!("Unsupported Steam Civ 6 build profile: {native_build:?}"))
-}
-
-pub fn is_known_build(native_build: &str) -> bool {
-    STEAM_BUILDS.contains(&native_build) || overrides_map().lock().unwrap().contains_key(native_build)
 }
 
 /// Rewrite hook GameCore RVAs and pinned check bytes for the verified build profile.
@@ -739,15 +720,15 @@ impl NativeHooks {
             )
         };
 
-        let is_known = is_known_build(native_build);
+        let is_known = is_verified_build(native_build);
         let mut hooks = Self {
             players: players.clone(),
             human,
             diplomacy,
             deals,
             world_congress,
-            deal_negotiation: deals && STEAM_BUILDS.contains(&native_build),
-            native_peer_delegations: diplomacy && STEAM_BUILDS.contains(&native_build),
+            deal_negotiation: deals && is_verified_build(native_build),
+            native_peer_delegations: diplomacy && is_verified_build(native_build),
             profile_info: Value::Null,
             diplomacy_types_by_hash: HashMap::new(),
             op_hash_cache: HashMap::new(),
@@ -1525,21 +1506,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remap_source_and_runtime_profile_overrides() {
-        register_runtime_profile_overrides(Some(&json!({
-            "steam-hotfix-999": {"sha256": "abc", "executable_sha256": "def"}
-        })));
-        let prof = resolve_build_profile("steam-hotfix-999").unwrap();
-        assert_eq!(prof["sha256"], "abc");
-
-        // Server-pushed profiles that could break out of the JS string literal are dropped.
-        register_runtime_profile_overrides(Some(&json!({
-            "steam-evil-1": {"image_size": 100, "check_bytes": {"0x3c0e59": "00');globalThis.x=1;('"}},
-            "steam-evil-2": {"image_size": 100, "address_map": {"0x3c0e59": "0x1;evil()"}},
-            "steam-good-3": {"image_size": 100, "address_map": {"0x3c0e59": "0x3c0719"}, "check_bytes": {"0x3c0e59": "4889"}}
-        })));
-        assert!(!is_known_build("steam-evil-1") && !is_known_build("steam-evil-2"));
-        assert!(is_known_build("steam-good-3"));
+    fn remap_source_and_profile_safety() {
+        assert!(!is_verified_build("steam-hotfix-999"));
+        assert!(resolve_build_profile("steam-hotfix-999").is_err());
+        assert!(!is_safe_profile(&json!({"check_bytes": {"0x3c0e59": "00');globalThis.x=1;('"}})));
+        assert!(!is_safe_profile(&json!({"address_map": {"0x3c0e59": "0x1;evil()"}})));
+        assert!(is_safe_profile(&json!({"address_map": {"0x3c0e59": "0x3c0719"}, "check_bytes": {"0x3c0e59": "4889"}})));
         assert!(remap_source("x", &json!({"image_size": 1, "address_map": {"0x10000": "0x1)"}})).is_err());
 
         let p265 = resolve_build_profile("steam-26595377").unwrap();

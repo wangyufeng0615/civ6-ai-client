@@ -118,11 +118,17 @@ pub fn verify_manifest_signature(
     manifest: &Value,
     public_key_b64: &str,
 ) -> Result<(), String> {
-    let sig_b64 = manifest
+    verify_ed25519_json(manifest, public_key_b64, "Update manifest")
+}
+
+/// Verify the release-key Ed25519 signature over the canonical JSON of `doc` (minus `signature`).
+/// Shared by update manifests and probe packs; `what` names the document in error messages.
+pub fn verify_ed25519_json(doc: &Value, public_key_b64: &str, what: &str) -> Result<(), String> {
+    let sig_b64 = doc
         .get("signature")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Update manifest missing Ed25519 signature".to_string())?;
+        .ok_or_else(|| format!("{what} missing Ed25519 signature"))?;
     let pub_raw = B64
         .decode(public_key_b64.as_bytes())
         .map_err(|e| format!("Invalid Ed25519 public key base64: {e}"))?;
@@ -140,9 +146,9 @@ pub fn verify_manifest_signature(
         .map_err(|_| "Ed25519 signature must be 64 bytes".to_string())?;
     let sig = Signature::from_bytes(&sig_arr);
 
-    let msg = canonical_manifest_bytes(manifest)?;
+    let msg = canonical_manifest_bytes(doc)?;
     vk.verify_strict(&msg, &sig)
-        .map_err(|_| "Update manifest Ed25519 signature verification failed".to_string())
+        .map_err(|_| format!("{what} Ed25519 signature verification failed"))
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

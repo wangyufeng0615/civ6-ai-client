@@ -113,6 +113,10 @@ fn load_map() -> &'static HashMap<String, Vec<u8>> {
 
 pub fn read_asset_bytes(rel_path: &str) -> Result<&'static [u8], String> {
     let norm = normalize_rel(rel_path)?;
+    // A verified probe pack (see `asset_pack`) may replace read-only probes and build profiles.
+    if let Some(bytes) = crate::asset_pack::overlay_bytes(&norm) {
+        return Ok(bytes);
+    }
     load_map()
         .get(&norm)
         .map(|v| v.as_slice())

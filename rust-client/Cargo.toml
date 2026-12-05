@@ -1,6 +1,6 @@
 [package]
 name = "civ6-ai-client"
-version = "0.0.7"
+version = "0.0.27"
 edition = "2021"
 description = "h2o Civilization VI Cloud AI Companion — Native Rust Windows Thin Client"
 license = "MIT"

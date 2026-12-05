@@ -296,6 +296,7 @@ fn start_session_no_deadlock_passes_map_mode_and_clean_stop_without_fatal_error(
             token: "civ6_tok_live".into(),
             remember_token: true,
             map_mode: "live".into(),
+            ..ClientSettings::default()
         },
         Arc::new(StaticReadyEnv),
         false,
@@ -530,6 +531,7 @@ fn controller_auto_reconnects_after_server_1001_drain_close() {
             token: "civ6_tok_reconn".into(),
             remember_token: true,
             map_mode: "fog".into(),
+            ..ClientSettings::default()
         },
         Arc::new(StaticReadyEnv),
         false,
@@ -555,5 +557,114 @@ fn controller_auto_reconnects_after_server_1001_drain_close() {
     ctrl.stop_session();
     let _ = srv.join();
 }
+
+#[test]
+fn auto_resume_after_update_starts_matching_session_once() {
+    use civ6_ai_client::settings::{now_unix_secs, PendingResume};
+
+    let mut secret = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut secret);
+    let sk = SigningKey::from_bytes(&secret);
+    let pub_b64 = B64.encode(sk.verifying_key().to_bytes());
+    let mut mf = json!({
+        "version": "0.0.1",
+        "min_required_version": "0.0.1",
+        "url": "/v1/releases/a.exe",
+        "sha256": "a".repeat(64),
+        "size": 10,
+        "release_notes_zh": "ok",
+    });
+    let sig = sk.sign(&canonical_manifest_bytes(&mf).unwrap());
+    mf["signature"] = Value::String(B64.encode(sig.to_bytes()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mf_bg = mf.clone();
+    let captured_ws_req = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_ws_bg = Arc::clone(&captured_ws_req);
+
+    let srv = thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+            let mut buf = [0u8; 4096];
+            let Ok(n) = stream.peek(&mut buf) else { continue };
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let first = head.lines().next().unwrap_or("");
+            if first.starts_with("GET /v1/session?") {
+                *captured_ws_bg.lock().unwrap() = first.to_string();
+                if let Ok(mut ws) = tungstenite::accept(stream) {
+                    while let Ok(msg) = ws.read() {
+                        if msg.is_close() {
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            let mut req_buf = vec![0u8; n];
+            let _ = stream.read(&mut req_buf);
+            let body = if first.starts_with("GET /v1/bootstrap") {
+                json!({"config": {"default_map_mode": "fog", "min_client_version": "0.0.1"}}).to_string()
+            } else if first.starts_with("GET /v1/update/manifest.json") {
+                mf_bg.to_string()
+            } else if first.starts_with("GET /v1/me") {
+                json!({"account": {"label": "resume-ok"}}).to_string()
+            } else {
+                json!({"error": "not found"}).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let st = SpectatorState::new(Some(HashMap::new()), false);
+    let ctrl = DesktopController::with_env(
+        st.clone(),
+        ClientSettings {
+            server_url: format!("http://127.0.0.1:{port}"),
+            token: "civ6_tok_resume".into(),
+            remember_token: true,
+            map_mode: "fog".into(),
+            pending_resume: Some(PendingResume {
+                game_id: "test-g1".into(),
+                players: vec![2, 9], // 9 does not exist -> must filter to [2]
+                scenario: "standard".into(),
+                route: "science".into(),
+                map_mode: "fog".into(),
+                expires_at: now_unix_secs() + 180,
+            }),
+            ..ClientSettings::default()
+        },
+        Arc::new(StaticReadyEnv),
+        false,
+        &pub_b64,
+    );
+
+    assert!(ctrl.try_auto_resume_pending(), "Expected matching game_id to auto-resume");
+    assert!(
+        ctrl.current_settings().pending_resume.is_none(),
+        "One-shot pending_resume must be cleared immediately"
+    );
+
+    let dl = Instant::now() + Duration::from_secs(5);
+    while captured_ws_req.lock().unwrap().is_empty() && Instant::now() < dl {
+        thread::sleep(Duration::from_millis(40));
+    }
+    let ws_line = captured_ws_req.lock().unwrap().clone();
+    assert!(ws_line.contains("players=2&"), "Unexpected WS query: {ws_line}");
+    assert!(
+        ws_line.contains("victory_goals=2%3Ascience"),
+        "Expected restored victory_goals in WS query: {ws_line}"
+    );
+
+    ctrl.stop_session();
+    let _ = srv.join();
+}
+
 
 

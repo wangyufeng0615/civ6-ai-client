@@ -8,7 +8,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -300,10 +300,153 @@ pub fn evaluate_update_manifest(
     }))
 }
 
+fn verify_staged_file(staged: &Path, expected_size: u64, expected_sha_lower: &str) -> Result<(), String> {
+    let mut file = File::open(staged).map_err(|e| format!("open staged file failed: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("read staged file failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    if expected_size > 0 && total != expected_size {
+        return Err(format!(
+            "Downloaded size mismatch: expected {expected_size}, got {total}"
+        ));
+    }
+    let actual_sha = hex::encode(hasher.finalize());
+    if actual_sha != expected_sha_lower {
+        return Err("Downloaded file SHA-256 verification failed".to_string());
+    }
+    Ok(())
+}
+
+fn download_url_resumable(
+    dl_url: &str,
+    staged: &Path,
+    expected_size: u64,
+    expected_sha_lower: &str,
+) -> Result<(), String> {
+    if let Some(parent) = staged.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let max_attempts = 4usize;
+    let mut last_err = String::new();
+    for attempt in 0..max_attempts {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(attempt as u64));
+        }
+        let existing_len = fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
+        if expected_size > 0 && existing_len == expected_size {
+            if verify_staged_file(staged, expected_size, expected_sha_lower).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(staged);
+        } else if expected_size > 0 && existing_len > expected_size {
+            let _ = fs::remove_file(staged);
+        }
+        let offset = fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
+        let agent = http_agent(60);
+        let mut req = agent.get(dl_url);
+        if offset > 0 {
+            req = req.set("Range", &format!("bytes={offset}-"));
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(404, _)) => {
+                return Err(format!("HTTP 404 from {dl_url}"));
+            }
+            Err(ureq::Error::Status(416, _)) => {
+                let _ = fs::remove_file(staged);
+                last_err = format!("HTTP 416 Range Not Satisfiable from {dl_url}");
+                continue;
+            }
+            Err(e) => {
+                last_err = format!("Download failed (attempt {}/{max_attempts}): {e}", attempt + 1);
+                continue;
+            }
+        };
+        let status = resp.status();
+        let append_mode = offset > 0 && status == 206;
+        let mut file = if append_mode {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(staged)
+                .map_err(|e| format!("open staged append failed: {e}"))?
+        } else {
+            File::create(staged).map_err(|e| format!("create staged file failed: {e}"))?
+        };
+        let mut total = if append_mode { offset } else { 0 };
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 65536];
+        let mut stream_err: Option<String> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if expected_size > 0 && total > expected_size {
+                        stream_err = Some("Downloaded file exceeds manifest size".to_string());
+                        break;
+                    }
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        stream_err = Some(format!("write staged file failed: {e}"));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("read stream failed: {e}"));
+                    break;
+                }
+            }
+        }
+        let _ = file.flush();
+        drop(file);
+        if let Some(se) = stream_err {
+            if se.contains("exceeds manifest size") {
+                let _ = fs::remove_file(staged);
+            }
+            last_err = se;
+            continue;
+        }
+        if expected_size > 0 && total < expected_size {
+            last_err = format!("Partial download ({total}/{expected_size} bytes); retrying");
+            continue;
+        }
+        match verify_staged_file(staged, expected_size, expected_sha_lower) {
+            Ok(()) => return Ok(()),
+            Err(ve) => {
+                let _ = fs::remove_file(staged);
+                return Err(ve);
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        format!("Download failed from {dl_url}")
+    } else {
+        last_err
+    })
+}
+
 pub fn download_verified_update(
     manifest: &Value,
     dest_exe: &Path,
     server_url: &str,
+    public_key_b64: &str,
+) -> Result<PathBuf, String> {
+    download_verified_update_with_mirror(manifest, dest_exe, server_url, None, public_key_b64)
+}
+
+pub fn download_verified_update_with_mirror(
+    manifest: &Value,
+    dest_exe: &Path,
+    server_url: &str,
+    mirror_base_url: Option<&str>,
     public_key_b64: &str,
 ) -> Result<PathBuf, String> {
     verify_manifest_signature(manifest, public_key_b64)?;
@@ -320,20 +463,37 @@ pub fn download_verified_update(
         .get("size")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "Manifest missing size".to_string())?;
-    let dl_url = validate_download_url(raw_url, server_url)?;
+    let primary_url = validate_download_url(raw_url, server_url)?;
+
+    let mut candidates: Vec<String> = Vec::new();
+    if raw_url.starts_with("/v1/releases/") {
+        if let Some(m) = mirror_base_url.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(m_url) = validate_download_url(raw_url, m) {
+                if m_url != primary_url {
+                    candidates.push(m_url);
+                }
+            }
+        }
+    }
+    candidates.push(primary_url);
 
     let staged = PathBuf::from(format!("{}.new", dest_exe.display()));
-    let agent = http_agent(120);
-    let resp = agent
-        .get(&dl_url)
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
-    let mut reader = resp.into_reader();
-    let res = stream_and_verify_to_file(&mut reader, &staged, expected_size, &expected_sha);
-    if res.is_err() {
-        let _ = fs::remove_file(&staged);
+    let _ = fs::remove_file(&staged);
+    let mut last_err = String::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        if idx > 0 {
+            let _ = fs::remove_file(&staged);
+        }
+        match download_url_resumable(cand, &staged, expected_size, &expected_sha) {
+            Ok(()) => return Ok(staged),
+            Err(e) => {
+                crate::diag::append_log(&format!("[updater] download from {cand} failed: {e}"));
+                last_err = e;
+            }
+        }
     }
-    res.map(|_| staged)
+    let _ = fs::remove_file(&staged);
+    Err(last_err)
 }
 
 pub fn stream_and_verify_to_file<R: Read>(
@@ -407,6 +567,16 @@ pub fn apply_update_and_restart(
     public_key_b64: &str,
     current_version: &str,
 ) -> Result<PathBuf, String> {
+    apply_update_and_restart_with_mirror(manifest, server_url, None, public_key_b64, current_version)
+}
+
+pub fn apply_update_and_restart_with_mirror(
+    manifest: &Value,
+    server_url: &str,
+    mirror_base_url: Option<&str>,
+    public_key_b64: &str,
+    current_version: &str,
+) -> Result<PathBuf, String> {
     let new_ver = manifest
         .get("version")
         .and_then(|v| v.as_str())
@@ -423,7 +593,13 @@ pub fn apply_update_and_restart(
     } else {
         server_url
     };
-    let staged = download_verified_update(manifest, &current_exe, base, public_key_b64)?;
+    let staged = download_verified_update_with_mirror(
+        manifest,
+        &current_exe,
+        base,
+        mirror_base_url,
+        public_key_b64,
+    )?;
     spawn_swap_helper(&current_exe, &staged)?;
     Ok(staged)
 }
@@ -515,6 +691,105 @@ mod tests {
         assert_eq!((CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) & 0x0000_0008, 0);
         assert!(PS_SWAP_SCRIPT.contains("CIV6_UPD_PPID"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resumable_download_recovers_from_mid_stream_drop_and_mirror_404() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let sk = SigningKey::from_bytes(&secret);
+        let pub_b64 = B64.encode(sk.verifying_key().to_bytes());
+        let payload: Vec<u8> = (0..120_000).map(|i| (i % 251) as u8).collect();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let mf = sign_manifest(
+            serde_json::json!({
+                "version": "0.3.1",
+                "min_required_version": "0.2.0",
+                "url": "/v1/releases/app-0.3.1.exe",
+                "sha256": sha,
+                "size": payload.len(),
+                "release_notes_zh": "range resume",
+            }),
+            &sk,
+        );
+
+        // Mirror returns 404 -> primary drops at 40KB on 1st request, honors Range on 2nd -> verifies SHA-256
+        let mirror_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_port = mirror_l.local_addr().unwrap().port();
+        let mirror_t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = mirror_l.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+            }
+        });
+
+        let primary_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_port = primary_l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_s = Arc::clone(&hits);
+        let payload_s = payload.clone();
+        let primary_t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = primary_l.accept().unwrap();
+                let mut br = BufReader::new(s.try_clone().unwrap());
+                let mut range_start: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    if br.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        if let Some(num) = rest.trim().strip_suffix('-') {
+                            range_start = num.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let hit = hits_s.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    // Claim full length but drop TCP after 40_000 bytes
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_s.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&payload_s[..40_000]);
+                } else {
+                    assert_eq!(range_start, 40_000, "client must resume from exact byte offset");
+                    let rem = &payload_s[range_start..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range_start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_s.len() - 1,
+                        payload_s.len(),
+                        rem.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(rem);
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("civ6_upd_resume_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("app.exe");
+        let staged = download_verified_update_with_mirror(
+            &mf,
+            &dest,
+            &format!("http://127.0.0.1:{primary_port}"),
+            Some(&format!("http://127.0.0.1:{mirror_port}")),
+            &pub_b64,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        mirror_t.join().unwrap();
+        primary_t.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

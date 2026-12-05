@@ -4,6 +4,7 @@ local player=assert(Players[pid])
 local visibility=PlayersVisibility[pid]
 local diplomacy=player:GetDiplomacy()
 local arr=CivAIArray
+local function L(s) return type(s)=='string' and s~='' and Locale.Lookup(s) or '' end
 local out={units=arr(),off_map=arr(),recent_missions=arr(),warnings=arr()}
 local function observe(label,read)
   local ok,value=pcall(read)
@@ -14,11 +15,12 @@ local function cityAt(plot)
   return plot and (Cities.GetCityInPlot(plot:GetX(),plot:GetY()) or Cities.GetPlotPurchaseCity(plot))
 end
 local function cityIdentity(c)
-  return c and {owner=c:GetOwner(),id=c:GetID(),x=c:GetX(),y=c:GetY(),name=Locale.Lookup(c:GetName())} or nil
+  return c and {owner=c:GetOwner(),id=c:GetID(),x=c:GetX(),y=c:GetY(),name=L(c:GetName())} or nil
 end
 local function targets(spy, operation, plot, cityPlot)
   local params={[UnitOperationTypes.PARAM_X]=plot:GetX(),[UnitOperationTypes.PARAM_Y]=plot:GetY()}
-  return UnitManager.CanStartOperation(spy,operation,cityPlot,params,false)
+  local ok,can=pcall(UnitManager.CanStartOperation,spy,operation,cityPlot,params,true)
+  return ok and can==true
 end
 local function destinationChoices(spy, options)
   for _,opponent in ipairs(Game.GetPlayers()) do
@@ -76,12 +78,13 @@ for _,unit in player:GetUnits():Members() do
       local plot=Map.GetPlot(x,y)
       local city=cityAt(plot)
       local op=GameInfo.UnitOperations[unit:GetSpyOperation()]
-      local data={id=unit:GetID(),name=Locale.Lookup(unit:GetName()),x=x,y=y,city=cityIdentity(city),
+      local data={id=unit:GetID(),name=L(unit:GetName()),x=x,y=y,city=cityIdentity(city),
         plot=plot and plot:GetIndex(),operation=op and op.OperationType,
         end_turn=unit:GetSpyOperationEndTurn(),sources=city and diplomacy:GetSourceTurnsRemaining(city),
         destinations=arr(),missions=arr()}
       if player:IsTurnActive() and op and city then
-        data.can_cancel=UnitManager.CanStartCommand(unit,UnitCommandTypes.CANCEL,{},false)==true
+        local okC,canC=pcall(UnitManager.CanStartCommand,unit,UnitCommandTypes.CANCEL,{},true)
+        data.can_cancel=okC and canC==true
       end
       if player:IsTurnActive() and not op then
         destinationChoices(unit,data.destinations)
@@ -97,7 +100,7 @@ observe('off_map_spies',function()
     local record=diplomacy:GetNthOffMapSpy(pid,i)
     if type(record)=='table' and record.ReturnTurn>=0 then
       local plot=Map.GetPlot(record.XLocation,record.YLocation)
-      out.off_map[#out.off_map+1]={name=Locale.Lookup(record.Name),name_index=record.NameIndex,
+      out.off_map[#out.off_map+1]={name=L(record.Name),name_index=record.NameIndex,
         x=record.XLocation,y=record.YLocation,city=cityIdentity(cityAt(plot)),
         return_turn=record.ReturnTurn,rank=record.Level}
     end

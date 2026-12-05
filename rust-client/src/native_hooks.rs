@@ -35,6 +35,23 @@ fn overrides_map() -> &'static Mutex<HashMap<String, Value>> {
     RUNTIME_PROFILE_OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// A server-pushed profile is spliced into Frida source by `remap_source`, so every string in it
+/// must be pure hex: anything else could break out of the JS literal and inject code into the game.
+fn is_safe_profile(v: &Value) -> bool {
+    let is_addr = |s: &str| {
+        s.len() > 2 && s.len() <= 18 && s.starts_with("0x") && s[2..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let is_hex = |s: &str| s.len() <= 4096 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let Some(obj) = v.as_object() else { return false };
+    let map_ok = |key: &str, val_ok: &dyn Fn(&str) -> bool| match obj.get(key) {
+        None => true,
+        Some(m) => m.as_object().is_some_and(|m| {
+            m.iter().all(|(k, v)| is_addr(k) && v.as_str().is_some_and(val_ok))
+        }),
+    };
+    map_ok("address_map", &is_addr) && map_ok("check_bytes", &is_hex)
+}
+
 pub fn register_runtime_profile_overrides(overrides: Option<&Value>) {
     let Some(obj) = overrides.and_then(|v| v.as_object()) else {
         return;
@@ -42,8 +59,13 @@ pub fn register_runtime_profile_overrides(overrides: Option<&Value>) {
     let mut map = overrides_map().lock().unwrap();
     for (k, v) in obj {
         let name = k.trim();
-        if !name.is_empty() && v.is_object() {
+        if name.is_empty() {
+            continue;
+        }
+        if is_safe_profile(v) {
             map.insert(name.to_string(), v.clone());
+        } else {
+            crate::diag::append_log(&format!("rejected unsafe native profile override for build {name:?}"));
         }
     }
 }
@@ -66,6 +88,9 @@ pub fn is_known_build(native_build: &str) -> bool {
 
 /// Rewrite hook GameCore RVAs and pinned check bytes for the verified build profile.
 pub fn remap_source(source: &str, profile: &Value) -> Result<String, String> {
+    if profile.get("address_map").is_some() && !is_safe_profile(profile) {
+        return Err("Native profile contains non-hex values".to_string());
+    }
     let Some(moved_obj) = profile.get("address_map").and_then(|v| v.as_object()) else {
         return Ok(source.to_string());
     };
@@ -379,6 +404,13 @@ unsafe extern "C" fn on_script_message(
                     if let Ok(mut errs) = state.errors.lock() {
                         errs.push(raw.into_owned());
                     }
+                } else if ev == "readonly_av_caught" {
+                    let rva = payload.get("rva").and_then(|v| v.as_str()).unwrap_or("?");
+                    let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("?");
+                    let addr = payload.get("addr").and_then(|v| v.as_str()).unwrap_or("?");
+                    crate::diag::append_log(&format!(
+                        "[airbag] caught GameCore read-only AV rva={rva} op={op} addr={addr} (recovered cleanly to Lua pcall)"
+                    ));
                 } else if ev == "context_invalidated" {
                     let reason = payload
                         .get("reason")
@@ -568,6 +600,9 @@ pub trait NativeHooksApi: Send {
     fn check(&self) -> Result<(), String>;
     fn status(&mut self) -> Result<Value, String>;
     fn authorize(&mut self, t: &mut dyn TunerExec, player: i32, action: &Value) -> Result<u32, String>;
+    /// One-shot grants for several independent single-entity requests dispatched in one Lua call.
+    /// Each grant authorizes exactly one matching engine request; `clear_grant` drops any leftovers.
+    fn authorize_batch(&mut self, t: &mut dyn TunerExec, player: i32, actions: &[Value]) -> Result<(), String>;
     fn clear_grant(&mut self) -> Result<(), String>;
     fn allow_great_person(&mut self, player: i32, person: i32) -> Result<(), String>;
     fn pending_congress(&mut self) -> Result<Value, String>;
@@ -634,6 +669,14 @@ pub trait NativeHooksApi: Send {
         session_id: i32,
     ) -> Result<Vec<String>, String>;
     fn release(&mut self, player: i32, generation: i64) -> Result<(), String>;
+    fn fallback_next_turn(&mut self, player: i32, turns: i32) -> Result<Value, String> {
+        let _ = (player, turns);
+        Ok(json!({"player": player, "turns": turns}))
+    }
+    fn set_readonly_guard(&mut self, enabled: bool) -> Result<(), String> {
+        let _ = enabled;
+        Ok(())
+    }
     fn disarm_only(&mut self) -> Result<Value, String>;
     fn close(&mut self);
 }
@@ -994,118 +1037,29 @@ impl NativeHooksApi for NativeHooks {
 
     fn authorize(&mut self, t: &mut dyn TunerExec, player: i32, action: &Value) -> Result<u32, String> {
         self.check()?;
-        let kind = action
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Missing action.kind".to_string())?;
-        let (code, entity, ck): (Option<String>, i64, (String, String)) = match kind {
-            "production" => (
-                Some(r#"print("CIVAI_HASH|"..CityOperationTypes.BUILD)"#.to_string()),
-                action
-                    .get("city_id")
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| "Missing city_id".to_string())?,
-                (kind.to_string(), String::new()),
-            ),
-            "unit_operation" | "unit_command" => {
-                let table = if kind == "unit_operation" {
-                    "UnitOperations"
-                } else {
-                    "UnitCommands"
-                };
-                let op = action
-                    .get("operation")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Missing operation".to_string())?;
-                let uid = action
-                    .get("unit_id")
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| "Missing unit_id".to_string())?;
-                (
-                    Some(format!(
-                        r#"print("CIVAI_HASH|"..assert(GameInfo.{table}[{}]).Hash)"#,
-                        serde_json::to_string(op).unwrap()
-                    )),
-                    uid,
-                    (kind.to_string(), op.to_string()),
-                )
-            }
-            "city_command" => {
-                let op = action
-                    .get("operation")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Missing operation".to_string())?;
-                let cid = action
-                    .get("city_id")
-                    .and_then(|v| v.as_i64())
-                    .ok_or_else(|| "Missing city_id".to_string())?;
-                (
-                    Some(format!(
-                        r#"print("CIVAI_HASH|"..assert(CityCommandTypes[{}]))"#,
-                        serde_json::to_string(op).unwrap()
-                    )),
-                    cid,
-                    (kind.to_string(), op.to_string()),
-                )
-            }
-            "set_government" => {
-                let item = action
-                    .get("item")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Missing item".to_string())?;
-                (
-                    Some(format!(
-                        r#"print("CIVAI_HASH|"..assert(GameInfo.Governments[{}]).Hash)"#,
-                        serde_json::to_string(item).unwrap()
-                    )),
-                    player as i64,
-                    (kind.to_string(), item.to_string()),
-                )
-            }
-            "set_policies" => (None, player as i64, (kind.to_string(), String::new())),
-            "player_operation" => {
-                let op = action
-                    .get("operation")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Missing operation".to_string())?;
-                (
-                    Some(format!(
-                        r#"print("CIVAI_HASH|"..assert(PlayerOperations[{}]))"#,
-                        serde_json::to_string(op).unwrap()
-                    )),
-                    player as i64,
-                    (kind.to_string(), op.to_string()),
-                )
-            }
-            other => return Err(format!("Unsupported native request kind: {other:?}")),
-        };
-
-        let operation = if let Some(&cached) = self.op_hash_cache.get(&ck) {
-            cached
-        } else if let Some(lua) = code {
-            let lines = t.execute(&lua, "InGame")?;
-            let raw = lines
-                .iter()
-                .find_map(|l| l.strip_prefix("CIVAI_HASH|"))
-                .ok_or_else(|| "Missing CIVAI_HASH output".to_string())?;
-            let h = (raw
-                .trim()
-                .parse::<i64>()
-                .map_err(|e| format!("Invalid CIVAI_HASH {raw:?}: {e}"))?
-                as u64
-                & 0xFFFF_FFFF) as u32;
-            self.op_hash_cache.insert(ck, h);
-            h
-        } else {
-            self.op_hash_cache.insert(ck, 0);
-            0
-        };
-
+        let (kind, entity, operation) = self.grant_tuple(t, player, action)?;
         self.rpc(
             "authorize",
             vec![json!(player), json!(kind), json!(entity), json!(operation)],
         )?;
         Ok(operation)
+    }
+
+    fn authorize_batch(&mut self, t: &mut dyn TunerExec, player: i32, actions: &[Value]) -> Result<(), String> {
+        self.check()?;
+        let mut list = Vec::with_capacity(actions.len());
+        for action in actions {
+            let (kind, entity, operation) = self.grant_tuple(t, player, action)?;
+            if !matches!(kind.as_str(), "unit_operation" | "production" | "unit_command" | "city_command") {
+                return Err(format!("Native batch grant does not support kind {kind:?}"));
+            }
+            list.push(json!([kind, entity, operation]));
+        }
+        let granted = self.rpc("authorizebatch", vec![json!(player), Value::Array(list)])?;
+        if granted.as_u64() != Some(actions.len() as u64) {
+            return Err(format!("Native batch grant count mismatch: {granted}"));
+        }
+        Ok(())
     }
 
     fn clear_grant(&mut self) -> Result<(), String> {
@@ -1387,6 +1341,21 @@ impl NativeHooksApi for NativeHooks {
         Ok(())
     }
 
+    fn fallback_next_turn(&mut self, player: i32, turns: i32) -> Result<Value, String> {
+        self.check()?;
+        let res = self.rpc("fallbacknextturn", vec![json!(player), json!(turns)])?;
+        self.check()?;
+        Ok(res)
+    }
+
+    fn set_readonly_guard(&mut self, enabled: bool) -> Result<(), String> {
+        if self.script.is_none() {
+            return Ok(());
+        }
+        let _ = self.rpc("setreadonlyguard", vec![json!(enabled)]);
+        Ok(())
+    }
+
     fn disarm_only(&mut self) -> Result<Value, String> {
         if let Some(ref script) = self.script {
             if !script.is_destroyed() {
@@ -1432,6 +1401,119 @@ impl NativeHooksApi for NativeHooks {
     }
 }
 
+impl NativeHooks {
+    /// (kind, entity, engine operation hash) exactly as the native request hook sees it.
+    fn grant_tuple(&mut self, t: &mut dyn TunerExec, player: i32, action: &Value) -> Result<(String, i64, u32), String> {
+        let kind = action
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Missing action.kind".to_string())?;
+        let (code, entity, ck): (Option<String>, i64, (String, String)) = match kind {
+            "production" => (
+                Some(r#"print("CIVAI_HASH|"..CityOperationTypes.BUILD)"#.to_string()),
+                action
+                    .get("city_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| "Missing city_id".to_string())?,
+                (kind.to_string(), String::new()),
+            ),
+            "unit_operation" | "unit_command" => {
+                let table = if kind == "unit_operation" {
+                    "UnitOperations"
+                } else {
+                    "UnitCommands"
+                };
+                let op = action
+                    .get("operation")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing operation".to_string())?;
+                let uid = action
+                    .get("unit_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| "Missing unit_id".to_string())?;
+                (
+                    Some(format!(
+                        r#"print("CIVAI_HASH|"..assert(GameInfo.{table}[{}]).Hash)"#,
+                        serde_json::to_string(op).unwrap()
+                    )),
+                    uid,
+                    (kind.to_string(), op.to_string()),
+                )
+            }
+            "city_command" => {
+                let op = action
+                    .get("operation")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing operation".to_string())?;
+                let cid = action
+                    .get("city_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| "Missing city_id".to_string())?;
+                (
+                    Some(format!(
+                        r#"print("CIVAI_HASH|"..assert(CityCommandTypes[{}]))"#,
+                        serde_json::to_string(op).unwrap()
+                    )),
+                    cid,
+                    (kind.to_string(), op.to_string()),
+                )
+            }
+            "set_government" => {
+                let item = action
+                    .get("item")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing item".to_string())?;
+                (
+                    Some(format!(
+                        r#"print("CIVAI_HASH|"..assert(GameInfo.Governments[{}]).Hash)"#,
+                        serde_json::to_string(item).unwrap()
+                    )),
+                    player as i64,
+                    (kind.to_string(), item.to_string()),
+                )
+            }
+            "set_policies" => (None, player as i64, (kind.to_string(), String::new())),
+            "player_operation" => {
+                let op = action
+                    .get("operation")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing operation".to_string())?;
+                (
+                    Some(format!(
+                        r#"print("CIVAI_HASH|"..assert(PlayerOperations[{}]))"#,
+                        serde_json::to_string(op).unwrap()
+                    )),
+                    player as i64,
+                    (kind.to_string(), op.to_string()),
+                )
+            }
+            other => return Err(format!("Unsupported native request kind: {other:?}")),
+        };
+
+        let operation = if let Some(&cached) = self.op_hash_cache.get(&ck) {
+            cached
+        } else if let Some(lua) = code {
+            let lines = t.execute(&lua, "InGame")?;
+            let raw = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("CIVAI_HASH|"))
+                .ok_or_else(|| "Missing CIVAI_HASH output".to_string())?;
+            let h = (raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|e| format!("Invalid CIVAI_HASH {raw:?}: {e}"))?
+                as u64
+                & 0xFFFF_FFFF) as u32;
+            self.op_hash_cache.insert(ck, h);
+            h
+        } else {
+            self.op_hash_cache.insert(ck, 0);
+            0
+        };
+        Ok((kind.to_string(), entity, operation))
+    }
+}
+
 impl Drop for NativeHooks {
     fn drop(&mut self) {
         self.close();
@@ -1449,6 +1531,16 @@ mod tests {
         })));
         let prof = resolve_build_profile("steam-hotfix-999").unwrap();
         assert_eq!(prof["sha256"], "abc");
+
+        // Server-pushed profiles that could break out of the JS string literal are dropped.
+        register_runtime_profile_overrides(Some(&json!({
+            "steam-evil-1": {"image_size": 100, "check_bytes": {"0x3c0e59": "00');globalThis.x=1;('"}},
+            "steam-evil-2": {"image_size": 100, "address_map": {"0x3c0e59": "0x1;evil()"}},
+            "steam-good-3": {"image_size": 100, "address_map": {"0x3c0e59": "0x3c0719"}, "check_bytes": {"0x3c0e59": "4889"}}
+        })));
+        assert!(!is_known_build("steam-evil-1") && !is_known_build("steam-evil-2"));
+        assert!(is_known_build("steam-good-3"));
+        assert!(remap_source("x", &json!({"image_size": 1, "address_map": {"0x10000": "0x1)"}})).is_err());
 
         let p265 = resolve_build_profile("steam-26595377").unwrap();
         let mut combined = String::new();

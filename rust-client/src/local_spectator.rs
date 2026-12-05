@@ -30,6 +30,13 @@ fn token_regex() -> &'static Regex {
     })
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn build_local_csp(nonce: &str) -> String {
     format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -137,6 +144,7 @@ impl SpectatorState {
             "bootstrap": null,
             "update": {"available": false, "required": false, "current_version": VERSION, "latest_version": VERSION},
             "game": {"status": "not_running", "turn": null, "game_id": null, "players": []},
+            "match_prefs": null,
             "running": false,
             "selected_players": [],
             "game_id": null,
@@ -149,6 +157,7 @@ impl SpectatorState {
             "scoreboard_history": [],
             "events": [],
             "plans": [],
+            "deep_thinking": {},
             "s1_stats": {"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}},
             "victory": null,
             "budget_fallback": null,
@@ -270,6 +279,7 @@ impl SpectatorState {
         g.state.insert("scoreboard_history".into(), json!([]));
         g.state.insert("events".into(), json!([]));
         g.state.insert("plans".into(), json!([]));
+        g.state.insert("deep_thinking".into(), json!({}));
         g.state.insert(
             "s1_stats".into(),
             json!({"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}}),
@@ -540,6 +550,7 @@ impl SpectatorState {
                     "plan_headline": plan_hl,
                     "end_turn": event.get("end_turn").and_then(|v| v.as_bool()).unwrap_or(false),
                     "text_zh": summary_zh,
+                    "at_ms": now_ms(),
                 });
                 let evs = g
                     .state
@@ -555,7 +566,30 @@ impl SpectatorState {
                 g.bump_rev();
                 return json!({"ok": true, "translated": {"summary_zh": summary_zh, "steps_zh": steps_zh}});
             }
+            "thinking" => {
+                // Deep-thinking (System 2) lifecycle marker; plan_update for the same player clears it.
+                if let Some(pid) = event.get("player_id").and_then(|v| v.as_i64()) {
+                    let phase = event.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                    let turn = event.get("turn").cloned().unwrap_or(Value::Null);
+                    let map = g
+                        .state
+                        .entry("deep_thinking".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(obj) = map.as_object_mut() {
+                        if phase == "deep_start" {
+                            obj.insert(pid.to_string(), json!({"turn": turn, "since_ms": now_ms()}));
+                        } else if phase == "deep_end" {
+                            obj.remove(&pid.to_string());
+                        }
+                    }
+                }
+            }
             "plan_update" => {
+                if let Some(pid) = event.get("player_id").and_then(|v| v.as_i64()) {
+                    if let Some(obj) = g.state.get_mut("deep_thinking").and_then(|v| v.as_object_mut()) {
+                        obj.remove(&pid.to_string());
+                    }
+                }
                 let civ_tr = g.tr_str(event.get("civ").and_then(|v| v.as_str()));
                 let civ_zh = if !civ_tr.is_empty() {
                     civ_tr
@@ -731,6 +765,11 @@ impl SpectatorState {
             g.cached_rev = rev;
         }
         (g.rev, g.cached_json.clone())
+    }
+
+    /// Clone one top-level field without serializing the whole state (events, plans, history).
+    pub fn field(&self, key: &str) -> Value {
+        self.inner.lock().unwrap().state.get(key).cloned().unwrap_or(Value::Null)
     }
 
     pub fn snapshot(&self) -> Value {
@@ -1203,6 +1242,12 @@ mod tests {
         assert!(snap["events"][0]["text_zh"].as_str().unwrap().contains("火箭"));
         assert!(!snap["events"][0]["text_zh"].as_str().unwrap().contains("TECH_ROCKETRY"));
         assert_eq!(snap["s1_stats"]["waves"], 1);
+        assert!(snap["events"][0]["at_ms"].as_u64().unwrap() > 0);
+
+        st.push(&json!({"kind": "thinking", "player_id": 1, "turn": 97, "phase": "deep_start"}));
+        assert!(st.snapshot()["deep_thinking"]["1"]["since_ms"].as_u64().unwrap() > 0);
+        st.push(&json!({"kind": "plan_update", "player_id": 1, "turn": 97, "civ": "CIVILIZATION_AUSTRALIA", "headline_zh": "x"}));
+        assert!(st.snapshot()["deep_thinking"].get("1").is_none());
 
         st.push(&json!({"kind": "fatal_error", "error_type": "RuntimeError", "message": "boom"}));
         let snap2 = st.snapshot();

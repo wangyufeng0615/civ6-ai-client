@@ -6,6 +6,9 @@ const base=mod.base;
 const executable=Process.getModuleByName('CivilizationVI.exe');
 const players=new Map(), requests=new Map();
 let armed=false, human=-1, grant=null, world=null, invalidated=null;
+// One-shot batch grants for a single wave dispatch: each entry authorizes exactly one matching request.
+let grants=[];
+const nativeFallbackTurns=new Map();
 let dealHumanCloseListener=null;
 let dealCorePump=null;
 let humanDealDraftEnabled=false;
@@ -43,12 +46,12 @@ function localPlayer(){return getLocal(worldPtrAddr.readPointer());}
 function owner(manager){return manager.add(0x90).readPointer().add(0xd8).readS32();}
 function invalidate(reason){
   if(!armed)return;
-  armed=false;grant=null;invalidated=reason;
+  armed=false;grant=null;grants=[];nativeFallbackTurns.clear();invalidated=reason;
   send({event:'context_invalidated',reason});
 }
 function controlled(id){
   if(armed&&!worldPtrAddr.readPointer().equals(world))invalidate('Game instance replaced');
-  return armed&&players.has(id);
+  return armed&&players.has(id)&&!players.get(id).native_pass;
 }
 // Invalidate before any old world or cache data is destroyed. A new save can
 // reuse the same player IDs and even the same memory addresses.
@@ -222,14 +225,29 @@ callbacks.push(automationReplacement);Interceptor.replace(automationAddress,auto
 Interceptor.attach(base.add(0x5de40),{
   onEnter(args){
     const id=args[0].add(0xd8).readS32();
-    if(!controlled(id))return;
+    if(!armed||!players.has(id))return;
+    if(!worldPtrAddr.readPointer().equals(world)){invalidate('Game instance replaced');return;}
     const active=(args[1].toInt32()&255)!==0;
     const prior=args[0].add(0x288).readU8()!==0;
     if(active&&!prior){
       const state=players.get(id);state.generation++;state.released=false;
-      send({event:'external_turn',player:id,generation:state.generation});
+      const fb=nativeFallbackTurns.get(id)||0;
+      if(fb>0){
+        if(fb<=1)nativeFallbackTurns.delete(id);else nativeFallbackTurns.set(id,fb-1);
+        state.native_pass=true;state.released=true;
+        stats.native_fallback_turns=(stats.native_fallback_turns||0)+1;
+        send({event:'native_fallback_turn_started',player:id,generation:state.generation});
+      }else{
+        state.native_pass=false;
+        send({event:'external_turn',player:id,generation:state.generation});
+      }
     }
-    if(!active&&prior)send({event:'external_turn_deactivated',player:id,released:players.get(id).released});
+    if(!active&&prior){
+      const state=players.get(id);
+      const wasFallback=!!state.native_pass;
+      state.native_pass=false;
+      send({event:'external_turn_deactivated',player:id,released:state.released,native_fallback:wasFallback});
+    }
   }
 });
 function within(address,start,end){return address.compare(base.add(start))>=0&&address.compare(base.add(end))<0;}
@@ -256,10 +274,12 @@ for(const item of [
       if(!fromWrapper||!controlled(id))return;
       const entity=(item.component||playerOperation)?id:args[0].add(4).readU32();
       const operation=item.operation===undefined?args[playerOperation?2:1].toUInt32():item.operation;
-      if(!grant||grant.player!==id||grant.kind!==item.kind||grant.entity!==entity||grant.operation!==operation){
+      const single=grant&&grant.player===id&&grant.kind===item.kind&&grant.entity===entity&&grant.operation===operation;
+      const bi=single?-1:grants.findIndex(g=>g.player===id&&g.kind===item.kind&&g.entity===entity&&g.operation===operation);
+      if(!single&&bi<0){
         send({event:'ungranted_request',player:id,kind:item.kind,entity,operation});return;
       }
-      grant=null;
+      if(single)grant=null;else grants.splice(bi,1);
       if(localPlayer()!==human)throw new Error('Local player changed; refusing request');
       beginScope(id,this);stats.requests++;
     },
@@ -274,18 +294,80 @@ const localReadRvas=(typeof civaiDiplomacyEnabled!=='undefined'&&civaiDiplomacyE
 for(const rva of localReadRvas)Interceptor.attach(base.add(rva),{
   onLeave(value){if(requests.size&&requests.has(this.threadId)){value.replace(requests.get(this.threadId));stats.identity_reads++;}}
 });
-function status(){return {armed,human,local:invalidated?null:localPlayer(),invalidated,players:Object.fromEntries(players),grant,stats,coverage:{turn_ai_roots:true,completion_research_and_civic:true,completion_policy_selection:true,automatic_great_person_recruitment:holdGreatPersonAwards,automatic_religion_selection:holdReligionChoices,diplomatic_responses:'audit_only'},module:mod.name,base:String(base)};}
+// Read-only Crash Airbag (Windows x64 VEH -> HavokScript luaL_error clean unwind).
+// Active ONLY while Rust holds the RAII read-only guard during snapshot.observe / snapshot.query.
+// Installed after all GameCore addon check() validations complete so Frida does not flush
+// earlier GameCore hooks before addon byte-signature checks run.
+let roGuardActive=false,roCaughtCount=0,roAirbagInitDone=false,roAirbagInstalled=false;
+const roLuaStates=new Map();
+let roMsgPtr=null;
+stats.readonly_av_caught=[];
+function installReadonlyAirbag(){
+  if(roAirbagInitDone)return;
+  roAirbagInitDone=true;
+  const havokMod=Process.findModuleByName('HavokScript_FinalRelease.dll');
+  const hksPcallAddr=havokMod?havokMod.findExportByName('?hksi_lua_pcall@@YAHPEAUlua_State@@HHH@Z'):null;
+  const hksErrorAddr=havokMod?havokMod.findExportByName('?luaL_error@@YAHPEAUlua_State@@PEBDZZ'):null;
+  if(!hksPcallAddr||!hksErrorAddr)return;
+  roMsgPtr=Memory.allocUtf8String('CIVAI_NATIVE_AV_CAUGHT');
+  const modEnd=base.add(mod.size);
+  Interceptor.attach(hksPcallAddr,{
+    onEnter(args){
+      if(!roGuardActive)return;
+      const tid=this.threadId;
+      let stk=roLuaStates.get(tid);
+      if(!stk){stk=[];roLuaStates.set(tid,stk);}
+      stk.push(args[0]);
+      this._roTracked=true;
+    },
+    onLeave(){
+      if(!this._roTracked)return;
+      const stk=roLuaStates.get(this.threadId);
+      if(stk){stk.pop();if(!stk.length)roLuaStates.delete(this.threadId);}
+    }
+  });
+  Process.setExceptionHandler(details=>{
+    if(!roGuardActive||details.type!=='access-violation')return false;
+    if(roCaughtCount>=8)return false;
+    const faultAddr=details.address;
+    if(faultAddr.compare(base)<0||faultAddr.compare(modEnd)>=0)return false;
+    const stk=roLuaStates.get(details.threadId);
+    if(!stk||!stk.length)return false;
+    const L=stk[stk.length-1];
+    if(!L||L.isNull())return false;
+    let errJmp=NULL;
+    try{errJmp=L.add(0x90).readPointer();}catch(_){return false;}
+    if(errJmp.isNull())return false;
+    roCaughtCount++;
+    const rva='0x'+faultAddr.sub(base).toString(16);
+    const memOp=details.memory?String(details.memory.operation||''):'';
+    const memAddr=details.memory?String(details.memory.address||''):'';
+    if(stats.readonly_av_caught.length<32)stats.readonly_av_caught.push({rva,op:memOp,addr:memAddr,ts:Date.now()});
+    send({event:'readonly_av_caught',rva,op:memOp,addr:memAddr});
+    const newRsp=details.context.rsp.sub(8);
+    newRsp.writePointer(faultAddr);
+    details.context.rsp=newRsp;
+    details.context.rcx=L;
+    details.context.rdx=roMsgPtr;
+    details.context.rip=hksErrorAddr;
+    return true;
+  });
+  roAirbagInstalled=true;
+}
+function status(){return {armed,human,local:invalidated?null:localPlayer(),invalidated,players:Object.fromEntries(players),grant,grants_left:grants.length,stats,coverage:{turn_ai_roots:true,completion_research_and_civic:true,completion_policy_selection:true,automatic_great_person_recruitment:holdGreatPersonAwards,automatic_religion_selection:holdReligionChoices,diplomatic_responses:'audit_only',readonly_crash_airbag:roAirbagInstalled},module:mod.name,base:String(base)};}
 rpc.exports={
   arm(ids,humanId){
     if(armed)throw new Error('Already armed');
     if(localPlayer()!==humanId||!isHuman(getPlayer(humanId)))throw new Error('Human/local mismatch');
     if(!Array.isArray(ids)||!ids.length||ids.some(id=>!Number.isInteger(id)||id<0||id>=62||id===humanId||isHuman(getPlayer(id))))throw new Error('Refusing human or invalid target');
     human=humanId;world=base.add(0xb8aa68).readPointer();
+    nativeFallbackTurns.clear();
     for(const id of ids){
       const active=getPlayer(id).add(0x288).readU8()!==0;
-      players.set(id,{generation:0,released:!active,activated:active,activated_generation:0,do_turn_generation:0,done_generation:0});
+      players.set(id,{generation:0,released:!active,activated:active,activated_generation:0,do_turn_generation:0,done_generation:0,native_pass:false});
     }
     armed=true;
+    installReadonlyAirbag();
     return status();
   },
   authorize(player,kind,entity,operation){
@@ -293,7 +375,20 @@ rpc.exports={
     if(!['unit_operation','production','unit_command','city_command','set_government','set_policies','player_operation'].includes(kind))throw new Error('Unsupported request');
     grant={player,kind,entity,operation:operation>>>0};
   },
-  cleargrant(){grant=null;},
+  authorizebatch(player,list){
+    if(!controlled(player)||grant||grants.length)throw new Error('Invalid or outstanding grant');
+    if(!Array.isArray(list)||!list.length||list.length>64)throw new Error('Invalid batch grant');
+    const next=[];
+    for(const g of list){
+      if(!Array.isArray(g)||g.length!==3)throw new Error('Invalid batch grant entry');
+      const [kind,entity,operation]=g;
+      if(!['unit_operation','production','unit_command','city_command'].includes(kind)||!Number.isInteger(entity)||!Number.isInteger(operation))throw new Error('Unsupported batch request');
+      next.push({player,kind,entity,operation:operation>>>0});
+    }
+    grants=next;
+    return grants.length;
+  },
+  cleargrant(){grant=null;grants=[];},
   allowgreatperson(player,person){
     if(!controlled(player)||!Number.isInteger(person))throw new Error('Invalid great person allowance');
     greatPersonAllowed.add(player+':'+person);
@@ -303,6 +398,17 @@ rpc.exports={
     players.get(player).released=true;
     wake(1);
   },
+  fallbacknextturn(player,turns){
+    if(!armed||!players.has(player)||!Number.isInteger(turns)||turns<1||turns>5)throw new Error('Invalid native fallback request');
+    nativeFallbackTurns.set(player,turns);
+    return {player,turns};
+  },
+  setreadonlyguard(enabled){
+    installReadonlyAirbag();
+    roGuardActive=!!enabled;
+    if(!roGuardActive){roLuaStates.clear();}else{roCaughtCount=0;}
+    return {active:roGuardActive,ready:roAirbagInstalled};
+  },
   status,
-  disarm(){armed=false;grant=null;return {armed,grant,invalidated};}
+  disarm(){armed=false;grant=null;grants=[];nativeFallbackTurns.clear();for(const s of players.values())s.native_pass=false;roGuardActive=false;roLuaStates.clear();try{if(!invalidated)wake(1);}catch(_){}return {armed,grant,invalidated};}
 };

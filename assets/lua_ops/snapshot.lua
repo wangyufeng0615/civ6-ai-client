@@ -65,10 +65,11 @@ local out={
 }
 -- Cache static GameInfo lookup tables once per GameCore Lua VM to avoid ~15,000 SQLite lookups per snapshot.
 local GI=CIVAI_SNAP_GI_CACHE
-if not GI or not GI.unlocksReady then
-  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true}
+if not GI or not GI.continentsReady then
+  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},continents={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true,continentsReady=true}
   for r in GameInfo.Terrains() do GI.terrains[r.Index]=r.TerrainType end
   for r in GameInfo.Features() do GI.features[r.Index]=r.FeatureType end
+  pcall(function() for r in GameInfo.Continents() do GI.continents[r.Index]=r.ContinentType end end)
   for r in GameInfo.Technologies() do GI.techIdx[r.TechnologyType]=r.Index end
   for r in GameInfo.Civics() do GI.civicIdx[r.CivicType]=r.Index end
   for r in GameInfo.Resources() do GI.resources[r.Index]={type=r.ResourceType,techIdx=r.PrereqTech and GI.techIdx[r.PrereqTech] or nil} end
@@ -269,6 +270,10 @@ for i=0,Map.GetPlotCount()-1 do
     end
     local appeal=plot.GetAppeal and plot:GetAppeal() or 0
     if appeal~=0 then tile.appeal=appeal end
+    if plot.GetContinentType then
+      local cid=plot:GetContinentType()
+      if type(cid)=='number' and cid>=0 and GI.continents[cid] then tile.continent=GI.continents[cid] end
+    end
     if hasCoastalFn then
       local low=hasCoastalFn(plot)
       if type(low)=='number' and low>=0 then tile.coastal_lowland=low end

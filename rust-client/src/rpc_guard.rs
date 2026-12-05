@@ -59,6 +59,7 @@ pub const ALLOWED_NATIVE_OPS: &[&str] = &[
     "pending_deals",
     "offered_deal_quotes",
     "release",
+    "fallback_next_turn",
     "clear_grant",
     "disarm",
     "diplomacy_types_by_hash",
@@ -82,6 +83,17 @@ fn val_err(msg: impl Into<String>) -> (String, String) {
 
 fn rt_err(msg: impl Into<String>) -> (String, String) {
     ("RuntimeError".to_string(), msg.into())
+}
+
+fn is_tuner_transport_err(m: &str) -> bool {
+    m.contains("FireTuner socket")
+        || m.contains("FireTuner timed out")
+        || m.contains("FireTuner response timed out")
+        || m.contains("FireTuner closed")
+        || m.contains("Lua command completion unknown")
+        || m.contains("FireTuner send")
+        || m.contains("FireTuner connect")
+        || m.contains("10054")
 }
 
 fn classify_err(msg: String) -> (String, String) {
@@ -233,14 +245,41 @@ impl ClientRPCHandler {
         st: &mut RpcInner,
         player: Option<i32>,
     ) -> Result<Value, (String, String)> {
+        if let Some(ref h) = st.hooks {
+            h.check().map_err(rt_err)?;
+        }
         let ctx = {
             let t = self.ensure_tuner(st)?;
-            local_queries::game_context(t).map_err(|e| {
-                if e.contains("socket") || e.contains("timed out") || e.contains("FireTuner") {
-                    // Reset broken tuner socket on transport failure
+            match local_queries::game_context(t) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(ref h) = st.hooks {
+                        h.check().map_err(rt_err)?;
+                    }
+                    if is_tuner_transport_err(&e) {
+                        // Transparently heal a stale/idle FireTuner TCP socket before any read or
+                        // write RPC runs (never replays any write; only re-reads game_context).
+                        st.tuner = None;
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        if let Some(ref h) = st.hooks {
+                            h.check().map_err(rt_err)?;
+                        }
+                        let t2 = self.ensure_tuner(st)?;
+                        match local_queries::game_context(t2) {
+                            Ok(v2) => v2,
+                            Err(e2) => {
+                                st.tuner = None;
+                                if let Some(ref h) = st.hooks {
+                                    h.check().map_err(rt_err)?;
+                                }
+                                return Err(rt_err(e2));
+                            }
+                        }
+                    } else {
+                        return Err(rt_err(e));
+                    }
                 }
-                rt_err(e)
-            })?
+            }
         };
         if ctx.get("is_multiplayer").and_then(|v| v.as_bool()) == Some(true) {
             return Err(guard_err(
@@ -280,16 +319,45 @@ impl ClientRPCHandler {
         }
 
         let mut st = self.inner.lock().unwrap();
-        let res = self.dispatch(&mut st, name, args);
+        let mut res = self.dispatch(&mut st, name, args);
+        let is_readonly_rpc = matches!(
+            name,
+            "snapshot.observe"
+                | "snapshot.query"
+                | "action.preflight"
+                | "game.context"
+                | "game.victory_status"
+                | "game.scoreboard"
+                | "game.human_session"
+                | "memory.get"
+        );
         if let Err((_, ref msg)) = res {
-            if msg.contains("FireTuner socket")
-                || msg.contains("FireTuner timed out")
-                || msg.contains("FireTuner response timed out")
-                || msg.contains("Lua command completion unknown")
-                || msg.contains("FireTuner send")
-                || msg.contains("FireTuner connect")
-            {
+            if is_tuner_transport_err(msg) {
                 st.tuner = None;
+                if let Some(ref h) = st.hooks {
+                    if let Err(ctx_err) = h.check() {
+                        return Err(rt_err(ctx_err));
+                    }
+                }
+                if is_readonly_rpc {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if let Some(ref h) = st.hooks {
+                        if let Err(ctx_err) = h.check() {
+                            return Err(rt_err(ctx_err));
+                        }
+                    }
+                    res = self.dispatch(&mut st, name, args);
+                    if let Err((_, ref msg2)) = res {
+                        if is_tuner_transport_err(msg2) {
+                            st.tuner = None;
+                            if let Some(ref h) = st.hooks {
+                                if let Err(ctx_err) = h.check() {
+                                    return Err(rt_err(ctx_err));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         res
@@ -325,6 +393,20 @@ impl ClientRPCHandler {
                     let generation = req_i64(args.get("generation"), "generation").map_err(val_err)?;
                     hooks.release(player, generation).map_err(rt_err)?;
                     Ok(json!({"ok": true}))
+                }
+                "fallback_next_turn" => {
+                    let player = req_i32(args.get("player"), "player").map_err(val_err)?;
+                    if Some(player) == human_cached {
+                        return Err(guard_err("Refusing to fallback human player"));
+                    }
+                    let turns = args
+                        .get("turns")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(1) as i32;
+                    if !(1..=5).contains(&turns) {
+                        return Err(val_err("turns must be between 1 and 5"));
+                    }
+                    hooks.fallback_next_turn(player, turns).map_err(rt_err)
                 }
                 "clear_grant" => {
                     hooks.clear_grant().map_err(rt_err)?;
@@ -510,11 +592,18 @@ impl ClientRPCHandler {
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 let mut snap = {
+                    if let Some(b) = hooks.as_mut() {
+                        let _ = b.set_readonly_guard(true);
+                    }
                     let h = match hooks {
                         Some(b) => Some(&mut **b),
                         None => None,
                     };
-                    local_queries::snapshot_observe(t, h, player, for_int).map_err(classify_err)?
+                    let res = local_queries::snapshot_observe(t, h, player, for_int);
+                    if let Some(b) = hooks.as_mut() {
+                        let _ = b.set_readonly_guard(false);
+                    }
+                    res.map_err(classify_err)?
                 };
                 let h2: Option<&mut dyn NativeHooksApi> = match hooks {
                     Some(b) => Some(&mut **b),
@@ -550,11 +639,18 @@ impl ClientRPCHandler {
                 }
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
+                if let Some(b) = hooks.as_mut() {
+                    let _ = b.set_readonly_guard(true);
+                }
                 let h = match hooks {
                     Some(b) => Some(&mut **b),
                     None => None,
                 };
-                local_queries::run_named_query(t, h, qname, &qparams).map_err(classify_err)
+                let res = local_queries::run_named_query(t, h, qname, &qparams);
+                if let Some(b) = hooks.as_mut() {
+                    let _ = b.set_readonly_guard(false);
+                }
+                res.map_err(classify_err)
             }
 
             "memory.get" => {
@@ -727,6 +823,7 @@ impl ClientRPCHandler {
         let mut st = self.inner.lock().unwrap();
         let hooks = st.hooks.take();
         st.tuner = None;
+        st.human_player = None;
         if let Some(mut h) = hooks {
             h.close();
         }
@@ -782,6 +879,7 @@ mod tests {
             Ok(json!({"local": 0, "grant": null, "players": {"1": {"armed": true}}}))
         }
         fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+        fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
         fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
         fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
         fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
@@ -956,5 +1054,63 @@ mod tests {
         guard.close();
         guard.close();
         assert_eq!(cls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stale_firetuner_socket_self_heals_on_precheck_and_readonly_timeout() {
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_c = Arc::clone(&connects);
+        struct FlakyTuner {
+            conn_id: usize,
+            states: BTreeMap<i32, String>,
+        }
+        impl TunerExec for FlakyTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.states
+            }
+            fn execute_with_timeout(
+                &mut self,
+                code: &str,
+                _ctx: &str,
+                _timeout: Option<Duration>,
+            ) -> Result<Vec<String>, String> {
+                if self.conn_id == 1 {
+                    return Err("FireTuner closed the socket".to_string());
+                }
+                if code.contains("is_multiplayer") {
+                    return Ok(vec![
+                        r#"CIVAI_JSON|{"game_id":"g1","turn":10,"human":0,"is_multiplayer":false,"players":[{"id":0,"human":true},{"id":1,"human":false}]}"#.into(),
+                    ]);
+                }
+                if code.contains("victory_progress") {
+                    if self.conn_id == 2 {
+                        return Err("FireTuner response timed out".to_string());
+                    }
+                    return Ok(vec![
+                        r#"CIVAI_JSON|[{"id":1,"civ":"CIVILIZATION_MAORI","leader":"库佩","score":50}]"#.into(),
+                    ]);
+                }
+                Ok(vec![])
+            }
+        }
+
+        let guard = ClientRPCHandler::with_factories(
+            None,
+            CURRENT_STEAM_BUILD,
+            false,
+            Box::new(move || {
+                let id = connects_c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(Box::new(FlakyTuner {
+                    conn_id: id,
+                    states: BTreeMap::new(),
+                }))
+            }),
+            Box::new(|_, _, _, _, _, _, _| Err("unused".into())),
+        );
+        // Conn #1 fails game_context with "FireTuner closed" -> self-heals to Conn #2 ->
+        // Conn #2 fails scoreboard with "FireTuner response timed out" -> self-heals to Conn #3 -> succeeds!
+        let sb = guard.handle("game.scoreboard", &json!({"controlled_players": [1]})).unwrap();
+        assert_eq!(sb[0]["id"], json!(1));
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
     }
 }

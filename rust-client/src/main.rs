@@ -88,22 +88,47 @@ fn main() {
         let _ = fs::write(rf, format!("{url}\n"));
     }
 
-    // Non-blocking initial server sync + live Civ 6 poller
+    if !args.no_window {
+        ctrl.enable_auto_update();
+    }
+
+    // Non-blocking initial server sync + auto-update + live Civ 6 poller
     let ctrl_init = Arc::clone(&ctrl);
     thread::Builder::new()
         .name("civ6-init-sync".into())
         .spawn(move || {
-            if let Err(e) = ctrl_init.sync_server_state() {
+            let sync_res = ctrl_init.sync_server_state();
+            if ctrl_init.maybe_trigger_auto_update() {
+                return;
+            }
+            if let Err(e) = sync_res {
                 ctrl_init
                     .spectator
                     .update_control(json!({"status_zh": format!("连接云端失败：{}", friendly_error(&e))}));
                 append_log(&format!("[init sync] {e}"));
+            } else {
+                ctrl_init.try_auto_resume_pending();
             }
         })
         .ok();
     ctrl.start_game_loop_poller();
+    ctrl.start_update_watcher();
 
-    if args.no_window {
+    // Some trimmed Windows 10 installs ship without the Edge WebView2 runtime. Rather than refusing
+    // to start, show the same console in the player's default browser.
+    let webview_missing = !args.no_window && wry::webview_version().is_err();
+    if webview_missing {
+        append_log("[desktop] WebView2 runtime not found; falling back to the default browser");
+        let _ = civ6_ai_client::controller::open_external_url(&url);
+        civ6_ai_client::diag::show_info_box(
+            APP_NAME_ZH,
+            &format!(
+                "这台电脑没有安装 Microsoft Edge WebView2 运行库，控制台已改用浏览器打开：\n{url}\n\n关闭浏览器标签页不会停止托管。要退出客户端，请在页面右上角点「退出」。"
+            ),
+        );
+    }
+
+    if args.no_window || webview_missing {
         while !ctrl.stop_event.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));
         }

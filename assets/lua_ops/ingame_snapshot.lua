@@ -5,6 +5,7 @@ local arr=CivAIArray
 local sameContext=Game.GetLocalPlayer()==pid
 local out={units=arr(),cities=arr(),trade_routes=arr(),visible_city_defenses=arr(),civic_progress_options=arr(),civic_progress={},unit_operation_parameters=arr(),unit_command_parameters=arr(),unit_operation_move_modifiers={},warnings=arr(),legality_context=sameContext and 'target_player' or 'different_local_player'}
 local visibility=PlayersVisibility[pid]
+local function L(s) return type(s)=='string' and s~='' and Locale.Lookup(s) or '' end
 local function districtDefense(d)
   if not d then return nil end
   local ok,res=pcall(function()
@@ -79,7 +80,8 @@ local function tradeOptions(u)
         if other:GetID()==pid or visibility:IsRevealed(x,y) then
           local params={[UnitOperationTypes.PARAM_X0]=x,[UnitOperationTypes.PARAM_Y0]=y,
                         [UnitOperationTypes.PARAM_X1]=u:GetX(),[UnitOperationTypes.PARAM_Y1]=u:GetY()}
-          if UnitManager.CanStartOperation(u,UnitOperationTypes.MAKE_TRADE_ROUTE,nil,params,false) then
+          local okTr,canTr=pcall(UnitManager.CanStartOperation,u,UnitOperationTypes.MAKE_TRADE_ROUTE,nil,params,true)
+          if okTr and canTr==true then
             local path=manager:GetTradeRoutePath(pid,origin:GetID(),city:GetOwner(),city:GetID())
             if type(path)=='table' and #path>0 then
               local yields=arr()
@@ -147,7 +149,7 @@ local function religionCityTarget(u, operation, ownOnly)
   local details=UnitManager.GetOperationTargets(u,operation,{})
   return {owner=city:GetOwner(),city=city:GetID(),x=city:GetX(),y=city:GetY(),
           plot=Map.GetPlotIndex(city:GetX(),city:GetY()),
-          name=Locale.Lookup(city:GetName()),religion=religion,pressure=pressure,followers=followers,
+          name=L(city:GetName()),religion=religion,pressure=pressure,followers=followers,
           majority=cityReligion:GetMajorityReligion(),other_religions=ownOnly and others or nil,
           preview=details and details[UnitOperationResults.ADDITIONAL_DESCRIPTION]}
 end
@@ -194,7 +196,8 @@ local function religiousCombatTargets(u)
         local other=UnitManager.GetUnit(id.player,id.id)
         local params={[UnitOperationTypes.PARAM_X]=x,[UnitOperationTypes.PARAM_Y]=y,
                       [UnitOperationTypes.PARAM_MODIFIERS]=modifier}
-        if other and (not war or #war==0) and UnitManager.CanStartOperation(u,UnitOperationTypes.MOVE_TO,nil,params,false) then
+        local okRel,canRel=pcall(UnitManager.CanStartOperation,u,UnitOperationTypes.MOVE_TO,nil,params,true)
+        if other and (not war or #war==0) and okRel and canRel==true then
           targets[#targets+1]={x=x,y=y,plot=plot:GetIndex(),owner=id.player,id=id.id,
              religion=other:GetReligionType(),damage=other:GetDamage(),modifier=modifier,
              type=GameInfo.Units[other:GetType()].UnitType}
@@ -214,6 +217,8 @@ local function religiousHealTargets(u)
   end
   return targets
 end
+out.perf={clock=(os and os.clock) and true or false}
+if out.perf.clock then out.perf.t0=os.clock() end
 for _,u in p:GetUnits():Members()do
   local item={id=u:GetID(),operations=arr(),commands=arr()}
   local person=u:GetGreatPerson()
@@ -221,7 +226,7 @@ for _,u in p:GetUnits():Members()do
   if row then
     local info=claimed[row.Index] or {}
     local class=GameInfo.GreatPersonClasses[row.GreatPersonClassType]
-    item.great_person={id=row.Index,type=row.GreatPersonIndividualType,name=Locale.Lookup(row.Name),
+    item.great_person={id=row.Index,type=row.GreatPersonIndividualType,name=L(row.Name),
       class=class.Index,charges=person:GetActionCharges(),required_district=row.ActionRequiresCompletedDistrictType,
       action=info.ActionEffectText,passive=info.PassiveEffectText,works=worksByCreator[row.GreatPersonIndividualType]}
   end
@@ -303,7 +308,7 @@ for _,u in p:GetUnits():Members()do
               local pl=Map.GetPlotByIndex(idx)
               if pl and visibility:IsRevealed(pl:GetX(),pl:GetY()) then
                 local tp={[UnitOperationTypes.PARAM_X]=pl:GetX(),[UnitOperationTypes.PARAM_Y]=pl:GetY()}
-                local okC,canC=pcall(UnitManager.CanStartOperation,u,opRow.Hash,nil,tp,false)
+                local okC,canC=pcall(UnitManager.CanStartOperation,u,opRow.Hash,nil,tp,true)
                 if okC and canC==true then found[#found+1]={x=pl:GetX(),y=pl:GetY()} end
               end
             end
@@ -337,7 +342,7 @@ for _,u in p:GetUnits():Members()do
                 if pl and visibility:IsRevealed(pl:GetX(),pl:GetY()) then
                   local tx,ty=pl:GetX(),pl:GetY()
                   local tp={[UnitOperationTypes.PARAM_X]=tx,[UnitOperationTypes.PARAM_Y]=ty,[UnitOperationTypes.PARAM_WMD_TYPE]=wrow.Index}
-                  local okC,canC=pcall(UnitManager.CanStartOperation,u,wmdOp.Hash,nil,tp,false)
+                  local okC,canC=pcall(UnitManager.CanStartOperation,u,wmdOp.Hash,nil,tp,true)
                   if okC and canC==true then
                     cand[#cand+1]={x=tx,y=ty,wmd=wrow.WMDType,d=Map.GetPlotDistance(ux,uy,tx,ty)}
                   end
@@ -367,7 +372,7 @@ for _,u in p:GetUnits():Members()do
               local pl=Map.GetPlotByIndex(idx)
               if pl then
                 local cp={[UnitCommandTypes.PARAM_X]=pl:GetX(),[UnitCommandTypes.PARAM_Y]=pl:GetY()}
-                local okC,canC=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,cp,false)
+                local okC,canC=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,cp,true)
                 if okC and canC==true then targets[#targets+1]={x=pl:GetX(),y=pl:GetY()} end
               end
             end
@@ -375,6 +380,35 @@ for _,u in p:GetUnits():Members()do
           end
         end
       end
+    end
+    -- Heroes & Legends Mode: targeted Hero active abilities (strictly gated to UNIT_HERO_* units).
+    local heroUnitType=uRow and uRow.UnitType or nil
+    if type(heroUnitType)=='string' and heroUnitType:find('UNIT_HERO_')==1 then
+      local heroTargetCmds={'UNITCOMMAND_KILL_WEAKER_UNIT','UNITCOMMAND_TRANSFORM_UNIT','UNITCOMMAND_RESTORE_UNIT_MOVES','UNITCOMMAND_NAVAL_GOLD_RAID'}
+      local hSpecial={}
+      for _,cName in ipairs(heroTargetCmds) do
+        local cmdRow=GameInfo.UnitCommands[cName]
+        if cmdRow then
+          local okPre,canPre=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,{},true)
+          if okPre and canPre==true then
+            local okF,fRes=pcall(UnitManager.GetCommandTargets,u,cmdRow.Hash)
+            local fPlots=okF and type(fRes)=='table' and fRes[UnitCommandResults.PLOTS]
+            if type(fPlots)=='table' and #fPlots>0 then
+              local targets=arr()
+              for _,idx in ipairs(fPlots) do
+                local pl=Map.GetPlotByIndex(idx)
+                if pl then
+                  local cp={[UnitCommandTypes.PARAM_X]=pl:GetX(),[UnitCommandTypes.PARAM_Y]=pl:GetY()}
+                  local okC,canC=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,cp,true)
+                  if okC and canC==true then targets[#targets+1]={x=pl:GetX(),y=pl:GetY()} end
+                end
+              end
+              if #targets>0 then hSpecial[cName]=targets end
+            end
+          end
+        end
+      end
+      if next(hSpecial)~=nil then item.special_command_targets=hSpecial end
     end
   end
   if p:IsTurnActive() and GameInfo.Units[u:GetType()].MakeTradeRoute then
@@ -396,12 +430,12 @@ for _,u in p:GetUnits():Members()do
         local row=GameInfo.Improvements[id]
         if row then
           params[UnitOperationTypes.PARAM_IMPROVEMENT_TYPE]=row.Hash
-          local allowed,legal=pcall(UnitManager.CanStartOperation,u,UnitOperationTypes.BUILD_IMPROVEMENT,nil,params,false)
+          local allowed,legal=pcall(UnitManager.CanStartOperation,u,UnitOperationTypes.BUILD_IMPROVEMENT,nil,params,true)
           if not allowed then
             item.build_improvement_options_available=false
             out.warnings[#out.warnings+1]='build_improvement_option unavailable for '..u:GetID()..':'..row.ImprovementType
           elseif legal==true then
-            item.build_improvement_options[#item.build_improvement_options+1]={type=row.ImprovementType,name=Locale.Lookup(row.Name),hash=row.Hash,x=u:GetX(),y=u:GetY(),parameters=setmetatable({{key='PARAM_X',value=u:GetX()},{key='PARAM_Y',value=u:GetY()},{key='PARAM_IMPROVEMENT_TYPE',value=row.ImprovementType}},{__jsonarray=true})}
+            item.build_improvement_options[#item.build_improvement_options+1]={type=row.ImprovementType,name=L(row.Name),hash=row.Hash,x=u:GetX(),y=u:GetY(),parameters=setmetatable({{key='PARAM_X',value=u:GetX()},{key='PARAM_Y',value=u:GetY()},{key='PARAM_IMPROVEMENT_TYPE',value=row.ImprovementType}},{__jsonarray=true})}
           end
         end
       end
@@ -416,7 +450,8 @@ for _,u in p:GetUnits():Members()do
         if (targets[UnitOperationResults.MODIFIERS] or {})[i]==UnitOperationResults.MODIFIER_IS_TARGET and PlayersVisibility[pid]:IsVisible(index) then
           local plot=Map.GetPlotByIndex(index)
           local params={[UnitOperationTypes.PARAM_X]=plot:GetX(),[UnitOperationTypes.PARAM_Y]=plot:GetY()}
-          if UnitManager.CanStartOperation(u,UnitOperationTypes.RANGE_ATTACK,nil,params,false) then
+          local okRng,canRng=pcall(UnitManager.CanStartOperation,u,UnitOperationTypes.RANGE_ATTACK,nil,params,true)
+          if okRng and canRng==true then
             local combat=u:GetBombardCombat()>0 and CombatTypes.BOMBARD or CombatTypes.RANGED
             item.ranged_attack_targets[#item.ranged_attack_targets+1]={index=index,x=plot:GetX(),y=plot:GetY(),
               preview=combatPreview(u:GetComponentID(),combat,plot:GetX(),plot:GetY())}
@@ -439,23 +474,27 @@ for _,u in p:GetUnits():Members()do
     end
     if #previews>0 then item.melee_attack_previews=previews end
   end
-  -- Target/parameterized operations must not be probed with empty params={} (avoids spurious Pathfinder/null-deref in DLC modes).
-  local skipEmptyOp={
-    UNITOPERATION_MOVE_TO=true,UNITOPERATION_ROUTE_TO=true,UNITOPERATION_MOVE_TO_UNIT=true,
-    UNITOPERATION_RANGE_ATTACK=true,UNITOPERATION_AIR_ATTACK=true,UNITOPERATION_WMD_STRIKE=true,
-    UNITOPERATION_TELEPORT_TO=true,UNITOPERATION_TELEPORT_TO_CITY=true,UNITOPERATION_SWAP_UNITS=true,
-    UNITOPERATION_BUILD_IMPROVEMENT=true,UNITOPERATION_BUILD_IMPROVEMENT_ADJACENT=true,UNITOPERATION_BUILD_ROUTE=true,
-    UNITOPERATION_MAKE_TRADE_ROUTE=true,UNITOPERATION_DEPLOY=true,UNITOPERATION_REBASE=true,
-    UNITOPERATION_AIRLIFT=true,UNITOPERATION_PARADROP=true,UNITOPERATION_COASTAL_RAID=true,
-    UNITOPERATION_DESIGNATE_PARK=true,UNITOPERATION_PLANT_FOREST=true,UNITOPERATION_SOOTHSAYER_SACRIFICE=true,
+  -- Strict whitelist of no-parameter unit operations actually used by the AI brain.
+  -- Never probe arbitrary DLC/mod operations with empty params={} (prevents C++ null-derefs).
+  local probeNoArgOp={
+    UNITOPERATION_FOUND_CITY=true,UNITOPERATION_SLEEP=true,UNITOPERATION_SKIP_TURN=true,
+    UNITOPERATION_FORTIFY=true,UNITOPERATION_HEAL=true,UNITOPERATION_ALERT=true,UNITOPERATION_REST_REPAIR=true,
+    UNITOPERATION_HARVEST_RESOURCE=true,UNITOPERATION_REMOVE_FEATURE=true,
+    UNITOPERATION_PILLAGE=true,UNITOPERATION_REPAIR=true,UNITOPERATION_PILLAGE_ROUTE=true,UNITOPERATION_REPAIR_ROUTE=true,
+    UNITOPERATION_REMOVE_IMPROVEMENT=true,UNITOPERATION_CLEAR_CONTAMINATION=true,
+    UNITOPERATION_CONDEMN_HERETIC=true,UNITOPERATION_CONVERT_BARBARIANS=true,UNITOPERATION_EXCAVATE=true,
+    UNITOPERATION_TOURISM_BOMB=true,UNITOPERATION_PLUNDER_TRADE_ROUTE=true,
+    UNITOPERATION_BUILDING_PRODUCTION=true,UNITOPERATION_DISTRICT_PRODUCTION=true,
+    UNITOPERATION_PROJECT_PRODUCTION=true,UNITOPERATION_WONDER_PRODUCTION=true,
+    UNITOPERATION_SPREAD_RELIGION=true,UNITOPERATION_REMOVE_HERESY=true,UNITOPERATION_RELIGIOUS_HEAL=true,
+    UNITOPERATION_FOUND_RELIGION=true,UNITOPERATION_EVANGELIZE_BELIEF=true,UNITOPERATION_LAUNCH_INQUISITION=true,
   }
   for row in GameInfo.UnitOperations()do
     -- Automatic exploration delegates future choices to the native AI.
     if row.OperationType~='UNITOPERATION_AUTOMATE_EXPLORE' and row.OperationType~='UNITOPERATION_EXECUTE_SCRIPT' then
-    local entry={type=row.OperationType,description=Locale.Lookup(row.Description)}
-    local isParamOp=skipEmptyOp[row.OperationType] or (row.OperationType:find('UNITOPERATION_SPY_')==1)
-    if p:IsTurnActive() and not isParamOp then
-      local ok,can=pcall(UnitManager.CanStartOperation,u,row.Hash,nil,{},false)
+    local entry={type=row.OperationType,description=L(row.Description)}
+    if p:IsTurnActive() and probeNoArgOp[row.OperationType] then
+      local ok,can=pcall(UnitManager.CanStartOperation,u,row.Hash,nil,{},true)
       if ok then entry.legal_without_parameters=can==true end
     elseif p:IsTurnActive() then
       entry.legal_without_parameters=false
@@ -474,25 +513,35 @@ for _,u in p:GetUnits():Members()do
     item.operations[#item.operations+1]=entry
     end
   end
-  local skipEmptyCmd={
-    UNITCOMMAND_PROMOTE=true,UNITCOMMAND_NAME_UNIT=true,UNITCOMMAND_FORM_CORPS=true,UNITCOMMAND_FORM_ARMY=true,
-    UNITCOMMAND_KILL_WEAKER_UNIT=true,UNITCOMMAND_TRANSFORM_UNIT=true,UNITCOMMAND_RESTORE_UNIT_MOVES=true,UNITCOMMAND_NAVAL_GOLD_RAID=true,
+  -- Strict whitelist of no-parameter unit commands actually used by the AI brain.
+  -- Never probe cosmetic/DLC commands like UNITCOMMAND_PET_THE_DOG (2K Scout Cat DLC
+  -- dereferences nullptr pResults when bReturnResults=false, crashing GameCore with 0x0 AV!).
+  local probeNoArgCmd={
+    UNITCOMMAND_UPGRADE=true,UNITCOMMAND_DELETE=true,UNITCOMMAND_CANCEL=true,UNITCOMMAND_WAKE=true,
+    UNITCOMMAND_ENTER_FORMATION=true,UNITCOMMAND_EXIT_FORMATION=true,UNITCOMMAND_ACTIVATE_GREAT_PERSON=true,
   }
+  local _uRowCmd=GameInfo.Units[u:GetType()]
+  local isHeroUnit=_uRowCmd and type(_uRowCmd.UnitType)=='string' and _uRowCmd.UnitType:find('UNIT_HERO_')==1
+  local heroNoArgCmd=isHeroUnit and {
+    UNITCOMMAND_GRANT_ENVOY=true,UNITCOMMAND_FORCE_LEVY_MILITARY=true,
+    UNITCOMMAND_COMPLETE_DISTRICT=true,UNITCOMMAND_DESTROY_DEVELOPMENT=true,
+    UNITCOMMAND_RESOURCE_INSPIRE=true,UNITCOMMAND_AREA_DAMAGE_HEAL=true,
+    UNITCOMMAND_CREATE_RANDOM_RESOURCE=true,
+  } or nil
   for row in GameInfo.UnitCommands()do
     -- Arbitrary script dispatch has no bounded normal-play action catalogue.
     if row.CommandType~='UNITCOMMAND_EXECUTE_SCRIPT' and row.CommandType~='UNITCOMMAND_AUTOMATE' then
-      local entry={type=row.CommandType,description=Locale.Lookup(row.Description)}
-      local ok,can=false,false
-      if p:IsTurnActive() and not skipEmptyCmd[row.CommandType] then
-        ok,can=pcall(UnitManager.CanStartCommand,u,row.Hash,{},false)
+      local entry={type=row.CommandType,description=L(row.Description)}
+      local ok,can,cmdResults=false,false,nil
+      if p:IsTurnActive() and (probeNoArgCmd[row.CommandType] or (heroNoArgCmd and heroNoArgCmd[row.CommandType])) then
+        ok,can,cmdResults=pcall(UnitManager.CanStartCommand,u,row.Hash,{},true)
         if ok then entry.legal_without_parameters=can==true end
       elseif p:IsTurnActive() then
         entry.legal_without_parameters=false
       end
       if row.CommandType=='UNITCOMMAND_UPGRADE' and p:IsTurnActive() and ok and can==true then
-        -- Normal UnitPanel result includes the actual replacement unit type.
-        local success,legal,results=pcall(UnitManager.CanStartCommand,u,row.Hash,{},true)
-        local target=success and legal==true and type(results)=='table' and GameInfo.Units[results[UnitCommandResults.UNIT_TYPE]]
+        -- Normal UnitPanel result already includes the actual replacement unit type.
+        local target=type(cmdResults)=='table' and GameInfo.Units[cmdResults[UnitCommandResults.UNIT_TYPE]]
         local cost=u:GetUpgradeCost()
         if target and type(cost)=='number' then item.upgrade_option={unit_type=target.UnitType,gold_cost=cost}
         else out.warnings[#out.warnings+1]='upgrade_option unavailable for '..u:GetID() end
@@ -502,13 +551,14 @@ for _,u in p:GetUnits():Members()do
   end
   out.units[#out.units+1]=item
 end
+if out.perf.clock then out.perf.t1=os.clock() end
 for _,c in p:GetCities():Members()do
   local item={id=c:GetID(),production_options=arr()}
   item.defense=districtDefense(cityCenterDistrict(c))
   if p:IsTurnActive() then
     local function rangedTargetsFor(targetObj, attackerComp)
       local found=arr()
-      local okCan,canFire=pcall(CityManager.CanStartCommand,targetObj,CityCommandTypes.RANGE_ATTACK)
+      local okCan,canFire=pcall(CityManager.CanStartCommand,targetObj,CityCommandTypes.RANGE_ATTACK,{},true)
       if not okCan or canFire~=true then return found end
       local okT,tRes=pcall(CityManager.GetCommandTargets,targetObj,CityCommandTypes.RANGE_ATTACK,{})
       if okT and type(tRes)=='table' then
@@ -517,7 +567,7 @@ for _,c in p:GetCities():Members()do
           if (mods[i]==nil or mods[i]==CityCommandResults.MODIFIER_IS_TARGET) and visibility:IsVisible(idx) then
             local pl=Map.GetPlotByIndex(idx)
             local cp={[CityCommandTypes.PARAM_X]=pl:GetX(),[CityCommandTypes.PARAM_Y]=pl:GetY()}
-            local okL,canL=pcall(CityManager.CanStartCommand,targetObj,CityCommandTypes.RANGE_ATTACK,cp,false)
+            local okL,canL=pcall(CityManager.CanStartCommand,targetObj,CityCommandTypes.RANGE_ATTACK,cp,true)
             if okL and canL==true then
               found[#found+1]={index=idx,x=pl:GetX(),y=pl:GetY(),
                 preview=attackerComp and combatPreview(attackerComp,CombatTypes.RANGED,pl:GetX(),pl:GetY()) or nil}
@@ -577,7 +627,7 @@ for _,c in p:GetCities():Members()do
           if type(row.BaseMoves)=='number' and row.BaseMoves>0 then entry.moves=row.BaseMoves end
         elseif category.kind=='BUILDING' and row.IsWonder then
           entry.is_wonder=true
-          if row.Description then entry.desc=Locale.Lookup(row.Description) end
+          if row.Description then entry.desc=L(row.Description) end
         end
         local okTrn,trn=pcall(queue.GetTurnsLeft,queue,row.Hash)
         if okTrn and type(trn)=='number' and trn>=0 then entry.turns=trn end
@@ -598,7 +648,8 @@ for _,c in p:GetCities():Members()do
                 if plot and plot:GetOwner()==pid then
                   params[CityOperationTypes.PARAM_X]=plot:GetX()
                   params[CityOperationTypes.PARAM_Y]=plot:GetY()
-                  if CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false) then
+                  local okPl,canPl=pcall(CityManager.CanStartOperation,c,CityOperationTypes.BUILD,params,true)
+                  if okPl and canPl==true then
                     local tgt=coordinates(plot)
                     if category.kind=='DISTRICT' and plot.GetAdjacencyYield then
                       local adj={}
@@ -621,7 +672,8 @@ for _,c in p:GetCities():Members()do
         end
         if hasQueue and #rows<MAX_QUEUE_ITEMS and not entry.placement_required and p:IsTurnActive() then
           params[CityOperationTypes.PARAM_INSERT_MODE]=CityOperationTypes.VALUE_APPEND
-          entry.can_append=CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false)==true
+          local okAp,canAp=pcall(CityManager.CanStartOperation,c,CityOperationTypes.BUILD,params,true)
+          entry.can_append=okAp and canAp==true
         end
         if category.kind=='UNIT' and p:IsTurnActive() and type(MilitaryFormationTypes)=='table' and CityOperationTypes.MILITARY_FORMATION_TYPE~=nil then
           local forms=arr()
@@ -629,7 +681,7 @@ for _,c in p:GetCities():Members()do
             local fval=MilitaryFormationTypes[fname]
             if fval~=nil then
               local fp={[CityOperationTypes.PARAM_UNIT_TYPE]=row.Hash,[CityOperationTypes.MILITARY_FORMATION_TYPE]=fval,[CityOperationTypes.PARAM_INSERT_MODE]=CityOperationTypes.VALUE_EXCLUSIVE}
-              local okF,canF=pcall(CityManager.CanStartOperation,c,CityOperationTypes.BUILD,fp,false)
+              local okF,canF=pcall(CityManager.CanStartOperation,c,CityOperationTypes.BUILD,fp,true)
               if okF and canF==true then forms[#forms+1]=fname end
             end
           end
@@ -640,6 +692,12 @@ for _,c in p:GetCities():Members()do
     end
   end
   out.cities[#out.cities+1]=item
+end
+if out.perf.clock then
+  local t2=os.clock()
+  out.perf={units_ms=math.floor((out.perf.t1-out.perf.t0)*1000),cities_ms=math.floor((t2-out.perf.t1)*1000),units=#out.units,cities=#out.cities}
+else
+  out.perf=nil
 end
 print('CIVAI_JSON|'..CivAIEncode(out))
 out=nil

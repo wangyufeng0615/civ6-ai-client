@@ -78,7 +78,7 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
       const request={from,to,action,ticket:dealEpoch+':'+String(++dealSerial),session_id:session.isNull()?null:session.add(8).readS32(),turn:dealTurn(),received_ms:Date.now()};
       dealWaits.set(dealKey(from,to),request);stats.deals.requests.push(request);
       if(stats.deals.requests.length>32)stats.deals.requests.shift();
-      if(![3,4,5,7].includes(action)){stats.deals.unsupported.push(request);if(stats.deals.unsupported.length>64)stats.deals.unsupported.shift();}
+      if(![3,4,5,6,7].includes(action)){stats.deals.unsupported.push(request);if(stats.deals.unsupported.length>64)stats.deals.unsupported.shift();}
       tradeEvent('external_deal_pending',{request});
       if(returning&&action===3&&returning.received){
         context.nativeDraftCounter={ticket:request.ticket,itemCount:nativeDealItemCount(deal)};
@@ -142,9 +142,9 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
     }
     if(c.human_quote_accept){
       const commit={ticket:c.proposal.ticket,from,to,action,result,normal_receive:true,turn:dealTurn(),before:c.balances_before,after:dealBalances(to,from),executions:c.executions};
-      if(c.proposal.action!==7)commit.session_id=c.proposal.session_id;
+      if(![6,7].includes(c.proposal.action))commit.session_id=c.proposal.session_id;
       stats.deals.quote_commits.push(commit);if(stats.deals.quote_commits.length>32)stats.deals.quote_commits.shift();
-      tradeEvent(c.proposal.action!==7?'external_human_draft_acceptance':'external_deal_quote_human_acceptance',{commit});
+      tradeEvent(![6,7].includes(c.proposal.action)?'external_human_draft_acceptance':'external_deal_quote_human_acceptance',{commit});
     }
     if(c?.proposal){
       const key=dealKey(c.proposal.from,c.proposal.to);
@@ -179,7 +179,7 @@ const sendDealOriginal=new NativeFunction(base.add(0x58bfb0),'int',['int','int',
 function finishDealQuote(q){
   if(q.finished||!q.send_completed||!q.ui_seen)return;
   q.finished=true;
-  const response={ticket:q.proposal.ticket,from:q.player,to:q.target,action:q.operation,responding_to_deal_action:7,turn:q.turn,normal_ui_quote:true,no_effect:q.no_effect,send_result:q.send_result,before:q.before,after:q.after};
+  const response={ticket:q.proposal.ticket,from:q.player,to:q.target,action:q.operation,responding_to_deal_action:q.proposal.action,turn:q.turn,normal_ui_quote:true,no_effect:q.no_effect,send_result:q.send_result,before:q.before,after:q.after};
   stats.deals.quote_responses.push(response);if(stats.deals.quote_responses.length>32)stats.deals.quote_responses.shift();
   const key=dealKey(q.target,q.player);
   if(dealWaits.get(key)?.ticket===q.proposal.ticket)dealWaits.delete(key);
@@ -211,10 +211,10 @@ const makeDealReplacement=new NativeCallback(function(statement,session){
       makeDealOriginal(statement,session);draft.ui_seen=true;return;
     }
   }
-  if(controlled(from)&&to===human&&responding===7){
+  if(controlled(from)&&to===human&&(responding===7||responding===6)){
     const q=dealQuoteSending.get(dealKey(from,to));
     const pending=dealWaits.get(dealKey(to,from));
-    if(!q||!pending||pending.ticket!==q.proposal.ticket||q.operation!==action||statement.add(0x1c).readS32()!==q.proposal.session_id){
+    if(!q||!pending||pending.ticket!==q.proposal.ticket||pending.action!==responding||q.operation!==action||statement.add(0x1c).readS32()!==q.proposal.session_id){
       stats.deals.ignored_quote_messages=(stats.deals.ignored_quote_messages||0)+1;return;
     }
     if(action===1)dealQuoteOffers.set(dealKey(to,from),{player:from,target:to,proposal:{...q.proposal},turn:q.turn});
@@ -230,7 +230,7 @@ function sendHumanDealDraft(g){
   if(!humanDealDraftEnabled||!controlled(from)||to!==human||localPlayer()!==human||g.turn!==dealTurn()||
       session.isNull()||session.add(8).readS32()!==g.session||nativeDealItemCount(outgoing)!==g.item_count||
       (parent?.ticket??null)!==g.parent_ticket||dealQuoteOffers.has(reverse)||
-      (parent&&(parent.session_id!==g.session||parent.turn!==g.turn||![3,4].includes(parent.action)))){
+      (parent&&(parent.session_id!==g.session||parent.turn!==g.turn||![3,4,6].includes(parent.action)))){
     throw new Error('Stale human deal session or draft');
   }
   const proposal={from,to,action:g.operation,ticket:dealEpoch+':'+String(++dealSerial),session_id:g.session,turn:g.turn};
@@ -289,15 +289,15 @@ dealCorePump=function(){
   const g=grant;
   if(g.kind==='human_deal_draft'){sendHumanDealDraft(g);return;}
   const p=dealWaits.get(dealKey(g.entity,g.player));
-  if(!controlled(g.player)||g.kind!=='deal_quote_response'||!p||p.ticket!==g.ticket||p.action!==7||p.from!==human||p.session_id===null||g.turn!==dealTurn())throw new Error('Stale or invalid external quote pump');
+  if(!controlled(g.player)||g.kind!=='deal_quote_response'||!p||p.ticket!==g.ticket||![6,7].includes(p.action)||p.from!==human||p.session_id===null||g.turn!==dealTurn())throw new Error('Stale or invalid external quote pump');
   const session=findPairDealSession(p.from,p.to),incoming=getNativeWorkingDeal(1,g.player,g.entity),outgoing=getNativeWorkingDeal(0,g.player,g.entity);
   if(session.isNull()||session.add(8).readS32()!==p.session_id||incoming.isNull()||outgoing.isNull()||!nativeDealsEqual(incoming,outgoing))throw new Error('Quote session/working terms changed');
   const q={player:g.player,target:g.entity,proposal:{...p},operation:g.operation,turn:g.turn,before:dealBalances(g.player,g.entity),execution_serial:dealExecutionSerial,ui_seen:false,send_completed:false,finished:false};
   dealQuoteSending.set(dealKey(g.player,g.entity),q);
-  q.send_result=sendDealOriginal(g.operation,g.player,g.entity,7,ptr(0));
+  q.send_result=sendDealOriginal(g.operation,g.player,g.entity,p.action,ptr(0));
   q.after=dealBalances(g.player,g.entity);q.no_effect=q.before.a_gold===q.after.a_gold&&q.before.b_gold===q.after.b_gold&&q.execution_serial===dealExecutionSerial;
   q.send_completed=true;
-  stats.deals.quote_sends.push({ticket:p.ticket,from:g.player,to:g.entity,operation:g.operation,responding_to_deal_action:7,turn:g.turn,before:q.before,after:q.after,result:q.send_result,no_effect:q.no_effect});
+  stats.deals.quote_sends.push({ticket:p.ticket,from:g.player,to:g.entity,operation:g.operation,responding_to_deal_action:p.action,turn:g.turn,before:q.before,after:q.after,result:q.send_result,no_effect:q.no_effect});
   if(stats.deals.quote_sends.length>32)stats.deals.quote_sends.shift();
   if(q.send_result!==1||!q.no_effect){dealQuoteOffers.delete(dealKey(g.entity,g.player));dealFault(q.send_result!==1?'Quote send was rejected by transport':'Quote send unexpectedly transferred gold');return;}
   finishDealQuote(q);
@@ -355,7 +355,7 @@ const sendDealReplacement=new NativeCallback(function(action,from,to,responding,
   }
   if(grant?.kind==='deal_quote_response'){
     const q=dealQuoteSending.get(dealKey(from,to));
-    if(grant.player!==from||grant.entity!==to||grant.operation!==action||responding!==7||!proposal||proposal.ticket!==grant.ticket||!q||q.proposal.ticket!==grant.ticket){dealFault('Invalid quote send grant');return 0;}
+    if(grant.player!==from||grant.entity!==to||grant.operation!==action||!proposal||responding!==proposal.action||proposal.ticket!==grant.ticket||!q||q.proposal.ticket!==grant.ticket){dealFault('Invalid quote send grant');return 0;}
     grant=null;return sendDealOriginal(action,from,to,responding,parameters);
   }
   if(!grant||grant.kind!=='deal_response'||grant.player!==from||grant.entity!==to||grant.operation!==action||!proposal||grant.ticket!==proposal.ticket){
@@ -392,7 +392,8 @@ rpc.exports.pendingdeals=()=>Array.from(dealWaits.values());
 rpc.exports.offereddealquotes=()=>Array.from(dealQuoteOffers.values());
 rpc.exports.authorizedealquote=(player,target,action,ticket,turn)=>{
   const p=dealWaits.get(dealKey(target,player));
-  if(!controlled(player)||grant||target!==human||!p||p.ticket!==ticket||p.action!==7||p.session_id===null||![1,2].includes(action)||turn!==dealTurn())throw new Error('Invalid/stale model quote authorization');
+  const allowedActions=p?.action===6?[1,2,10]:[1,2];
+  if(!controlled(player)||grant||target!==human||!p||p.ticket!==ticket||![6,7].includes(p.action)||p.session_id===null||!allowedActions.includes(action)||turn!==dealTurn())throw new Error('Invalid/stale model quote authorization');
   grant={player,kind:'deal_quote_response',entity:target,operation:action,ticket,turn};
 };
 rpc.exports.authorizedealresponse=(player,target,action,ticket)=>{
@@ -422,4 +423,4 @@ rpc.exports.authorizehumandealdraft=(player,session,turn,operation,parent_ticket
   grant={player,kind:'human_deal_draft',entity:human,session,turn,operation,parent_ticket,item_count};
 };
 const dealBaseStatus=rpc.exports.status;
-rpc.exports.status=function(){const s=dealBaseStatus();s.coverage.deal_responses='full';s.coverage.deal_quotes='human_full';if(dealDraftEnabled)s.coverage.deal_drafts='full_trade_peace_demand';return s;};
+rpc.exports.status=function(){const s=dealBaseStatus();s.coverage.deal_responses='full';s.coverage.deal_quotes='human_full';s.coverage.deal_equalize='human_full';if(dealDraftEnabled)s.coverage.deal_drafts='full_trade_peace_demand';return s;};

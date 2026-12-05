@@ -301,7 +301,7 @@ fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
     if kind == "player_operation" {
         let setup = player_setup_lua(a, player)?;
         return Ok(format!(
-            "assert(Game.GetLocalPlayer()=={human},\"Human changed\");\n{setup}assert(UI.CanStartPlayerOperation({player},operation,params,false),\"Player operation rejected by game rules\")\nUI.RequestPlayerOperation({player},operation,params);print(\"PLAYER_OPERATION_REQUEST_RETURNED\")"
+            "assert(Game.GetLocalPlayer()=={human},\"Human changed\");\n{setup}assert((UI.CanStartPlayerOperation({player},operation,params,true))==true,\"Player operation rejected by game rules\")\nUI.RequestPlayerOperation({player},operation,params);print(\"PLAYER_OPERATION_REQUEST_RETURNED\")"
         ));
     }
     let head = format!("assert(Game.GetLocalPlayer()=={human},\"Human local player changed\")\n");
@@ -355,7 +355,7 @@ fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
             }
         }
         return Ok(format!(
-            "{head}{body}assert(CityManager.CanStartCommand(c,command,params,false),\"City command rejected by game rules\");CityManager.RequestCommand(c,command,params);print(\"CITY_COMMAND_REQUEST_RETURNED\")"
+            "{head}{body}assert((CityManager.CanStartCommand(c,command,params,true))==true,\"City command rejected by game rules\");CityManager.RequestCommand(c,command,params);print(\"CITY_COMMAND_REQUEST_RETURNED\")"
         ));
     }
     if kind == "unit_operation" || kind == "unit_command" {
@@ -382,11 +382,11 @@ fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
             }
         }
         let query = if is_cmd {
-            "UnitManager.CanStartCommand(u,r.Hash,params,false)"
+            "(UnitManager.CanStartCommand(u,r.Hash,params,true))==true"
         } else if ESPIONAGE_TARGET_OPS.contains(&op) {
             "true"
         } else {
-            "UnitManager.CanStartOperation(u,r.Hash,nil,params,false)"
+            "(UnitManager.CanStartOperation(u,r.Hash,nil,params,true))==true"
         };
         body.push_str(&format!(
             "assert({query},\"Unit request rejected by game rules\")\nUnitManager.Request{method}(u,r.Hash,params);print(\"UNIT_REQUEST_RETURNED|{op}|{uid}\")"
@@ -396,8 +396,89 @@ fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
     let cid = req_i64(a.get("city_id"), "city_id")?;
     let p_lua = production_params_lua(a)?;
     Ok(format!(
-        "{head}local c=assert(CityManager.GetCity({player},{cid}),\"City missing\");local params={{}}\n{p_lua}\nassert(CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false),\"Production rejected by game rules\")\nCityManager.RequestOperation(c,CityOperationTypes.BUILD,params)\nprint(\"PRODUCTION_REQUEST_RETURNED\")"
+        "{head}local c=assert(CityManager.GetCity({player},{cid}),\"City missing\");local params={{}}\n{p_lua}\nassert((CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,true))==true,\"Production rejected by game rules\")\nCityManager.RequestOperation(c,CityOperationTypes.BUILD,params)\nprint(\"PRODUCTION_REQUEST_RETURNED\")"
     ))
+}
+
+/// Soft-check variant of `ui_action_lua` used inside multi-item `flush_fast_chunk`.
+/// Instead of aborting the whole Lua batch with a hard `assert` when an earlier item in the same
+/// chunk mutates game state (fog of war, ZOC, goody hut spawn, embarkation/chokepoint change),
+/// each item checks legality independently and emits `CIVAI_BATCH_SKIP|<REASON>` without consuming
+/// its one-shot native grant, allowing all remaining valid items in the chunk to finish cleanly.
+fn ui_action_lua_soft(a: &Value, player: i64, human: i64) -> Result<String, String> {
+    let kind = req_str(a.get("kind"), "action.kind")?;
+    let head = format!(
+        "assert(not Players[{player}]:IsHuman(),\"Refusing to control a human\");assert(Game.GetLocalPlayer()=={human},\"Human player changed\")\n"
+    );
+    if kind == "city_command" {
+        let cid = req_i64(a.get("city_id"), "city_id")?;
+        let op = req_str(a.get("operation"), "operation")?;
+        let target_lua = if a.get("item_type").and_then(|v| v.as_str()) == Some("DISTRICT") {
+            format!("Players[{player}]:GetDistricts():FindID({cid})")
+        } else {
+            format!("CityManager.GetCity({player},{cid})")
+        };
+        let mut body = format!(
+            "local c={target_lua};if not c then print(\"CIVAI_BATCH_SKIP|CITY_MISSING\") else local command=assert(CityCommandTypes[{}]);local params={{}}\n",
+            lua_string(op)
+        );
+        if let Some(params) = a.get("parameters").and_then(|v| v.as_array()) {
+            for arg in params {
+                let k = req_str(arg.get("key"), "arg.key")?;
+                body.push_str(&format!(
+                    "params[assert(CityCommandTypes[{}])]={}\n",
+                    lua_string(k),
+                    city_cmd_param_lua(arg)?
+                ));
+            }
+        }
+        return Ok(format!(
+            "{head}{body}if (CityManager.CanStartCommand(c,command,params,true))==true then CityManager.RequestCommand(c,command,params);print(\"CITY_COMMAND_REQUEST_RETURNED\") else print(\"CIVAI_BATCH_SKIP|RULE_REJECTED\") end end"
+        ));
+    }
+    if kind == "unit_operation" || kind == "unit_command" {
+        let uid = req_i64(a.get("unit_id"), "unit_id")?;
+        let op = req_str(a.get("operation"), "operation")?;
+        let is_cmd = kind == "unit_command";
+        let (enum_name, table, method) = if is_cmd {
+            ("UnitCommandTypes", "UnitCommands", "Command")
+        } else {
+            ("UnitOperationTypes", "UnitOperations", "Operation")
+        };
+        let mut body = format!(
+            "local u=UnitManager.GetUnit({player},{uid});if not u then print(\"CIVAI_BATCH_SKIP|UNIT_MISSING\") else local r=assert(GameInfo.{table}[{}]);local params={{}}\n",
+            lua_string(op)
+        );
+        if let Some(params) = a.get("parameters").and_then(|v| v.as_array()) {
+            for arg in params {
+                let k = req_str(arg.get("key"), "arg.key")?;
+                body.push_str(&format!(
+                    "params[assert({enum_name}[{}])]={}\n",
+                    lua_string(k),
+                    unit_param_lua(arg)?
+                ));
+            }
+        }
+        let query = if is_cmd {
+            "(UnitManager.CanStartCommand(u,r.Hash,params,true))==true"
+        } else if ESPIONAGE_TARGET_OPS.contains(&op) {
+            "true"
+        } else {
+            "(UnitManager.CanStartOperation(u,r.Hash,nil,params,true))==true"
+        };
+        body.push_str(&format!(
+            "if {query} then UnitManager.Request{method}(u,r.Hash,params);print(\"UNIT_REQUEST_RETURNED|{op}|{uid}\") else print(\"CIVAI_BATCH_SKIP|RULE_REJECTED\") end end"
+        ));
+        return Ok(format!("{head}{body}"));
+    }
+    if kind == "production" {
+        let cid = req_i64(a.get("city_id"), "city_id")?;
+        let p_lua = production_params_lua(a)?;
+        return Ok(format!(
+            "{head}local c=CityManager.GetCity({player},{cid});if not c then print(\"CIVAI_BATCH_SKIP|CITY_MISSING\") else local params={{}}\n{p_lua}\nif (CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,true))==true then CityManager.RequestOperation(c,CityOperationTypes.BUILD,params);print(\"PRODUCTION_REQUEST_RETURNED\") else print(\"CIVAI_BATCH_SKIP|RULE_REJECTED\") end end"
+        ));
+    }
+    ui_action_lua(a, player, human)
 }
 
 fn action_lua(a: &Value, state_meta: &Value, action_id: &str) -> Result<String, String> {
@@ -543,7 +624,7 @@ assert(type(info)=="table" and type(info.plots)=="table","Missing normal movemen
 local plen=#info.plots;local can=false;
 if plen>0 then
  local row=assert(GameInfo.UnitOperations["UNITOPERATION_MOVE_TO"]);local params={{}};{}
- can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);assert(type(can)=="boolean","Missing normal request legality result")
+ can=(UnitManager.CanStartOperation(u,row.Hash,nil,params,true));assert(type(can)=="boolean","Missing normal request legality result")
 end
 print("CIVAI_JSON|"..CivAIEncode({{path_length=plen,can_start=can}}))"#,
         ui_turn_lua(turn, human),
@@ -783,7 +864,7 @@ pub fn inspect_wave_actions(
                     format!("{};", pl.join(";"))
                 };
                 checks.push(format!(
-                    r#"do local u=UnitManager.GetUnit({actor},{uid});local target=Map.GetPlot({tx},{ty});if u and u:GetOwner()=={actor} and target then local info=UnitManager.GetMoveToPathEx(u,target:GetIndex());local plen=(type(info)=="table" and type(info.plots)=="table") and #info.plots or -1;local can=false;if plen>0 then local params={{}};{p_stmt}can=UnitManager.CanStartOperation(u,moveRow.Hash,nil,params,false) end;out["{idx}"]={{path_length=plen,can_start=can}} end end"#
+                    r#"do local u=UnitManager.GetUnit({actor},{uid});local target=Map.GetPlot({tx},{ty});if u and u:GetOwner()=={actor} and target then local info=UnitManager.GetMoveToPathEx(u,target:GetIndex());local plen=(type(info)=="table" and type(info.plots)=="table") and #info.plots or -1;local can=false;if plen>0 then local params={{}};{p_stmt}can=(UnitManager.CanStartOperation(u,moveRow.Hash,nil,params,true)==true) end;out["{idx}"]={{path_length=plen,can_start=can,dest_plot=target:GetIndex(),path_plots=(plen>0 and can) and info.plots or nil}} end end"#
                 ));
                 emitted.push(("move", idx));
             }
@@ -802,7 +883,7 @@ pub fn inspect_wave_actions(
                     format!("{};", pl.join(";"))
                 };
                 checks.push(format!(
-                    r#"do local u=UnitManager.GetUnit({actor},{uid});local row=GameInfo.UnitOperations[{}];if u and u:GetOwner()=={actor} and row then local params={{}};{p_stmt}local can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false);out["{idx}"]={{can_start=can}} end end"#,
+                    r#"do local u=UnitManager.GetUnit({actor},{uid});local row=GameInfo.UnitOperations[{}];if u and u:GetOwner()=={actor} and row then local params={{}};{p_stmt}local can=(UnitManager.CanStartOperation(u,row.Hash,nil,params,true)==true);out["{idx}"]={{can_start=can}} end end"#,
                     lua_string(op)
                 ));
                 emitted.push(("unit_op", idx));
@@ -822,7 +903,7 @@ pub fn inspect_wave_actions(
                     format!("{};", pl.join(";"))
                 };
                 checks.push(format!(
-                    r#"do local u=UnitManager.GetUnit({actor},{uid});local row=GameInfo.UnitCommands[{}];if u and u:GetOwner()=={actor} and row then local params={{}};{p_stmt}local can=UnitManager.CanStartCommand(u,row.Hash,params,false);out["{idx}"]={{can_start=can}} end end"#,
+                    r#"do local u=UnitManager.GetUnit({actor},{uid});local row=GameInfo.UnitCommands[{}];if u and u:GetOwner()=={actor} and row then local params={{}};{p_stmt}local can=(UnitManager.CanStartCommand(u,row.Hash,params,true)==true);out["{idx}"]={{can_start=can}} end end"#,
                     lua_string(op)
                 ));
                 emitted.push(("unit_cmd", idx));
@@ -830,7 +911,7 @@ pub fn inspect_wave_actions(
             Spec::Production(idx, cid, act) => {
                 let p_code = production_params_lua(act)?.replace('\n', " ");
                 checks.push(format!(
-                    r#"do local c=CityManager.GetCity({actor},{cid});if c and c:GetOwner()=={actor} then local params={{}};{p_code}local can=CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false);out["{idx}"]={{can_start=can}} end end"#
+                    r#"do local c=CityManager.GetCity({actor},{cid});if c and c:GetOwner()=={actor} then local params={{}};{p_code}local can=(CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,true)==true);out["{idx}"]={{can_start=can}} end end"#
                 ));
                 emitted.push(("production", idx));
             }
@@ -854,7 +935,7 @@ pub fn inspect_wave_actions(
                     format!("local c=CityManager.GetCity({actor},{cid});if c and c:GetOwner()=={actor} then ")
                 };
                 checks.push(format!(
-                    r#"do {getter}local command=CityCommandTypes[{}];if command then local params={{}};{p_stmt}local can=CityManager.CanStartCommand(c,command,params,false);out["{idx}"]={{can_start=can}} end end end"#,
+                    r#"do {getter}local command=CityCommandTypes[{}];if command then local params={{}};{p_stmt}local can=(CityManager.CanStartCommand(c,command,params,true)==true);out["{idx}"]={{can_start=can}} end end end"#,
                     lua_string(op)
                 ));
                 emitted.push(("city_cmd", idx));
@@ -867,7 +948,7 @@ pub fn inspect_wave_actions(
                     .collect::<Vec<_>>()
                     .join(";");
                 checks.push(format!(
-                    r#"do {setup_stmts};local can=UI.CanStartPlayerOperation({actor},operation,params,false);out["{idx}"]={{can_start=can}} end"#
+                    r#"do {setup_stmts};local can=(UI.CanStartPlayerOperation({actor},operation,params,true)==true);out["{idx}"]={{can_start=can}} end"#
                 ));
                 emitted.push(("player_op", idx));
             }
@@ -894,6 +975,7 @@ pub fn inspect_wave_actions(
         return Ok(HashMap::new());
     };
     let mut out = HashMap::new();
+    let mut claimed_dest_plots: HashSet<i64> = HashSet::new();
     for (cat, idx) in emitted {
         let src = match cat {
             "move" | "unit_op" => "UnitManager.CanStartOperation",
@@ -907,6 +989,24 @@ pub fn inspect_wave_actions(
             if cat == "move" {
                 let plen = row.get("path_length").and_then(|v| v.as_i64()).unwrap_or(0);
                 if plen > 0 && can {
+                    let path_intersects_earlier_dest = row
+                        .get("path_plots")
+                        .and_then(|v| v.as_array())
+                        .map(|plots| {
+                            plots
+                                .iter()
+                                .filter_map(|p| p.as_i64())
+                                .any(|pidx| claimed_dest_plots.contains(&pidx))
+                        })
+                        .unwrap_or(false);
+                    if path_intersects_earlier_dest {
+                        // Earlier move's destination lies on this move's path: stop batched preflight
+                        // here so earlier moves flush first and this move is live-inspected afterward.
+                        break;
+                    }
+                    if let Some(dp) = row.get("dest_plot").and_then(|v| v.as_i64()) {
+                        claimed_dest_plots.insert(dp);
+                    }
                     out.insert(
                         idx,
                         json!({
@@ -987,7 +1087,7 @@ pub fn inspect_request(
             (
                 "UnitManager.CanStartOperation",
                 format!(
-                    "local u=assert(UnitManager.GetUnit({actor},{uid}))\nlocal row=assert(GameInfo.UnitOperations[{}])\nlocal params={{}}\n{p_stmt}local can=UnitManager.CanStartOperation(u,row.Hash,nil,params,false)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                    "local u=assert(UnitManager.GetUnit({actor},{uid}))\nlocal row=assert(GameInfo.UnitOperations[{}])\nlocal params={{}}\n{p_stmt}local can=(UnitManager.CanStartOperation(u,row.Hash,nil,params,true)==true)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
                     lua_string(op)
                 ),
             )
@@ -1012,7 +1112,7 @@ pub fn inspect_request(
             (
                 "UnitManager.CanStartCommand",
                 format!(
-                    "local u=assert(UnitManager.GetUnit({actor},{uid}))\nlocal row=assert(GameInfo.UnitCommands[{}])\nlocal params={{}}\n{p_stmt}local can=UnitManager.CanStartCommand(u,row.Hash,params,false)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                    "local u=assert(UnitManager.GetUnit({actor},{uid}))\nlocal row=assert(GameInfo.UnitCommands[{}])\nlocal params={{}}\n{p_stmt}local can=(UnitManager.CanStartCommand(u,row.Hash,params,true)==true)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
                     lua_string(op)
                 ),
             )
@@ -1022,7 +1122,7 @@ pub fn inspect_request(
             (
                 "CityManager.CanStartOperation",
                 format!(
-                    "local c=assert(CityManager.GetCity({actor},{cid}))\nlocal params={{}}\n{}\nlocal can=CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,false)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                    "local c=assert(CityManager.GetCity({actor},{cid}))\nlocal params={{}}\n{}\nlocal can=(CityManager.CanStartOperation(c,CityOperationTypes.BUILD,params,true)==true)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
                     production_params_lua(action)?
                 ),
             )
@@ -1052,7 +1152,7 @@ pub fn inspect_request(
             (
                 "CityManager.CanStartCommand",
                 format!(
-                    "local c=assert({getter})\nlocal command=assert(CityCommandTypes[{}])\nlocal params={{}}\n{p_stmt}local can=CityManager.CanStartCommand(c,command,params,false)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                    "local c=assert({getter})\nlocal command=assert(CityCommandTypes[{}])\nlocal params={{}}\n{p_stmt}local can=(CityManager.CanStartCommand(c,command,params,true)==true)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
                     lua_string(op)
                 ),
             )
@@ -1060,7 +1160,7 @@ pub fn inspect_request(
         "player_operation" => (
             "UI.CanStartPlayerOperation",
             format!(
-                "{}\nlocal can=UI.CanStartPlayerOperation({actor},operation,params,false);print(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                "{}\nlocal can=(UI.CanStartPlayerOperation({actor},operation,params,true)==true);print(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
                 player_setup_lua(action, actor)?
             ),
         ),
@@ -1192,6 +1292,170 @@ end"#
     Ok(json!({"output": output, "activations": activations, "snapshots": snapshots}))
 }
 
+/// Max independent requests sent to the engine in one Lua call (well under the native 64-grant cap).
+const FAST_CHUNK_MAX: usize = 24;
+
+struct FastItem {
+    index: usize,
+    action_id: String,
+    action: Value,
+    preflight: Value,
+}
+
+/// Single-entity UI requests whose legality never depends on a settle wait or a GP event listener.
+/// Anything else (founding, purchases, governments, policies, player ops, GP activation) keeps the
+/// one-request-per-call path.
+fn is_fast_batch_action(action: &Value) -> bool {
+    let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "unit_operation" => !ESPIONAGE_TARGET_OPS.contains(&op),
+        "unit_command" => op != "UNITCOMMAND_ACTIVATE_GREAT_PERSON",
+        "city_command" => matches!(op, "SET_FOCUS" | "RANGE_ATTACK"),
+        "production" => true,
+        _ => false,
+    }
+}
+
+/// Dispatch queued fast actions in one guarded GameCore call + one InGame call, using one-shot
+/// native grants (one per request). Each item re-checks legality live in-engine before requesting;
+/// if an earlier move in the same chunk changed map state (fog/ZOC/embarkation/chokepoint), only the
+/// affected item soft-skips without aborting the remaining valid items in the chunk, and native
+/// grant accounting still strictly verifies `grants_left == skipped_count`.
+fn flush_fast_chunk(
+    t: &mut dyn TunerExec,
+    hooks: &mut (dyn NativeHooksApi + 'static),
+    state_meta: &Value,
+    player: i32,
+    chunk: &mut Vec<FastItem>,
+    results: &mut Vec<Value>,
+) -> Result<bool, String> {
+    if chunk.is_empty() {
+        return Ok(false);
+    }
+    let items: Vec<FastItem> = std::mem::take(chunk);
+    if items.len() == 1 {
+        let it = &items[0];
+        let dis = dispatch_single_action(t, hooks, &it.action, &it.action_id, state_meta, false, 0, false)?;
+        results.push(json!({
+            "index": it.index,
+            "action_id": it.action_id,
+            "dispatched": true,
+            "preflight": it.preflight,
+            "output": dis["output"],
+            "activations": dis["activations"],
+        }));
+        return Ok(true);
+    }
+    let human = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
+    let gid = lua_string(req_str(state_meta.get("game_id"), "game_id")?);
+    let turn = req_i64(state_meta.get("turn"), "turn")?;
+    let chk_act = if state_meta
+        .get("has_external_control")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        "true"
+    } else {
+        "false"
+    };
+    let mut guards = format!("if CIVAI_GUARD_V~=1 then\n{GUARD_FN_LUA}end\n");
+    let mut body = String::new();
+    for (k, it) in items.iter().enumerate() {
+        guards.push_str(&format!(
+            "CIVAI_GUARD({gid},{turn},{player},{},{human},{chk_act})\n",
+            lua_string(&it.action_id)
+        ));
+        body.push_str(&format!("print(\"CIVAI_BATCH_ITEM|{k}\")\ndo\n"));
+        body.push_str(&ui_action_lua_soft(&it.action, player as i64, human)?);
+        body.push_str("\nend\n");
+    }
+    let chunk_t0 = std::time::Instant::now();
+    t.execute_gc(&guards)?;
+    let actions: Vec<Value> = items.iter().map(|it| it.action.clone()).collect();
+    hooks.authorize_batch(t, player, &actions)?;
+    let exec = (|| -> Result<(Vec<Vec<String>>, Vec<Option<String>>), String> {
+        let out = t.execute(&body, "InGame")?;
+        let mut per_item: Vec<Vec<String>> = vec![Vec::new(); items.len()];
+        let mut cur: Option<usize> = None;
+        for line in out {
+            if let Some(k) = line
+                .strip_prefix("CIVAI_BATCH_ITEM|")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+            {
+                cur = Some(k);
+                continue;
+            }
+            match cur {
+                Some(k) if k < per_item.len() => per_item[k].push(line),
+                _ => return Err(format!("Unattributed batch output line: {line:?}")),
+            }
+        }
+        let skipped: Vec<Option<String>> = per_item
+            .iter()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .find_map(|l| l.strip_prefix("CIVAI_BATCH_SKIP|").map(|r| r.trim().to_string()))
+            })
+            .collect();
+        let skipped_count = skipped.iter().filter(|s| s.is_some()).count() as u64;
+        let st = hooks.status()?;
+        let left = st.get("grants_left").and_then(|v| v.as_u64()).unwrap_or(0);
+        if left != skipped_count || !st.get("grant").map(|v| v.is_null()).unwrap_or(true) {
+            return Err(format!(
+                "Native batch grants were not all consumed ({left} left, expected {skipped_count} skipped)"
+            ));
+        }
+        Ok((per_item, skipped))
+    })();
+    let _ = hooks.clear_grant();
+    let (per_item, skipped) = exec?;
+    let skipped_count = skipped.iter().filter(|s| s.is_some()).count();
+    crate::diag::append_log(&format!(
+        "[perf] fast_chunk p{player} n={} skipped={} ms={}",
+        items.len(),
+        skipped_count,
+        chunk_t0.elapsed().as_millis()
+    ));
+    let mut chunk_dispatched = false;
+    for ((it, output), skip_reason) in items.iter().zip(per_item).zip(skipped) {
+        if let Some(reason) = skip_reason {
+            let src = it
+                .preflight
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("MidBatchGuard");
+            results.push(json!({
+                "index": it.index,
+                "action_id": it.action_id,
+                "dispatched": false,
+                "preflight": {
+                    "source": src,
+                    "can_start": false,
+                    "blocked": true,
+                    "code": format!("MID_BATCH_{reason}"),
+                    "reason": format!("Skipped mid-batch after earlier move changed legality ({reason})"),
+                    "mid_batch_skipped": true,
+                },
+                "output": output,
+                "activations": Value::Null,
+            }));
+        } else {
+            chunk_dispatched = true;
+            results.push(json!({
+                "index": it.index,
+                "action_id": it.action_id,
+                "dispatched": true,
+                "preflight": it.preflight,
+                "output": output,
+                "activations": Value::Null,
+            }));
+        }
+    }
+    Ok(chunk_dispatched)
+}
+
 pub fn dispatch_wave_batch(
     t: &mut dyn TunerExec,
     hooks: &mut (dyn NativeHooksApi + 'static),
@@ -1221,6 +1485,7 @@ pub fn dispatch_wave_batch(
     let mut results = Vec::new();
     let mut any_dispatched = false;
     let mut need_settle_sleep = false;
+    let mut chunk: Vec<FastItem> = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
         let action = item.get("action").unwrap_or(&Value::Null);
@@ -1228,6 +1493,15 @@ pub fn dispatch_wave_batch(
         let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
 
+        let needs_live_inspect = !is_batchable_wave_action(action)
+            || batched_preflights
+                .as_ref()
+                .map(|bp| !bp.contains_key(&idx))
+                .unwrap_or(true);
+        if needs_live_inspect && !chunk.is_empty() {
+            // Live preflight must see the effects of every earlier action in this wave.
+            any_dispatched |= flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
+        }
         let mut preflight = Value::Null;
         if is_batchable_wave_action(action) {
             if batched_preflights.is_none() {
@@ -1307,15 +1581,32 @@ pub fn dispatch_wave_batch(
             }
         }
 
+        let watch_gp = item
+            .get("watch_gp_works")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !invalidate_all && !watch_gp && is_fast_batch_action(action) {
+            chunk.push(FastItem {
+                index: idx,
+                action_id: action_id.to_string(),
+                action: action.clone(),
+                preflight,
+            });
+            if chunk.len() >= FAST_CHUNK_MAX {
+                any_dispatched |= flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
+            }
+            continue;
+        }
+        if !chunk.is_empty() {
+            let _ = flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
+        }
         let dis = dispatch_single_action(
             t,
             hooks,
             action,
             action_id,
             state_meta,
-            item.get("watch_gp_works")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            watch_gp,
             0,
             false,
         )?;
@@ -1339,6 +1630,11 @@ pub fn dispatch_wave_batch(
             "activations": dis["activations"],
         }));
     }
+
+    if !chunk.is_empty() {
+        any_dispatched |= flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
+    }
+    results.sort_by_key(|r| r.get("index").and_then(|v| v.as_u64()).unwrap_or(u64::MAX));
 
     let final_snapshot = if any_dispatched {
         if need_settle_sleep {
@@ -1481,13 +1777,18 @@ pub fn execute_diplo_or_congress(
             let target = req_i32(params.get("target"), "target")?;
             let human = req_i64(params.get("human"), "human")?;
             let op_name = req_str(params.get("operation"), "operation")?;
-            if !matches!(op_name, "ACCEPTED" | "REJECTED" | "CLOSED") {
+            if !matches!(op_name, "ACCEPTED" | "REJECTED" | "CLOSED" | "EQUALIZE_FAILED") {
                 return Err("Invalid deal response operation".to_string());
             }
             let is_quote = params
                 .get("is_quote")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let force_fallback = params
+                .get("force_fallback")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && matches!(op_name, "REJECTED" | "EQUALIZE_FAILED");
             let op_int = req_i64(params.get("operation_int"), "operation_int")? as u32;
             let ticket = req_str(params.get("ticket"), "ticket")?;
             let turn = req_i32(params.get("turn"), "turn")?;
@@ -1500,20 +1801,32 @@ pub fn execute_diplo_or_congress(
                 req_str(params.get("action_id"), "action_id")?,
             )?;
             if is_quote {
-                let code = format!(
-                    r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman());local d=assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));assert(d:IsValid());assert(CivAIEncode(CivAITradeItems(d))=={},"Quote terms changed");DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}))"#,
-                    lua_string(&canonical_items)
-                );
+                let code = if force_fallback {
+                    format!(
+                        r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman());assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}))"#
+                    )
+                } else {
+                    format!(
+                        r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman());local d=assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));assert(d:IsValid());assert(CivAIEncode(CivAITradeItems(d))=={},"Quote terms changed");DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}))"#,
+                        lua_string(&canonical_items)
+                    )
+                };
                 let mut out = t.execute(&code, "InGame")?;
                 out.extend(hooks.publish_deal_quote(t, actor, target, op_int, ticket, turn)?);
                 return Ok(json!({"output": out}));
             }
             hooks.authorize_deal_response(actor, target, op_int, ticket)?;
-            let code = format!(
-                r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman() and Game.GetLocalPlayer()=={human});local d=assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));assert(d:IsValid());assert(CivAIEncode(CivAITradeItems(d))=={},"Deal terms changed")
+            let code = if force_fallback {
+                format!(
+                    r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman() and Game.GetLocalPlayer()=={human});assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}));assert(DealManager.SendWorkingDeal(DealProposalAction.{op_name},{actor},{target})==1,"Deal reply was rejected");print("EXTERNAL_DEAL_RESPONSE_RETURNED")"#
+                )
+            } else {
+                format!(
+                    r#"{ser}{TRADE_ITEMS_LUA}assert(not Players[{actor}]:IsHuman() and Game.GetLocalPlayer()=={human});local d=assert(DealManager.GetWorkingDeal(DealDirection.INCOMING,{actor},{target}));assert(d:IsValid());assert(CivAIEncode(CivAITradeItems(d))=={},"Deal terms changed")
 DealManager.CopyIncomingToOutgoingWorkingDeal({actor},{target});assert(DealManager.AreWorkingDealsEqual({actor},{target}));assert(DealManager.SendWorkingDeal(DealProposalAction.{op_name},{actor},{target})==1,"Deal reply was rejected");print("EXTERNAL_DEAL_RESPONSE_RETURNED")"#,
-                lua_string(&canonical_items)
-            );
+                    lua_string(&canonical_items)
+                )
+            };
             let res = (|| {
                 let out = t.execute(&code, "InGame")?;
                 if !hooks.status()?.get("grant").map(|v| v.is_null()).unwrap_or(true) {
@@ -1592,6 +1905,11 @@ item:SetSubType(DealAgreementTypes.MAKE_PEACE);item:SetLocked(true);draft:Valida
                     } else if t_type == 2069453869 {
                         code.push_str(&format!(
                             "local item=assert(draft:AddItemOfType(DealItemTypes.GREATWORK,{t_from}));item:SetSubType({t_sub});item:SetValueType({t_vt})\n"
+                        ));
+                    } else if t_type == -1666338544 {
+                        // DealItemTypes.CAPTIVE (captured spy ransom/return)
+                        code.push_str(&format!(
+                            "local item=assert(draft:AddItemOfType(DealItemTypes.CAPTIVE,{t_from}));item:SetValueType({t_vt})\n"
                         ));
                     } else if t_type == -1950382900 {
                         // DealItemTypes.AGREEMENTS
@@ -1754,7 +2072,7 @@ local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCur
             hooks.authorize_congress(t, actor, turn, action)?;
             let res = t.execute(
                 &format!(
-                    "{lua}local canStart = UI.CanStartPlayerOperation(actorID,operation,params,false);print('CONGRESS_STANDARD_UI_CAN_START|'..tostring(canStart));UI.RequestPlayerOperation(actorID,operation,params);print('CONGRESS_REQUEST_RETURNED')"
+                    "{lua}local canStart = (UI.CanStartPlayerOperation(actorID,operation,params,true)==true);print('CONGRESS_STANDARD_UI_CAN_START|'..tostring(canStart));UI.RequestPlayerOperation(actorID,operation,params);print('CONGRESS_REQUEST_RETURNED')"
                 ),
                 "InGame",
             );
@@ -1821,7 +2139,7 @@ local picked = {{}}
 for _, c in ipairs(era:GetPlayerCommemorateChoices({human}) or {{}}) do
   if #picked >= allowed then break end
   local p = {{[PlayerOperations.PARAM_COMMEMORATION_TYPE]=c}}
-  if UI.CanStartPlayerOperation({human}, PlayerOperations.COMMEMORATE, p, false) then
+  if (UI.CanStartPlayerOperation({human}, PlayerOperations.COMMEMORATE, p, true)==true) then
     UI.RequestPlayerOperation({human}, PlayerOperations.COMMEMORATE, p)
     local info = GameInfo.CommemorationTypes[c]
     picked[#picked+1] = info and info.CommemorationType or tostring(c)
@@ -2043,6 +2361,7 @@ mod tests {
             fn check(&self) -> Result<(), String> { Ok(()) }
             fn status(&mut self) -> Result<Value, String> { Ok(json!({})) }
             fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(0) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
             fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
             fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
             fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
@@ -2207,5 +2526,211 @@ mod tests {
         for (_, lua) in &t.calls {
             assert!(!lua.contains(";;"), "Lua 5.1 syntax error (;;) in:\n{lua}");
         }
+    }
+
+    #[test]
+    fn fast_chunk_dispatches_wave_in_one_ingame_call_with_one_shot_grants() {
+        use std::collections::BTreeMap;
+        struct BatchTuner {
+            calls: Vec<(String, String)>,
+            st: BTreeMap<i32, String>,
+        }
+        impl TunerExec for BatchTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.st }
+            fn execute_with_timeout(&mut self, code: &str, ctx: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                self.calls.push((ctx.to_string(), code.to_string()));
+                // Echo the per-item markers like the engine would, each followed by its request receipt.
+                let mut out = Vec::new();
+                for line in code.lines() {
+                    if let Some(rest) = line.strip_prefix("print(\"CIVAI_BATCH_ITEM|") {
+                        out.push(format!("CIVAI_BATCH_ITEM|{}", rest.trim_end_matches("\")")));
+                        out.push("REQUEST_RETURNED".to_string());
+                    }
+                }
+                Ok(out)
+            }
+        }
+        struct BatchHooks { m: HashMap<u32, String>, batches: Vec<usize>, singles: usize, left: u64 }
+        impl NativeHooksApi for BatchHooks {
+            fn world_congress(&self) -> bool { false }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.m }
+            fn check(&self) -> Result<(), String> { Ok(()) }
+            fn status(&mut self) -> Result<Value, String> { Ok(json!({"grant": null, "grants_left": self.left})) }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { self.singles += 1; Ok(0) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, a: &[Value]) -> Result<(), String> { self.batches.push(a.len()); Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+            fn disarm_only(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn close(&mut self) {}
+        }
+        let meta = json!({"game_id": "CivAI_batch", "turn": 120, "player_id": 2, "human_player_id": 0});
+        let mv = |uid: i64| FastItem {
+            index: uid as usize,
+            action_id: format!("w1-{uid}"),
+            action: json!({"kind": "unit_operation", "unit_id": uid, "operation": "UNITOPERATION_MOVE_TO",
+                           "parameters": [{"key": "PARAM_X", "value": 3}, {"key": "PARAM_Y", "value": 4}]}),
+            preflight: json!({"blocked": false}),
+        };
+        let mut t = BatchTuner { calls: vec![], st: BTreeMap::new() };
+        let mut h = BatchHooks { m: HashMap::new(), batches: vec![], singles: 0, left: 0 };
+        let mut chunk = vec![mv(0), mv(1), mv(2)];
+        let mut results = Vec::new();
+        flush_fast_chunk(&mut t, &mut h, &meta, 2, &mut chunk, &mut results).unwrap();
+        assert!(chunk.is_empty());
+        assert_eq!(h.batches, vec![3]);
+        assert_eq!(h.singles, 0);
+        let ingame: Vec<_> = t.calls.iter().filter(|(c, _)| c == "InGame").collect();
+        assert_eq!(ingame.len(), 1, "one engine call for the whole chunk");
+        assert_eq!(ingame[0].1.matches("UnitManager.CanStartOperation").count(), 3, "each request keeps its legality assert");
+        let guard_calls: Vec<_> = t.calls.iter().filter(|(_, c)| c.contains("CIVAI_GUARD(")).collect();
+        assert_eq!(guard_calls.len(), 1);
+        assert_eq!(guard_calls[0].1.matches("CIVAI_GUARD(\"CivAI_batch\"").count(), 3);
+        assert_eq!(results.len(), 3);
+        for (k, r) in results.iter().enumerate() {
+            assert_eq!(r["index"], json!(k));
+            assert_eq!(r["output"], json!(["REQUEST_RETURNED"]));
+        }
+        // An unconsumed grant means a request silently did nothing: fail fast.
+        let mut h2 = BatchHooks { m: HashMap::new(), batches: vec![], singles: 0, left: 1 };
+        let mut chunk2 = vec![mv(5), mv(6)];
+        let err = flush_fast_chunk(&mut t, &mut h2, &meta, 2, &mut chunk2, &mut Vec::new()).unwrap_err();
+        assert!(err.contains("not all consumed"), "{err}");
+        assert!(is_fast_batch_action(&json!({"kind": "production", "city_id": 1})));
+        assert!(!is_fast_batch_action(&json!({"kind": "unit_command", "operation": "UNITCOMMAND_ACTIVATE_GREAT_PERSON"})));
+        assert!(!is_fast_batch_action(&json!({"kind": "set_policies"})));
+    }
+
+    #[test]
+    fn flush_fast_chunk_soft_skips_mid_batch_rule_rejection_without_aborting_later_items() {
+        use std::collections::BTreeMap;
+        struct SkipTuner {
+            st: BTreeMap<i32, String>,
+            calls: Vec<(String, String)>,
+        }
+        impl TunerExec for SkipTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.st }
+            fn execute_with_timeout(&mut self, code: &str, ctx: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                self.calls.push((ctx.to_string(), code.to_string()));
+                if ctx == "InGame" {
+                    return Ok(vec![
+                        "CIVAI_BATCH_ITEM|0".to_string(),
+                        "UNIT_REQUEST_RETURNED|UNITOPERATION_MOVE_TO|10".to_string(),
+                        "CIVAI_BATCH_ITEM|1".to_string(),
+                        "UNIT_REQUEST_RETURNED|UNITOPERATION_MOVE_TO|11".to_string(),
+                        "CIVAI_BATCH_ITEM|2".to_string(),
+                        "CIVAI_BATCH_SKIP|RULE_REJECTED".to_string(),
+                        "CIVAI_BATCH_ITEM|3".to_string(),
+                        "UNIT_REQUEST_RETURNED|UNITOPERATION_MOVE_TO|13".to_string(),
+                    ]);
+                }
+                Ok(vec![])
+            }
+        }
+        struct SkipHooks {
+            m: HashMap<u32, String>,
+            left: u64,
+            cleared: usize,
+        }
+        impl NativeHooksApi for SkipHooks {
+            fn world_congress(&self) -> bool { false }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.m }
+            fn check(&self) -> Result<(), String> { Ok(()) }
+            fn status(&mut self) -> Result<Value, String> { Ok(json!({"grant": null, "grants_left": self.left})) }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> { self.cleared += 1; Ok(()) }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+            fn disarm_only(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn close(&mut self) {}
+        }
+        let meta = json!({"game_id": "CivAI_maori", "turn": 19, "player_id": 5, "human_player_id": 0});
+        let mk = |idx: usize, uid: i64| FastItem {
+            index: idx,
+            action_id: format!("m-{idx}"),
+            action: json!({"kind": "unit_operation", "unit_id": uid, "operation": "UNITOPERATION_MOVE_TO",
+                           "parameters": [{"key": "PARAM_X", "value": idx as i64 + 1}, {"key": "PARAM_Y", "value": 8}]}),
+            preflight: json!({"source": "UnitManager.CanStartOperation", "blocked": false}),
+        };
+        let mut t = SkipTuner { st: BTreeMap::new(), calls: vec![] };
+        let mut h = SkipHooks { m: HashMap::new(), left: 1, cleared: 0 };
+        let mut chunk = vec![mk(0, 10), mk(1, 11), mk(2, 12), mk(3, 13)];
+        let mut results = Vec::new();
+        let any = flush_fast_chunk(&mut t, &mut h, &meta, 5, &mut chunk, &mut results).unwrap();
+        assert!(any);
+        assert_eq!(h.cleared, 1);
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["dispatched"], json!(true));
+        assert_eq!(results[1]["dispatched"], json!(true));
+        assert_eq!(results[2]["dispatched"], json!(false));
+        assert_eq!(results[2]["preflight"]["code"], json!("MID_BATCH_RULE_REJECTED"));
+        assert_eq!(results[2]["preflight"]["mid_batch_skipped"], json!(true));
+        assert_eq!(results[3]["dispatched"], json!(true));
+        let ig = t.calls.iter().find(|(c, _)| c == "InGame").unwrap();
+        assert!(ig.1.contains("CIVAI_BATCH_SKIP|RULE_REJECTED"));
+        assert!(!ig.1.contains("Unit request rejected by game rules"));
+
+        // Grant mismatch (e.g. 2 grants left when only 1 item skipped) must still fail closed.
+        let mut h_bad = SkipHooks { m: HashMap::new(), left: 2, cleared: 0 };
+        let mut chunk_bad = vec![mk(0, 10), mk(1, 11), mk(2, 12), mk(3, 13)];
+        let err = flush_fast_chunk(&mut t, &mut h_bad, &meta, 5, &mut chunk_bad, &mut Vec::new()).unwrap_err();
+        assert!(err.contains("not all consumed"), "{err}");
+    }
+
+    #[test]
+    fn inspect_wave_actions_splits_when_earlier_dest_blocks_later_intermediate_path() {
+        use std::collections::BTreeMap;
+        struct PathTuner {
+            st: BTreeMap<i32, String>,
+        }
+        impl TunerExec for PathTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.st }
+            fn execute_with_timeout(&mut self, _code: &str, _ctx: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                Ok(vec![
+                    r#"CIVAI_JSON|{"0":{"path_length":2,"can_start":true,"dest_plot":1025,"path_plots":[1024,1025]},"1":{"path_length":3,"can_start":true,"dest_plot":1026,"path_plots":[1020,1025,1026]},"2":{"path_length":2,"can_start":true,"dest_plot":2000,"path_plots":[1999,2000]}}"#.to_string()
+                ])
+            }
+        }
+        let mut t = PathTuner { st: BTreeMap::new() };
+        let meta = json!({"game_id": "CivAI_path", "turn": 19, "player_id": 5, "human_player_id": 0, "occupied_unit_xys": []});
+        let actions = vec![
+            json!({"kind": "unit_operation", "unit_id": 10, "operation": "UNITOPERATION_MOVE_TO",
+                   "parameters": [{"key": "PARAM_X", "value": 5}, {"key": "PARAM_Y", "value": 5}]}),
+            json!({"kind": "unit_operation", "unit_id": 11, "operation": "UNITOPERATION_MOVE_TO",
+                   "parameters": [{"key": "PARAM_X", "value": 6}, {"key": "PARAM_Y", "value": 5}]}),
+            json!({"kind": "unit_operation", "unit_id": 12, "operation": "UNITOPERATION_MOVE_TO",
+                   "parameters": [{"key": "PARAM_X", "value": 20}, {"key": "PARAM_Y", "value": 20}]}),
+        ];
+        let out = inspect_wave_actions(&mut t, &actions, &meta).unwrap();
+        assert!(out.contains_key(&0), "first move is batched");
+        assert!(!out.contains_key(&1), "second move whose intermediate path crosses first move's dest plot must split out");
+        assert!(!out.contains_key(&2), "later moves after split await live inspect");
     }
 }

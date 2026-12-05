@@ -129,6 +129,7 @@ pub fn run_native_desktop(
         .with_inner_size(LogicalSize::new(1180.0, 820.0))
         .with_min_inner_size(LogicalSize::new(860.0, 620.0))
         .with_resizable(true)
+        .with_maximized(true)
         .with_visible(true);
     if let Some(icon) = win_icon {
         wb = wb.with_window_icon(Some(icon));
@@ -240,8 +241,18 @@ pub fn run_native_desktop(
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Close button minimizes cleanly to the Windows System Tray so active Civ 6 takeover isn't killed accidentally
+                // While actively hosting an AI match, minimize to the Windows System Tray so the match
+                // isn't killed accidentally; when idle, exit cleanly right away so clicking X feels natural.
                 window.set_visible(false);
+                if !ctrl.is_session_active() {
+                    ctrl.stop_event.store(true, Ordering::SeqCst);
+                    tray_holder.take();
+                    webview_holder.take();
+                    if let Some(mut s) = httpd_holder.take() {
+                        s.shutdown();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::UserEvent(UserEvent::TrayClick) | Event::UserEvent(UserEvent::MenuOpenWindow) => {
                 window.set_visible(true);
@@ -255,6 +266,7 @@ pub fn run_native_desktop(
                 });
             }
             Event::UserEvent(UserEvent::MenuQuit) | Event::UserEvent(UserEvent::Shutdown) => {
+                window.set_visible(false);
                 ctrl.stop_session();
                 ctrl.stop_event.store(true, Ordering::SeqCst);
                 tray_holder.take();

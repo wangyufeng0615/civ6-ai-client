@@ -50,20 +50,24 @@ function CivAIGreatWorkSlots(p)
    if buildings:HasBuilding(row.Index) then
     for slot=0,buildings:GetNumGreatWorkSlots(row.Index)-1 do
      local index=buildings:GetGreatWorkInSlot(row.Index,slot)
-     local kind=assert(GameInfo.GreatWorkSlotTypes[buildings:GetGreatWorkSlotType(row.Index,slot)])
-     local data={owner=p:GetID(),city=c:GetID(),x=c:GetX(),y=c:GetY(),
-                 building=row.Index,building_type=row.BuildingType,slot=slot,
-                 slot_type=kind.GreatWorkSlotType,work=index}
-     if index>=0 then
-      local work=assert(GameInfo.GreatWorks[buildings:GetGreatWorkTypeFromIndex(index)])
-      data.work_definition=work.Index
-      data.work_type=work.GreatWorkType
-      data.work_object=work.GreatWorkObjectType
-      data.created_turn=buildings:GetTurnFromIndex(index)
-      data.creator=work.GreatPersonIndividualType
-      if work.EraType then data.era=work.EraType end
+     local kind=GameInfo.GreatWorkSlotTypes and GameInfo.GreatWorkSlotTypes[buildings:GetGreatWorkSlotType(row.Index,slot)] or nil
+     if kind then
+      local data={owner=p:GetID(),city=c:GetID(),x=c:GetX(),y=c:GetY(),
+                  building=row.Index,building_type=row.BuildingType,slot=slot,
+                  slot_type=kind.GreatWorkSlotType,work=index}
+      if index>=0 then
+       local work=GameInfo.GreatWorks and GameInfo.GreatWorks[buildings:GetGreatWorkTypeFromIndex(index)] or nil
+       if work then
+        data.work_definition=work.Index
+        data.work_type=work.GreatWorkType
+        data.work_object=work.GreatWorkObjectType
+        data.created_turn=buildings:GetTurnFromIndex(index)
+        data.creator=work.GreatPersonIndividualType
+        if work.EraType then data.era=work.EraType end
+       end
+      end
+      out[#out+1]=data
      end
-     out[#out+1]=data
     end
    end
   end
@@ -120,8 +124,9 @@ local function value(name,id)
 end
 for row in GameInfo.Resources() do
  if row.ResourceClassType~='RESOURCECLASS_ARTIFACT' then
-  local consumption=GameInfo.Resource_Consumption[row.ResourceType]
-  local known=not row.PrereqTech or techs:HasTech(assert(GameInfo.Technologies[row.PrereqTech]).Index)
+  local consumption=GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[row.ResourceType] or nil
+  local preTech=row.PrereqTech and GameInfo.Technologies and GameInfo.Technologies[row.PrereqTech] or nil
+  local known=not row.PrereqTech or (preTech~=nil and techs:HasTech(preTech.Index))
   local item={type=row.ResourceType,index=row.Index,hash=row.Hash,name=row.Name,class=row.ResourceClassType,accumulates=not not(consumption and consumption.Accumulate),revealed_by_tech=known,amount=value('GetResourceAmount',row.Index)}
   if CIVAI_RESOURCE_EXTENDED then
    item.exported=value('GetExportedResourceAmount',row.Index)
@@ -148,7 +153,7 @@ pub const TRADE_ITEMS_LUA: &str = r#"local function CivAITradeItemName(i,t,st,vt
  if t==DealItemTypes.AGREEMENTS then
   if st==DealAgreementTypes.OPEN_BORDERS then return "Open Borders" end
   if st==DealAgreementTypes.MAKE_PEACE then return "Peace Treaty" end
-  if st==DealAgreementTypes.ALLIANCE then local a=GameInfo.Alliances[vt];return (a and a.AllianceType) or (i.GetValueTypeNameID and i:GetValueTypeNameID()) or "Alliance" end
+  if st==DealAgreementTypes.ALLIANCE then local a=GameInfo.Alliances and GameInfo.Alliances[vt] or nil;return (a and a.AllianceType) or (i.GetValueTypeNameID and i:GetValueTypeNameID()) or "Alliance" end
   if st==DealAgreementTypes.JOINT_WAR or st==DealAgreementTypes.THIRD_PARTY_WAR then
    local cfg=PlayerConfigurations[vt];local nm=cfg and cfg:GetCivilizationTypeName() or ("p"..tostring(vt))
    return (st==DealAgreementTypes.JOINT_WAR and "Joint War: " or "Third-Party War: ")..nm.." (p"..tostring(vt)..")"
@@ -170,6 +175,10 @@ pub const TRADE_ITEMS_LUA: &str = r#"local function CivAITradeItemName(i,t,st,vt
   return (g and g.GreatWorkType) or (i.GetValueTypeNameID and i:GetValueTypeNameID()) or nil
  end
  if t==DealItemTypes.CITIES then return "City #"..tostring(vt) end
+ if DealItemTypes.CAPTIVE and t==DealItemTypes.CAPTIVE then
+  local nm=(i.GetValueTypeNameID and i:GetValueTypeNameID()) or ("Spy #"..tostring(vt))
+  return "Captured Spy: "..tostring(nm)
+ end
  return nil
 end
 local function CivAITradeItems(d)
@@ -329,7 +338,7 @@ for _, e in pairs(Game.GetEmergencyManager():GetEmergencyInfoTable(pid)) do
       participants[#participants+1]={player=id,score=e.ScoresTables[id],tier=e.MemberTiers and e.MemberTiers[id]}
     end
     table.sort(participants,function(a,b) return a.player<b.player end)
-    local info=GameInfo.Emergencies_XP2[e.EmergencyType]
+    local info=GameInfo.Emergencies_XP2 and GameInfo.Emergencies_XP2[e.EmergencyType] or nil
     competitions[#competitions+1]={type=info and info.EmergencyType or e.EmergencyType,title=Locale.Lookup(e.NameText),
       target=e.TargetID,turns_left=e.TurnsLeft,participating=participating,participants=participants,
       benefits=e.BuffsText,score_sources=e.ScoreSourcesTable,
@@ -474,7 +483,9 @@ pub fn game_context(t: &mut dyn TunerExec) -> Result<Value, String> {
         r#"{ser}
 local is_mp = GameConfiguration.IsAnyMultiplayer() and true or false
 assert(not is_mp, "Single player only")
-local s={{game_id=Game:GetProperty("CIVAI_TEST_ID"),turn=Game.GetCurrentGameTurn(),human=Game.GetLocalPlayer(),is_multiplayer=is_mp,players=CivAIArray()}}
+local okRs, rsVal = pcall(function() return GameConfiguration.GetValue("RULESET") end)
+local ruleset = (okRs and type(rsVal)=="string" and rsVal~="") and rsVal or nil
+local s={{game_id=Game:GetProperty("CIVAI_TEST_ID"),turn=Game.GetCurrentGameTurn(),human=Game.GetLocalPlayer(),is_multiplayer=is_mp,ruleset=ruleset,players=CivAIArray()}}
 for id=0,61 do local p=Players[id];if p and p:IsMajor() then
  local cfg=PlayerConfigurations[id]
  table.insert(s.players,{{id=id,human=p:IsHuman(),active=p:IsTurnActive(),alive=p:IsAlive(),score=p.GetScore and p:GetScore() or 0,civ=cfg and cfg:GetCivilizationTypeName() or nil,leader=cfg and cfg:GetLeaderTypeName() or nil}})
@@ -1019,7 +1030,7 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
         let spy_snap = format!("local CIVAI_ESPIONAGE=(function()\n{esp}\nend)()\n");
         t.execute(
             &format!(
-                "CIVAI_IG_PLAYER=function(CIVAI_PLAYER)\n{spy_snap}{}end\nCIVAI_IG_BUNDLE=function(pid) return {{extra=CIVAI_IG_BASE(pid),extended=CIVAI_IG_EXT(pid),player=CIVAI_IG_PLAYER(pid)}} end\nCIVAI_IG_BUNDLE_H={}\nprint(\"CIVAI_REG_ALL\")",
+                "CIVAI_IG_PLAYER=function(CIVAI_PLAYER)\n{spy_snap}{}end\nCIVAI_IG_BUNDLE=function(pid) local c=os and os.clock; local t0=c and c(); local a=CIVAI_IG_BASE(pid); local t1=c and c(); local b=CIVAI_IG_EXT(pid); local t2=c and c(); local d=CIVAI_IG_PLAYER(pid); local r={{extra=a,extended=b,player=d}}; if c then local t3=c(); r.perf={{base_ms=math.floor((t1-t0)*1000),ext_ms=math.floor((t2-t1)*1000),player_ms=math.floor((t3-t2)*1000)}} end return r end\nCIVAI_IG_BUNDLE_H={}\nprint(\"CIVAI_REG_ALL\")",
                 strip_json_print(ps, marker)?,
                 lua_string(&sig)
             ),
@@ -1034,6 +1045,17 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
     let extra = obj.remove("extra").unwrap_or(Value::Null);
     let extended = obj.remove("extended").unwrap_or(Value::Null);
     let player_extra = obj.remove("player").unwrap_or(Value::Null);
+    let mut extra = extra;
+    if let (Some(perf), Some(eo)) = (obj.remove("perf"), extra.as_object_mut()) {
+        // Section timings ride along with the base perf block; only ever logged, never sent to the brain.
+        let mut merged = eo.remove("perf").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        if let Some(po) = perf.as_object() {
+            for (k, v) in po {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        eo.insert("perf".into(), Value::Object(merged));
+    }
     Ok((extra, extended, player_extra))
 }
 
@@ -1184,7 +1206,8 @@ if p:IsTurnActive() then
       [PlayerOperations.PARAM_CITY_DEST]=d.city,[PlayerOperations.PARAM_BUILDING_SRC]=s.building,
       [PlayerOperations.PARAM_BUILDING_DEST]=d.building,[PlayerOperations.PARAM_GREAT_WORK_INDEX]=s.work,
       [PlayerOperations.PARAM_SLOT]=d.slot}}
-     if UI.CanStartPlayerOperation({actor},PlayerOperations.MOVE_GREAT_WORK,params,false) then
+     local okGw,canGw=pcall(UI.CanStartPlayerOperation,{actor},PlayerOperations.MOVE_GREAT_WORK,params,true)
+     if okGw and canGw==true then
       out[#out+1]={{source=s,destination=d}}
      end
     end
@@ -1242,14 +1265,42 @@ fn merge_items_by_id(state_obj: &mut Map<String, Value>, key: &str, additions: &
     }
 }
 
+/// Logs per-snapshot timing (GameCore part, InGame legality bundle, total incl. merge) to the client log
+/// so soak runs can see where between-wave time goes. Never touches the state sent to the brain.
+struct SnapTimer {
+    t0: std::time::Instant,
+    gc_ms: u128,
+    ig_ms: u128,
+    player: i32,
+    lua_perf: String,
+}
+
+impl Drop for SnapTimer {
+    fn drop(&mut self) {
+        crate::diag::append_log(&format!(
+            "[perf] snapshot p{} gc_ms={} ingame_ms={} total_ms={} lua={}",
+            self.player,
+            self.gc_ms,
+            self.ig_ms,
+            self.t0.elapsed().as_millis(),
+            self.lua_perf
+        ));
+    }
+}
+
 pub fn snapshot_observe(
     t: &mut dyn TunerExec,
     hooks: Option<&mut (dyn NativeHooksApi + 'static)>,
     player: i32,
     for_interrupt: bool,
 ) -> Result<Value, String> {
+    let snap_t0 = std::time::Instant::now();
     let mut state = run_gc_snapshot(t, player)?;
+    let gc_ms = snap_t0.elapsed().as_millis();
     let (extra, extended, mut player_extra) = run_ingame_bundle(t, player)?;
+    let ig_ms = snap_t0.elapsed().as_millis() - gc_ms;
+    let lua_perf = extra.get("perf").map(|v| v.to_string()).unwrap_or_default();
+    let _snap_timer = SnapTimer { t0: snap_t0, gc_ms, ig_ms, player, lua_perf };
 
     let st = state
         .as_object_mut()
@@ -1344,18 +1395,24 @@ pub fn snapshot_observe(
         extra.get("trade_routes").cloned().unwrap_or_else(|| json!([])),
     );
 
-    if let Some(cpo) = extra
-        .get("civic_progress_options")
-        .and_then(|v| v.as_object())
-    {
+    if let Some(cpo_val) = extra.get("civic_progress_options") {
+        let allowed_civics: HashSet<&str> = if let Some(arr) = cpo_val.as_array() {
+            arr.iter().filter_map(|v| v.as_str()).collect()
+        } else if let Some(obj) = cpo_val.as_object() {
+            obj.keys().map(String::as_str).collect()
+        } else {
+            HashSet::new()
+        };
         let cprog = extra.get("civic_progress").and_then(|v| v.as_object());
         if let Some(opts) = st.get_mut("civic_options").and_then(|v| v.as_array_mut()) {
-            opts.retain(|c| {
-                c.get("type")
-                    .and_then(|v| v.as_str())
-                    .map(|t| cpo.contains_key(t))
-                    .unwrap_or(false)
-            });
+            if !allowed_civics.is_empty() {
+                opts.retain(|c| {
+                    c.get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|t| allowed_civics.contains(t))
+                        .unwrap_or(false)
+                });
+            }
             if let Some(cp) = cprog {
                 for civic in opts.iter_mut() {
                     let tp = civic
@@ -1595,8 +1652,17 @@ for _,target in ipairs(rivals) do
  local session=DiplomacyManager.FindOpenSessionID(actor,target)
  if session then local s=DiplomacyManager.GetSessionInfo(session);if s then table.insert(out.sessions,{{id=session,from=s.FromPlayer,to=s.ToPlayer}}) end end
  for _,kind in ipairs(kinds) do
-  local legal=d:IsDiplomaticActionValid(kind.action,target,true)
-  table.insert(out.requests,{{target_player=target,type=kind.type,action_type=kind.action,cost=d:GetDiplomaticActionCost(kind.action),can_start=p:IsTurnActive() and legal and not session}})
+  local actRow=GameInfo.DiplomaticActions and GameInfo.DiplomaticActions[kind.action] or nil
+  if actRow then
+   local okL,legal=pcall(d.IsDiplomaticActionValid,d,kind.action,target,true)
+   local isLegal=(okL and legal==true)
+   local cost=0
+   if isLegal then
+    local okC,cVal=pcall(d.GetDiplomaticActionCost,d,kind.action)
+    if okC and type(cVal)=='number' then cost=cVal end
+   end
+   table.insert(out.requests,{{target_player=target,type=kind.type,action_type=kind.action,cost=cost,can_start=p:IsTurnActive() and isLegal and not session}})
+  end
  end
 end
 for _,target in ipairs(nativeRivals) do
@@ -1604,11 +1670,20 @@ for _,target in ipairs(nativeRivals) do
  if other and other:IsMajor() and other:IsAlive() and not other:IsHuman() then
   local session=DiplomacyManager.FindOpenSessionID(actor,target)
   for _,kind in ipairs(kinds) do
-   local legal=d:IsDiplomaticActionValid(kind.action,target,true)
-   local extraOk=(kind.type~="DIPLOMATIC_DELEGATION" or not d:HasDelegationAt(target)) and (kind.type~="RESIDENT_EMBASSY" or not d:HasEmbassyAt(target))
-   local can=p:IsTurnActive() and not session and extraOk and legal
-   local transport=kind.type=="DIPLOMATIC_DELEGATION" and "native_delegation" or "native_peer"
-   table.insert(out.requests,{{target_player=target,type=kind.type,action_type=kind.action,cost=d:GetDiplomaticActionCost(kind.action),can_start=can,transport=transport}})
+   local actRow=GameInfo.DiplomaticActions and GameInfo.DiplomaticActions[kind.action] or nil
+   if actRow then
+    local okL,legal=pcall(d.IsDiplomaticActionValid,d,kind.action,target,true)
+    local isLegal=(okL and legal==true)
+    local extraOk=(kind.type~="DIPLOMATIC_DELEGATION" or not d:HasDelegationAt(target)) and (kind.type~="RESIDENT_EMBASSY" or not d:HasEmbassyAt(target))
+    local can=p:IsTurnActive() and not session and extraOk and isLegal
+    local cost=0
+    if can then
+     local okC,cVal=pcall(d.GetDiplomaticActionCost,d,kind.action)
+     if okC and type(cVal)=='number' then cost=cVal end
+    end
+    local transport=kind.type=="DIPLOMATIC_DELEGATION" and "native_delegation" or "native_peer"
+    table.insert(out.requests,{{target_player=target,type=kind.type,action_type=kind.action,cost=cost,can_start=can,transport=transport}})
+   end
   end
  end
 end
@@ -1678,8 +1753,8 @@ print("CIVAI_JSON|"..CivAIEncode(out))"#,
                 .unwrap_or("");
             let extra = if !action_type.is_empty() {
                 format!(
-                    ",still_valid=d:IsDiplomaticActionValid({},{b},true)",
-                    lua_string(action_type)
+                    ",still_valid=(GameInfo.DiplomaticActions and GameInfo.DiplomaticActions[{a_str}] and d:IsDiplomaticActionValid({a_str},{b},true)==true) or false",
+                    a_str = lua_string(action_type)
                 )
             } else {
                 String::new()
@@ -1782,7 +1857,7 @@ print("CIVAI_JSON|"..CivAIEncode({{turn_active=actor:IsTurnActive(),peers=out}})
             };
             if !missing.is_empty() {
                 let code = format!(
-                    r#"{guard}assert(Game.GetCurrentGameTurn()=={turn},"Trade catalog turn changed"){ser}local out=CivAIArray();for _,id in ipairs({{{}}}) do local r=assert(GameInfo.Resources[id],"Unknown resource term");local c=GameInfo.Resource_Consumption[r.ResourceType];table.insert(out,{{index=r.Index,type=r.ResourceType,name=r.Name,class=r.ResourceClassType,accumulates=not not(c and c.Accumulate)}}) end;print("CIVAI_JSON|"..CivAIEncode(out))"#,
+                    r#"{guard}assert(Game.GetCurrentGameTurn()=={turn},"Trade catalog turn changed"){ser}local out=CivAIArray();for _,id in ipairs({{{}}}) do local r=GameInfo.Resources and GameInfo.Resources[id] or nil;if r then local c=GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[r.ResourceType] or nil;table.insert(out,{{index=r.Index,type=r.ResourceType,name=r.Name,class=r.ResourceClassType,accumulates=not not(c and c.Accumulate)}}) end end;print("CIVAI_JSON|"..CivAIEncode(out))"#,
                     join_i64(&missing)
                 );
                 let rows = read_blob(&t.execute(&code, "InGame")?)?;
@@ -1858,7 +1933,8 @@ for _,other in ipairs({{{people}}}) do
  local draft=DealManager.GetWorkingDeal(DealDirection.OUTGOING,actor,other)
  for _,payer in ipairs({{actor,other}}) do
   local recipient=payer==actor and other or actor
-  for _,kind in ipairs({{DealItemTypes.GOLD,DealItemTypes.RESOURCES,DealItemTypes.FAVOR,DealItemTypes.AGREEMENTS,DealItemTypes.CITIES,DealItemTypes.GREATWORK}}) do
+  for _,kind in ipairs({{DealItemTypes.GOLD,DealItemTypes.RESOURCES,DealItemTypes.FAVOR,DealItemTypes.AGREEMENTS,DealItemTypes.CITIES,DealItemTypes.GREATWORK,DealItemTypes.CAPTIVE}}) do
+   if kind~=nil then
    for _,entry in ipairs(DealManager.GetPossibleDealItems(payer,recipient,kind,draft) or {{}}) do
     local needsSlot=kind==DealItemTypes.GREATWORK and entry.IsValid==false and entry.ValidationResult==DealValidationResult.MISSING_DEPENDENCY
     local needsSub=kind==DealItemTypes.AGREEMENTS and (entry.SubType==DealAgreementTypes.ALLIANCE or entry.SubType==DealAgreementTypes.JOINT_WAR or entry.SubType==DealAgreementTypes.THIRD_PARTY_WAR or entry.SubType==DealAgreementTypes.RESEARCH_AGREEMENT) and (entry.IsValid~=false or entry.ValidationResult==DealValidationResult.MISSING_DEPENDENCY)
@@ -1867,7 +1943,7 @@ for _,other in ipairs({{{people}}}) do
      local holder,workObject,maxOverride=nil,nil,nil
      if kind==DealItemTypes.RESOURCES then
       local row=GameInfo.Resources[entry.ForType]
-      local use=row and GameInfo.Resource_Consumption[row.ResourceType]
+      local use=row and GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[row.ResourceType] or nil
       if row and row.ResourceClassType=='RESOURCECLASS_LUXURY' then duration=30
       elseif row and row.ResourceClassType=='RESOURCECLASS_STRATEGIC' and use and use.Accumulate then
        duration=0
@@ -1934,6 +2010,13 @@ for _,other in ipairs({{{people}}}) do
       local work=type(subtype)=='number' and GameInfo.GreatWorks[subtype]
       if not work or type(value)~='number' or value<0 or duration~=0 or entry.MaxAmount~=0 then duration=nil
       else name=work.GreatWorkType;workObject=work.GreatWorkObjectType end
+     elseif DealItemTypes.CAPTIVE and kind==DealItemTypes.CAPTIVE then
+      subtype=0;value=entry.ForType;minimum=0
+      if type(value)~='number' or value<0 or duration~=0 then duration=nil
+      else
+       local disp=entry.ForTypeDisplayName and Locale.Lookup(entry.ForTypeDisplayName) or entry.ForTypeName or ("Spy #"..tostring(value))
+       name="Captured Spy: "..tostring(disp)
+      end
      end
      local maximum=maxOverride~=nil and maxOverride or (type(entry.MaxAmount)=='number' and math.floor(entry.MaxAmount) or -1)
      if duration and duration>=0 and maximum>=(minimum or 1) then
@@ -1942,6 +2025,7 @@ for _,other in ipairs({{{people}}}) do
       if not needsSlot then slots[#slots+1]=slot end
      end
     end
+   end
    end
   end
  end
@@ -1962,8 +2046,10 @@ for _,other in ipairs({{{people}}}) do
   end
  end
  local canDemand=false
- local okDem,demRes=pcall(function()return Players[actor]:GetDiplomacy():IsDiplomaticActionValid("DIPLOACTION_DEMAND_TRIBUTE",other,true)end)
- if okDem and demRes==true then canDemand=true end
+ if GameInfo.DiplomaticActions and GameInfo.DiplomaticActions["DIPLOACTION_DEMAND_TRIBUTE"] then
+  local okDem,demRes=pcall(function()return Players[actor]:GetDiplomacy():IsDiplomaticActionValid("DIPLOACTION_DEMAND_TRIBUTE",other,true)end)
+  if okDem and demRes==true then canDemand=true end
+ end
  out[#out+1]={{target=other,slots=slots,work_exchanges=CivAIGreatWorkExchanges(works,actor,other),can_demand=canDemand}}
 end
 print("CIVAI_JSON|"..CivAIEncode(out))
@@ -2409,7 +2495,7 @@ end end"#
             ig_parts.push("out.ig_units={}".into());
             for uid in &unit_ids {
                 ig_parts.push(format!(
-                    r#"do local u=UnitManager.GetUnit({player},{uid}); if u then local act=u:GetActivityType(); local an=nil; for r in GameInfo.ActivityTypes or {{}} do end; out.ig_units["{uid}"]={{x=u:GetX(),y=u:GetY(),moves=u:GetMovesRemaining(),damage=u:GetDamage(),ready_to_move=UnitManager.CanStartOperation(u,UnitOperationTypes.MOVE_TO,nil,false) or false}} end end"#
+                    r#"do local u=UnitManager.GetUnit({player},{uid}); if u then local act=u:GetActivityType(); local an=nil; for r in GameInfo.ActivityTypes or {{}} do end; local okMv,canMv=pcall(UnitManager.CanStartOperation,u,UnitOperationTypes.MOVE_TO,nil,{{}},true); out.ig_units["{uid}"]={{x=u:GetX(),y=u:GetY(),moves=u:GetMovesRemaining(),damage=u:GetDamage(),ready_to_move=(okMv and canMv==true) or false}} end end"#
                 ));
             }
         }

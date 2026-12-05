@@ -2,6 +2,7 @@
 local pid=CIVAI_PLAYER
 local p=assert(Players[pid])
 local arr=CivAIArray
+local function L(s) return type(s)=='string' and s~='' and Locale.Lookup(s) or '' end
 local out={politics={slots=arr(),policies=arr(),governments=arr()},cities=arr(),units=arr(),city_commands=arr(),city_command_parameters=arr(),warnings=arr()}
 local function read(name,fn)
  local ok,result=pcall(fn)
@@ -28,12 +29,12 @@ out.politics.can_change_policies=policiesAvailable and cost==0 and
 out.politics.can_unlock_policies=policiesAvailable and type(cost)=='number' and cost>0 and balance>=cost
 for row in GameInfo.Governments() do
  if culture:IsGovernmentUnlocked(row.Index) then
-  out.politics.governments[#out.politics.governments+1]={type=row.GovernmentType,name=Locale.Lookup(row.Name),description=Locale.Lookup(row.InherentBonusDesc),can_change=culture:CanChangeGovernment(row.Hash),anarchy_turns=read('politics.anarchy_turns',function()return culture:GetAnarchyTurns(row.Index)end)}
+  out.politics.governments[#out.politics.governments+1]={type=row.GovernmentType,name=L(row.Name),description=L(row.InherentBonusDesc),can_change=culture:CanChangeGovernment(row.Hash),anarchy_turns=read('politics.anarchy_turns',function()return culture:GetAnarchyTurns(row.Index)end)}
  end
 end
 for row in GameInfo.Policies() do
  if culture:IsPolicyUnlocked(row.Index) and not culture:IsPolicyObsolete(row.Index) then
-  out.politics.policies[#out.politics.policies+1]={type=row.PolicyType,name=Locale.Lookup(row.Name),description=Locale.Lookup(row.Description),slot_type=row.GovernmentSlotType,active=culture:IsPolicyActive(row.Index)}
+  out.politics.policies[#out.politics.policies+1]={type=row.PolicyType,name=L(row.Name),description=L(row.Description),slot_type=row.GovernmentSlotType,active=culture:IsPolicyActive(row.Index)}
  end
 end
 for slot=0,culture:GetNumPolicySlots()-1 do
@@ -73,7 +74,7 @@ for _,c in p:GetCities():Members() do
    for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
     local currency=GameInfo.Yields[yield].Index
     local params={};params[CityCommandTypes[category.param]]=row.Hash;params[CityCommandTypes.PARAM_YIELD_TYPE]=currency
-    local ok,can=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,false)
+    local ok,can=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
     if ok and can then
      local cost=read('purchase.cost',function()
       if category.kind=='UNIT' then
@@ -88,7 +89,7 @@ for _,c in p:GetCities():Members() do
       local fval=MilitaryFormationTypes[fname]
       if fval~=nil then
        local fp={};fp[CityCommandTypes.PARAM_UNIT_TYPE]=row.Hash;fp[CityCommandTypes.PARAM_YIELD_TYPE]=currency;fp[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]=fval
-       local okF,canF=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,fp,false)
+       local okF,canF=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,fp,true)
        if okF and canF then
         local cost=read('purchase.formation_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash,fval)end)
         item.purchases[#item.purchases+1]={item_type='UNIT',item=row.UnitType,yield_type=yield,cost=cost,formation=fname}
@@ -114,7 +115,7 @@ for _,c in p:GetCities():Members() do
        local pl=Map.GetPlotByIndex(idx)
        if pl and pl:GetOwner()==pid then
         params[CityCommandTypes.PARAM_X]=pl:GetX();params[CityCommandTypes.PARAM_Y]=pl:GetY()
-        local okP,canP=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,false)
+        local okP,canP=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
         if okP and canP then
          local site={x=pl:GetX(),y=pl:GetY()}
          if pl.GetAdjacencyYield then
@@ -153,7 +154,7 @@ for _,c in p:GetCities():Members() do
    local sources=arr()
    for _,entry in ipairs(identity:GetIdentitySourcesDetailedBreakdown() or {}) do
     local label,value=next(entry)
-    if type(value)=='number' and value~=0 then sources[#sources+1]={source=Locale.Lookup(tostring(label)),per_turn=value} end
+    if type(value)=='number' and value~=0 then sources[#sources+1]={source=L(tostring(label)),per_turn=value} end
    end
    return sources
   end)
@@ -230,7 +231,7 @@ for _,u in p:GetUnits():Members() do
    if ok and can and res and res[UnitCommandResults.PROMOTIONS] then
     for _,ePromo in ipairs(res[UnitCommandResults.PROMOTIONS]) do
      local row=GameInfo.UnitPromotions[ePromo]
-     if row then item.promotion_options[#item.promotion_options+1]={type=row.UnitPromotionType,name=Locale.Lookup(row.Name),description=Locale.Lookup(row.Description)} end
+     if row then item.promotion_options[#item.promotion_options+1]={type=row.UnitPromotionType,name=L(row.Name),description=L(row.Description)} end
     end
    end
   end
@@ -260,12 +261,12 @@ read('captured_city_choice',function()
    local flag=CityDestroyDirectives and CityDestroyDirectives[name]
    if flag~=nil then
     local cp={[CityCommandTypes.PARAM_FLAGS]=flag}
-    local okC,canC=pcall(CityManager.CanStartCommand,cap,CityCommandTypes.DESTROY,cp,false)
+    local okC,canC=pcall(CityManager.CanStartCommand,cap,CityCommandTypes.DESTROY,cp,true)
     if okC and canC==true then dirs[#dirs+1]=name end
    end
   end
   if #dirs>0 then
-   out.captured_city_choice={city_id=cap:GetID(),name=Locale.Lookup(cap:GetName()),population=cap:GetPopulation(),
+   out.captured_city_choice={city_id=cap:GetID(),name=L(cap:GetName()),population=cap:GetPopulation(),
     original_owner=cap:GetOriginalOwner(),owner_before_occupation=cap:GetOwnerBeforeOccupation(),
     can_raze=cap:CanRaze(),directives=dirs}
   end
@@ -281,12 +282,12 @@ read('rebellious_city_choice',function()
     local flag=CityDestroyDirectives and CityDestroyDirectives[name]
     if flag~=nil then
      local cp={[CityCommandTypes.PARAM_FLAGS]=flag}
-     local okC,canC=pcall(CityManager.CanStartCommand,reb,CityCommandTypes.DESTROY,cp,false)
+     local okC,canC=pcall(CityManager.CanStartCommand,reb,CityCommandTypes.DESTROY,cp,true)
      if okC and canC==true then dirs[#dirs+1]=name end
     end
    end
    if #dirs>0 then
-    out.rebellious_city_choice={city_id=reb:GetID(),name=Locale.Lookup(reb:GetName()),population=reb:GetPopulation(),directives=dirs}
+    out.rebellious_city_choice={city_id=reb:GetID(),name=L(reb:GetName()),population=reb:GetPopulation(),directives=dirs}
    end
   end
  end

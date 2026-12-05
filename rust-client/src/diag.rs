@@ -11,8 +11,9 @@ use crate::settings::settings_dir;
 use crate::{APP_NAME_ZH, VERSION};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use serde_json::{json, Value};
 
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_LOG_BYTES: usize = 256 * 1024;
@@ -170,6 +171,22 @@ pub fn show_error_box(title: &str, msg: &str) {
 #[cfg(not(windows))]
 pub fn show_error_box(_title: &str, _msg: &str) {}
 
+/// Non-blocking informational message box (runs on its own thread so startup continues).
+#[cfg(windows)]
+pub fn show_info_box(title: &str, msg: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND};
+    let w = |s: &str| OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (t, m) = (w(title), w(msg));
+    let _ = std::thread::Builder::new().name("info-box".into()).spawn(move || unsafe {
+        MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
+    });
+}
+
+#[cfg(not(windows))]
+pub fn show_info_box(_title: &str, _msg: &str) {}
+
 /// A startup failure the player must see: log it and show a native message box (the app is windowless otherwise).
 pub fn report_fatal(raw: &str) {
     append_log(&format!("[fatal] {raw}"));
@@ -196,15 +213,15 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "unknown panic".to_string());
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         append_log(&format!("[panic] thread={thread} at {loc}: {payload}"));
-        if thread == "main" {
-            show_error_box(
-                &format!("{APP_NAME_ZH} 意外退出"),
-                &format!(
-                    "客户端遇到内部错误，需要重新打开。\n\n如需求助，请把下面这个日志文件发到内测群：\n{}",
-                    log_path().display()
-                ),
-            );
-        }
+        // Release builds use panic = "abort": a panic on ANY thread ends the process, so always
+        // tell the player instead of vanishing silently.
+        show_error_box(
+            &format!("{APP_NAME_ZH} 意外退出"),
+            &format!(
+                "客户端遇到内部错误，需要重新打开。\n\n如需求助，请把下面这个日志文件发到内测群：\n{}",
+                log_path().display()
+            ),
+        );
     }));
 }
 
@@ -332,6 +349,135 @@ pub fn build_report(extra: &[String]) -> String {
     let tail = tail_log(80);
     lines.push(if tail.is_empty() { "（暂无日志）".to_string() } else { tail });
     lines.join("\n")
+}
+
+fn read_tail_capped(path: &Path, max_lines: usize, max_bytes: usize) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let slice = if bytes.len() > max_bytes {
+        &bytes[bytes.len() - max_bytes..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].join("\n"))
+}
+
+fn read_head_and_tail_capped(path: &Path, head_lines: usize, tail_lines: usize, max_bytes: usize) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let combined = if lines.len() <= head_lines + tail_lines {
+        lines.join("\n")
+    } else {
+        let mut parts = Vec::with_capacity(head_lines + tail_lines + 1);
+        parts.extend_from_slice(&lines[..head_lines]);
+        parts.push("... (trimmed) ...");
+        parts.extend_from_slice(&lines[lines.len() - tail_lines..]);
+        parts.join("\n")
+    };
+    if combined.len() <= max_bytes {
+        Some(combined)
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !combined.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(combined[..end].to_string())
+    }
+}
+
+fn civ6_user_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let trimmed = la.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("Firaxis Games").join("Sid Meier's Civilization VI"));
+        }
+    }
+    if let Ok(up) = std::env::var("USERPROFILE") {
+        let trimmed = up.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed).join("Documents").join("My Games").join("Sid Meier's Civilization VI"));
+        }
+    }
+    dirs
+}
+
+fn find_latest_dump_header(base_dirs: &[PathBuf]) -> Option<(String, u64, Value)> {
+    let mut best: Option<(SystemTime, PathBuf, String)> = None;
+    for root in base_dirs {
+        let dumps = root.join("dumps");
+        let Ok(entries) = fs::read_dir(&dumps) else { continue };
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            if !folder.is_dir() {
+                continue;
+            }
+            let header = folder.join("header.json");
+            let Ok(meta) = fs::metadata(&header) else { continue };
+            if meta.len() == 0 || meta.len() > 200_000 {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if best.as_ref().map(|(t, _, _)| mtime > *t).unwrap_or(true) {
+                best = Some((mtime, header, fname));
+            }
+        }
+    }
+    let (mtime, header_path, folder_name) = best?;
+    let raw = fs::read_to_string(&header_path).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "raw": raw }));
+    let epoch = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Some((folder_name, epoch, parsed))
+}
+
+/// Package a bounded, privacy-safe crash diagnostic bundle for one-click upload to h2o:
+/// - Client diagnostics + recent client.log tail (never includes invite code or API keys)
+/// - Latest Civ 6 `dumps/<latest>/header.json` (~29 KB crash callstack)
+/// - Bounded tails of `Lua.log`, `Database.log`, and `Renderer.log`
+pub fn collect_crash_bundle(diagnostics_text: &str, fatal_error: &str) -> Value {
+    collect_crash_bundle_from_dirs(diagnostics_text, fatal_error, &civ6_user_data_dirs())
+}
+
+pub fn collect_crash_bundle_from_dirs(diagnostics_text: &str, fatal_error: &str, base_dirs: &[PathBuf]) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("client_version".into(), json!(VERSION));
+    obj.insert("collected_at_utc".into(), json!(utc_stamp()));
+    obj.insert("fatal_error".into(), json!(fatal_error.chars().take(1200).collect::<String>()));
+    obj.insert("diagnostics".into(), json!(diagnostics_text.chars().take(32_000).collect::<String>()));
+
+    if let Some((folder, mtime_epoch, header_val)) = find_latest_dump_header(base_dirs) {
+        obj.insert("dump_folder".into(), json!(folder));
+        obj.insert("dump_mtime_epoch".into(), json!(mtime_epoch));
+        obj.insert("header_json".into(), header_val);
+    }
+
+    for root in base_dirs {
+        let logs = root.join("Logs");
+        if !logs.is_dir() {
+            continue;
+        }
+        if !obj.contains_key("lua_log") {
+            if let Some(t) = read_tail_capped(&logs.join("Lua.log"), 180, 48 * 1024) {
+                obj.insert("lua_log".into(), json!(t));
+            }
+        }
+        if !obj.contains_key("database_log") {
+            if let Some(t) = read_tail_capped(&logs.join("Database.log"), 60, 16 * 1024) {
+                obj.insert("database_log".into(), json!(t));
+            }
+        }
+        if !obj.contains_key("renderer_log") {
+            if let Some(t) = read_head_and_tail_capped(&logs.join("Renderer.log"), 45, 25, 16 * 1024) {
+                obj.insert("renderer_log".into(), json!(t));
+            }
+        }
+    }
+
+    Value::Object(obj)
 }
 
 #[cfg(test)]

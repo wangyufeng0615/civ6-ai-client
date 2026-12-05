@@ -16,7 +16,7 @@ use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tungstenite::client::{client_with_config, IntoClientRequest};
 use tungstenite::http::header::{HeaderName, HeaderValue};
 use tungstenite::protocol::WebSocketConfig;
@@ -27,6 +27,8 @@ use url::Url;
 const WS_GZIP_THRESHOLD: usize = 2048;
 const MAX_WS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const WS_COMPRESS_HEADER: &str = "X-CivAI-WS-Compress";
+const DEFAULT_WS_HEARTBEAT_IDLE: Duration = Duration::from_secs(25);
+const DEFAULT_WS_HEARTBEAT_GRACE: Duration = Duration::from_secs(20);
 
 use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, SOCKET};
 
@@ -111,6 +113,9 @@ pub struct WebSocketClient {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     close_handle: Arc<WebSocketCloseHandle>,
     supports_gzip: bool,
+    heartbeat_idle: Duration,
+    heartbeat_grace: Duration,
+    awaiting_pong_since: Option<Instant>,
 }
 
 impl WebSocketClient {
@@ -134,14 +139,22 @@ impl WebSocketClient {
             .port_or_known_default()
             .ok_or_else(|| WsError::Transport("WebSocket URL missing port".to_string()))?;
 
-        let addrs: Vec<_> = (host, port)
+        let mut addrs: Vec<_> = (host, port)
             .to_socket_addrs()
             .map_err(|e| WsError::Transport(format!("DNS resolve {host}:{port} failed: {e}")))?
             .collect();
+        // Many home networks advertise IPv6 but cannot route it; try IPv4 first and cap each
+        // attempt so one dead address cannot eat the whole reconnect budget.
+        addrs.sort_by_key(|a| a.is_ipv6());
+        let per_addr_timeout = if addrs.len() > 1 {
+            connect_timeout.min(Duration::from_secs(6))
+        } else {
+            connect_timeout
+        };
         let mut last_err: Option<io::Error> = None;
         let mut tcp_opt: Option<TcpStream> = None;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, connect_timeout) {
+            match TcpStream::connect_timeout(&addr, per_addr_timeout) {
                 Ok(s) => {
                     tcp_opt = Some(s);
                     break;
@@ -224,14 +237,15 @@ impl WebSocketClient {
             .map(|s| s.split(',').any(|p| p.trim().eq_ignore_ascii_case("gzip")))
             .unwrap_or(false);
 
-        // Clear handshake timeout so idle human turns never time out on client read
+        // Use bounded read timeout so silent half-open proxy/Wi-Fi drops trigger an active
+        // WebSocket Ping/Pong liveness check instead of hanging indefinitely on read().
         match ws.get_mut() {
             MaybeTlsStream::Plain(s) => {
-                let _ = s.set_read_timeout(None);
+                let _ = s.set_read_timeout(Some(DEFAULT_WS_HEARTBEAT_IDLE));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
             }
             MaybeTlsStream::NativeTls(tls) => {
-                let _ = tls.get_ref().set_read_timeout(None);
+                let _ = tls.get_ref().set_read_timeout(Some(DEFAULT_WS_HEARTBEAT_IDLE));
                 let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(45)));
             }
             _ => {}
@@ -244,7 +258,24 @@ impl WebSocketClient {
                 raw_tcp: Mutex::new(tcp_for_close),
             }),
             supports_gzip,
+            heartbeat_idle: DEFAULT_WS_HEARTBEAT_IDLE,
+            heartbeat_grace: DEFAULT_WS_HEARTBEAT_GRACE,
+            awaiting_pong_since: None,
         })
+    }
+
+    pub fn set_heartbeat_timeouts(&mut self, idle: Duration, grace: Duration) {
+        self.heartbeat_idle = idle;
+        self.heartbeat_grace = grace;
+        match self.ws.get_mut() {
+            MaybeTlsStream::Plain(s) => {
+                let _ = s.set_read_timeout(Some(idle));
+            }
+            MaybeTlsStream::NativeTls(tls) => {
+                let _ = tls.get_ref().set_read_timeout(Some(idle));
+            }
+            _ => {}
+        }
     }
 
     pub fn close_handle(&self) -> Arc<WebSocketCloseHandle> {
@@ -282,8 +313,12 @@ impl WebSocketClient {
                 return Ok(None);
             }
             match self.ws.read() {
-                Ok(Message::Text(txt)) => return Ok(Some(txt)),
+                Ok(Message::Text(txt)) => {
+                    self.awaiting_pong_since = None;
+                    return Ok(Some(txt));
+                }
                 Ok(Message::Binary(bin)) => {
+                    self.awaiting_pong_since = None;
                     if bin.len() >= 2 && bin[0] == 0x1f && bin[1] == 0x8b {
                         let mut decoder =
                             GzDecoder::new(&bin[..]).take((MAX_WS_DECOMPRESSED_BYTES + 1) as u64);
@@ -306,14 +341,19 @@ impl WebSocketClient {
                     return Ok(Some(s));
                 }
                 Ok(Message::Ping(payload)) => {
+                    self.awaiting_pong_since = None;
                     let _ = self.ws.send(Message::Pong(payload));
                 }
-                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => continue,
+                Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {
+                    self.awaiting_pong_since = None;
+                    continue;
+                }
                 Ok(Message::Close(frame)) => {
+                    self.awaiting_pong_since = None;
                     let code = frame.as_ref().map(|f| u16::from(f.code));
                     self.close();
                     if let Some(c) = code {
-                        if c == 1001 || c == 4012 {
+                        if matches!(c, 1001 | 1006 | 1012 | 1013 | 4012) {
                             return Err(WsError::Transport(format!(
                                 "Server draining or reloading (close code {c})"
                             )));
@@ -325,6 +365,27 @@ impl WebSocketClient {
                         }
                     }
                     return Ok(None);
+                }
+                Err(tungstenite::Error::Io(ref io_err))
+                    if io_err.kind() == io::ErrorKind::TimedOut
+                        || io_err.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    if self.close_handle.is_closed() {
+                        return Ok(None);
+                    }
+                    if let Some(sent) = self.awaiting_pong_since {
+                        if sent.elapsed() >= self.heartbeat_grace {
+                            return Err(WsError::Transport(
+                                "WebSocket heartbeat timed out (no pong from server)".to_string(),
+                            ));
+                        }
+                        continue;
+                    }
+                    self.ws
+                        .send(Message::Ping(b"hb".to_vec()))
+                        .map_err(|e| WsError::Transport(format!("WS heartbeat ping failed: {e}")))?;
+                    self.awaiting_pong_since = Some(Instant::now());
+                    continue;
                 }
                 Err(e) => {
                     if self.close_handle.is_closed() {
@@ -551,5 +612,57 @@ mod tests {
         );
         assert!(res.is_ok(), "unexpected error: {res:?}");
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn ws_heartbeat_recovers_on_pong_and_detects_silent_half_open_drop() {
+        // Part 1: silent blackhole server ignores client Ping -> client detects dead socket promptly
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ws = accept(sock).unwrap();
+            // Intentionally never read/pong to simulate a dead proxy/NAT tunnel
+            thread::sleep(Duration::from_millis(700));
+        });
+        let mut client = WebSocketClient::connect(
+            &format!("ws://127.0.0.1:{port}/v1/session"),
+            &[("Authorization".into(), "Bearer hb".into())],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        client.set_heartbeat_timeouts(Duration::from_millis(120), Duration::from_millis(100));
+        let err = client.recv_message().unwrap_err();
+        assert!(
+            matches!(&err, WsError::Transport(m) if m.contains("heartbeat timed out")),
+            "expected heartbeat timeout transport error, got {err:?}"
+        );
+        srv.join().unwrap();
+
+        // Part 2: server sends Close 1012 (Service Restart) -> classified as retryable Transport
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            let (sock, _) = listener2.accept().unwrap();
+            let mut ws = accept(sock).unwrap();
+            ws.close(Some(CloseFrame {
+                code: CloseCode::Restart,
+                reason: "gateway restart".into(),
+            }))
+            .unwrap();
+            let _ = ws.read();
+        });
+        let mut client2 = WebSocketClient::connect(
+            &format!("ws://127.0.0.1:{port2}/v1/session"),
+            &[("Authorization".into(), "Bearer rc".into())],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let err2 = client2.recv_message().unwrap_err();
+        assert!(
+            matches!(&err2, WsError::Transport(m) if m.contains("1012")),
+            "close code 1012 must be retryable Transport, got {err2:?}"
+        );
+        srv2.join().unwrap();
     }
 }

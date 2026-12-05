@@ -2,6 +2,7 @@
 local pid=CIVAI_PLAYER
 local p=assert(Players[pid])
 local arr=CivAIArray
+local function lookup(text) if type(text)=='string' and text~='' then return Locale.Lookup(text) end return '' end
 local out={player_operations=arr(),player_operation_parameters=arr(),player_operation_constants={},religion={belief_options=arr()},governors={types=arr()},city_states=arr(),warnings=arr()}
 out.great_people={available=arr(),recruited=arr()}
 if CIVAI_ESPIONAGE then
@@ -51,7 +52,7 @@ read('religion',function()
  if out.religion.can_create_pantheon then
   for row in GameInfo.Beliefs() do
    if row.BeliefClassType=='BELIEF_CLASS_PANTHEON' and not world:IsInSomePantheon(row.Index) and not world:IsInSomeReligion(row.Index) then
-    out.religion.belief_options[#out.religion.belief_options+1]={type=row.BeliefType,name=Locale.Lookup(row.Name),description=Locale.Lookup(row.Description)}
+    out.religion.belief_options[#out.religion.belief_options+1]={type=row.BeliefType,name=lookup(row.Name),description=lookup(row.Description)}
    end
   end
  end
@@ -60,8 +61,9 @@ read('religion',function()
    if not row.Pantheon and not row.RequiresCustomName and not world:HasBeenFounded(row.Index) then
     local params={[PlayerOperations.PARAM_RELIGION_TYPE]=row.Hash,
                   [PlayerOperations.PARAM_INSERT_MODE]=PlayerOperations.VALUE_EXCLUSIVE}
-    if UI.CanStartPlayerOperation(pid,PlayerOperations.FOUND_RELIGION,params,false) then
-     out.religion.creation_options[#out.religion.creation_options+1]={type=row.ReligionType,name=Locale.Lookup(row.Name)}
+    local okFr,canFr=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.FOUND_RELIGION,params,true)
+    if okFr and canFr==true then
+     out.religion.creation_options[#out.religion.creation_options+1]={type=row.ReligionType,name=lookup(row.Name)}
     end
    end
   end
@@ -90,9 +92,10 @@ read('religion',function()
        and not world:IsTooManyForReligion(row.Index,religion.Index) then
      local params={[PlayerOperations.PARAM_BELIEF_TYPE]=row.Hash,
                    [PlayerOperations.PARAM_INSERT_MODE]=PlayerOperations.VALUE_EXCLUSIVE}
-     if UI.CanStartPlayerOperation(pid,PlayerOperations.ADD_BELIEF,params,false) then
+     local okAb,canAb=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.ADD_BELIEF,params,true)
+     if okAb and canAb==true then
       out.religion.add_belief_options[#out.religion.add_belief_options+1]={type=row.BeliefType,class=kind,
-       name=Locale.Lookup(row.Name),description=Locale.Lookup(row.Description)}
+       name=lookup(row.Name),description=lookup(row.Description)}
      end
     end
    end
@@ -105,7 +108,7 @@ read('governors',function()
  for row in GameInfo.Governors() do
   if g:CanEverAppointGovernor(row.Hash) then
    local governor=g:GetGovernor(row.Hash)
-   local item={type=row.GovernorType,index=row.Index,name=Locale.Lookup(row.Name),appointed=governor~=nil,can_appoint=g:CanAppointGovernor(row.Hash),promotions=arr(),promotion_options=arr(),assignment_options=arr()}
+   local item={type=row.GovernorType,index=row.Index,name=lookup(row.Name),appointed=governor~=nil,can_appoint=g:CanAppointGovernor(row.Hash),promotions=arr(),promotion_options=arr(),assignment_options=arr()}
    if governor then
     local assigned=governor:GetAssignedCity()
     if assigned then item.city={owner=assigned:GetOwner(),id=assigned:GetID()} end
@@ -114,12 +117,12 @@ read('governors',function()
     for promotion in GameInfo.GovernorPromotions() do
      if governor:HasPromotion(promotion.Hash) then item.promotions[#item.promotions+1]=promotion.GovernorPromotionType end
      if g:CanEarnPromotion(row.Hash,promotion.Hash) then
-      item.promotion_options[#item.promotion_options+1]={type=promotion.GovernorPromotionType,index=promotion.Index,name=Locale.Lookup(promotion.Name),description=Locale.Lookup(promotion.Description)}
+      item.promotion_options[#item.promotion_options+1]={type=promotion.GovernorPromotionType,index=promotion.Index,name=lookup(promotion.Name),description=lookup(promotion.Description)}
      end
     end
     local function add_assignment(city,scope)
      if city and g:CanAssignGovernor(row.Hash,city,true) then
-      item.assignment_options[#item.assignment_options+1]={owner=city:GetOwner(),id=city:GetID(),name=Locale.Lookup(city:GetName()),scope=scope}
+      item.assignment_options[#item.assignment_options+1]={owner=city:GetOwner(),id=city:GetID(),name=lookup(city:GetName()),scope=scope}
      end
     end
     for _,city in p:GetCities():Members() do add_assignment(city,'own') end
@@ -149,6 +152,7 @@ read('great_people',function()
  for _,entry in ipairs(great:GetTimeline()) do
   local row=GameInfo.GreatPersonIndividuals[entry.Individual]
   if row and (entry.Claimant==nil or entry.Claimant==pid) then
+   local clsRow=GameInfo.GreatPersonClasses and GameInfo.GreatPersonClasses[entry.Class] or nil
    local myGpp=p:GetGreatPeoplePoints()
    local rivalsGp=arr()
    for oid=0,61 do
@@ -162,7 +166,9 @@ read('great_people',function()
      end
     end
    end
-   local item={id=entry.Individual,name=Locale.Lookup(row.Name),class=entry.Class,
+   local item={id=entry.Individual,name=lookup(row.Name),class=entry.Class,
+      class_type=clsRow and clsRow.GreatPersonClassType or nil,
+      class_name=clsRow and clsRow.Name and lookup(clsRow.Name) or nil,
       action=entry.ActionEffectText,passive=entry.PassiveEffectText,cost=entry.Cost,
       reserved_for_player=entry.Claimant==pid,
       points=myGpp:GetPointsTotal(entry.Class),
@@ -196,7 +202,7 @@ for id=0,61 do
    for q in GameInfo.Quests() do
     if qm:HasActiveQuestFromPlayer(pid,id,q.Index) then
      local qname=qm.GetActiveQuestName and qm:GetActiveQuestName(pid,id,q.Index) or nil
-     if not qname or qname=='' then qname=q.Name and Locale.Lookup(q.Name) or q.QuestType end
+     if not qname or qname=='' then qname=q.Name and lookup(q.Name) or q.QuestType end
      return {type=q.QuestType,name=tostring(qname)}
     end
    end
@@ -218,13 +224,13 @@ for id=0,61 do
    for lt in GameInfo.LeaderTraits() do
     if lt.LeaderType==leader then
      local tr=GameInfo.Traits[lt.TraitType]
-     if tr and tr.Description and tr.Description~='' then parts[#parts+1]=Locale.Lookup(tr.Description) end
+     if tr and tr.Description and tr.Description~='' then parts[#parts+1]=lookup(tr.Description) end
     end
    end
    return #parts>0 and table.concat(parts,' ') or nil
   end)
   out.city_states[#out.city_states+1]={id=id,
-   name=read('city_state.name',function()return Locale.Lookup(PlayerConfigurations[id]:GetCivilizationShortDescription())end),
+   name=read('city_state.name',function()return lookup(PlayerConfigurations[id]:GetCivilizationShortDescription())end),
    civilization=read('city_state.civ',function()return PlayerConfigurations[id]:GetCivilizationTypeName()end),
    category=csCat,suzerain_bonus=suzBonus,
    envoys=influence:GetTokensReceived(pid),
@@ -255,13 +261,13 @@ read('escaping_spy',function()
     local row=GameInfo.Districts[dType]
     if row and (dType=='DISTRICT_CITY_CENTER' or (city and city:GetDistricts():HasDistrict(row.Index,true,true))) then
      local ep={[PlayerOperations.PARAM_DISTRICT_TYPE]=row.Index}
-     local okE,canE=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.SET_ESCAPE_ROUTE,ep,false)
+     local okE,canE=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.SET_ESCAPE_ROUTE,ep,true)
      if okE and canE==true then routes[#routes+1]={district=dType,turns=row.TravelTime} end
     end
    end
    if #routes>0 then
-    out.escaping_spy={unit_id=spyId,name=Locale.Lookup(spyUnit:GetName()),
-     city=city and Locale.Lookup(city:GetName()) or nil,routes=routes}
+    out.escaping_spy={unit_id=spyId,name=lookup(spyUnit:GetName()),
+     city=city and lookup(city:GetName()) or nil,routes=routes}
    end
   end
  end
@@ -283,10 +289,10 @@ read('artifact_choice',function()
     if type(candId)=='number' and candId>=0 and not seen[candId] then
      seen[candId]=true
      local ap={[PlayerOperations.PARAM_PLAYER_ONE]=candId}
-     local okA,canA=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.CHOOSE_ARTIFACT_PLAYER,ap,false)
+     local okA,canA=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.CHOOSE_ARTIFACT_PLAYER,ap,true)
      if okA and canA==true then
       choices[#choices+1]={player_id=candId,
-       name=read('artifact.player',function()return Locale.Lookup(PlayerConfigurations[candId]:GetPlayerName())end)}
+       name=read('artifact.player',function()return lookup(PlayerConfigurations[candId]:GetPlayerName())end)}
      end
     end
    end
@@ -329,13 +335,12 @@ read('eras',function()
   local info=GameInfo.CommemorationTypes[c]
   if info then
    local bonus=(age=='dark' and info.DarkAgeBonusDescription) or ((age=='golden' or age=='heroic') and info.GoldenAgeBonusDescription) or info.NormalAgeBonusDescription
-   out.eras.choices[#out.eras.choices+1]={type=info.CommemorationType,name=info.Name and Locale.Lookup(info.Name) or nil,
-     category=info.CategoryDescription and Locale.Lookup(info.CategoryDescription),bonus=bonus and Locale.Lookup(bonus)}
+   out.eras.choices[#out.eras.choices+1]={type=info.CommemorationType,name=info.Name and lookup(info.Name) or nil,
+     category=info.CategoryDescription and lookup(info.CategoryDescription),bonus=bonus and lookup(bonus)}
   end
  end
 end)
 -- Standing, rivals and era score (InGame context; facts only).
-local function lookup(text) if type(text)=='string' and text~='' then return Locale.Lookup(text) end return text end
 local function standing(id)
  local o=Players[id]
  local s={id=id}
@@ -376,25 +381,75 @@ local function playerTraits(id)
  local cfg=PlayerConfigurations[id]
  if not cfg then return list end
  local civ,ldr=cfg:GetCivilizationTypeName(),cfg:GetLeaderTypeName()
- for ct in GameInfo.CivilizationTraits() do
-  if ct.CivilizationType==civ then
-   local tr=GameInfo.Traits[ct.TraitType]
-   if tr and tr.Name and tr.Description and tr.Description~='' then
-    list[#list+1]={name=lookup(tr.Name),description=lookup(tr.Description)}
-   end
+ local traitSet={}
+ local traitOrder={}
+ local function addTrait(tt)
+  if type(tt)=='string' and tt~='' and not traitSet[tt] then
+   traitSet[tt]=true
+   traitOrder[#traitOrder+1]=tt
   end
+ end
+ for ct in GameInfo.CivilizationTraits() do
+  if ct.CivilizationType==civ then addTrait(ct.TraitType) end
  end
  for lt in GameInfo.LeaderTraits() do
-  if lt.LeaderType==ldr then
-   local tr=GameInfo.Traits[lt.TraitType]
-   if tr and tr.Name and tr.Description and tr.Description~='' then
-    list[#list+1]={name=lookup(tr.Name),description=lookup(tr.Description)}
+  if lt.LeaderType==ldr then addTrait(lt.TraitType) end
+ end
+ for _,tt in ipairs(traitOrder) do
+  local tr=GameInfo.Traits[tt]
+  if tr and tr.Name and tr.Description and tr.Description~='' then
+   list[#list+1]={name=lookup(tr.Name),description=lookup(tr.Description)}
+  end
+ end
+ -- Also capture unique Units/Districts/Buildings/Improvements whose descriptions live in their own tables
+ -- (their GameInfo.Traits rows normally have empty Description, e.g. BUILDING_MARAE, UNIT_MAORI_TOA).
+ local seenUniq={}
+ local function collectUnique(tbl,kind,typeCol)
+  if not tbl then return end
+  for row in tbl() do
+   local tt=row.TraitType
+   if tt and traitSet[tt] then
+    local code=row[typeCol]
+    if code and not seenUniq[kind..':'..code] then
+     seenUniq[kind..':'..code]=true
+     local nm=row.Name and lookup(row.Name) or ''
+     local ds=row.Description and lookup(row.Description) or ''
+     if nm~='' or ds~='' then
+      list[#list+1]={kind=kind,type=code,name=nm,description=ds}
+     end
+    end
    end
   end
  end
+ pcall(collectUnique,GameInfo.Units,'UNIT','UnitType')
+ pcall(collectUnique,GameInfo.Districts,'DISTRICT','DistrictType')
+ pcall(collectUnique,GameInfo.Buildings,'BUILDING','BuildingType')
+ pcall(collectUnique,GameInfo.Improvements,'IMPROVEMENT','ImprovementType')
  return list
 end
+local function localizedCivLeader(id)
+ local cfg=PlayerConfigurations[id]
+ if not cfg then return nil,nil end
+ local cn=cfg.GetCivilizationShortDescription and lookup(cfg:GetCivilizationShortDescription()) or ''
+ if cn=='' then
+  local ct=cfg:GetCivilizationTypeName()
+  local crow=ct and GameInfo.Civilizations and GameInfo.Civilizations[ct]
+  cn=crow and crow.Name and lookup(crow.Name) or ''
+ end
+ local ln=cfg.GetLeaderName and lookup(cfg:GetLeaderName()) or ''
+ if ln=='' then
+  local lt=cfg:GetLeaderTypeName()
+  local lrow=lt and GameInfo.Leaders and GameInfo.Leaders[lt]
+  ln=lrow and lrow.Name and lookup(lrow.Name) or ''
+ end
+ return (cn~='' and cn or nil),(ln~='' and ln or nil)
+end
 out.traits=read('traits',function()return playerTraits(pid)end)
+read('self_names',function()
+ local cn,ln=localizedCivLeader(pid)
+ if cn then out.civ_name=cn end
+ if ln then out.leader_name=ln end
+end)
 read('standing',function()
  out.standing=standing(pid)
  out.standing.category_scores=arr()
@@ -411,7 +466,11 @@ read('rivals',function()
  for id=0,62 do
   local o=Players[id]
   if id~=pid and o and o:IsAlive() and o:IsMajor() and diplomacy:HasMet(id) then
-   local r={id=id,leader=PlayerConfigurations[id]:GetLeaderTypeName(),standing=standing(id),traits=read('rival.traits',function()return playerTraits(id)end)}
+   local rcfg=PlayerConfigurations[id]
+   local rcn,rln=localizedCivLeader(id)
+   local r={id=id,civilization=rcfg:GetCivilizationTypeName(),leader=rcfg:GetLeaderTypeName(),
+     civ_name=rcn,leader_name=rln,
+     standing=standing(id),traits=read('rival.traits',function()return playerTraits(id)end)}
    r.their_state_toward_us=read('rival.state',function()
     local row=GameInfo.DiplomaticStates[o:GetDiplomaticAI():GetDiplomaticStateIndex(pid)]
     return row and row.StateType
@@ -573,6 +632,99 @@ read('climate',function()
    }
   end
  end
+end)
+-- Active World Congress Emergencies & Scored Competitions (Gathering Storm).
+read('emergencies',function()
+ local em=Game.GetEmergencyManager and Game.GetEmergencyManager() or nil
+ if not em or not em.GetEmergencyInfoTable then return end
+ local tbl=em:GetEmergencyInfoTable(pid) or {}
+ local list=arr()
+ for _,c in ipairs(tbl) do
+  if type(c)=='table' and (c.TurnsLeft==nil or c.TurnsLeft>=0) then
+   local def=c.EmergencyType and GameInfo.EmergencyAlliances and GameInfo.EmergencyAlliances[c.EmergencyType] or nil
+   local etype=def and def.EmergencyType or tostring(c.EmergencyType or '')
+   local meta=etype~='' and GameInfo.Emergencies_XP2 and GameInfo.Emergencies_XP2[etype] or nil
+   local row={
+    type=etype,
+    name=c.NameText and lookup(c.NameText) or etype,
+    target=c.TargetID,
+    has_begun=c.HasBegun==true,
+    turns_left=c.TurnsLeft,
+    hostile=meta and meta.Hostile==true or false,
+    no_target=meta and meta.NoTarget==true or false,
+    goal=c.ShortGoalDescription and lookup(c.ShortGoalDescription) or nil,
+   }
+   list[#list+1]=row
+  end
+ end
+ if #list>0 then out.active_emergencies=list end
+end)
+-- Barbarian Clans Mode (when enabled): legal HIRE / BRIBE / RANSOM / INCITE operations on revealed camps.
+read('barbarian_clans',function()
+ if not (p:IsTurnActive() and Game.GetBarbarianManager and PlayerOperations and PlayerOperations.HIRE_CLAN) then return end
+ local bm=Game.GetBarbarianManager()
+ if not bm or not bm.GetTribeIndexAtLocation then return end
+ local campRow=GameInfo.Improvements and GameInfo.Improvements['IMPROVEMENT_BARBARIAN_CAMP'] or nil
+ if not campRow then return end
+ local vis=PlayersVisibility[pid]
+ local clans=arr()
+ local nPlots=Map.GetPlotCount()
+ local function fmtRes(res)
+  if type(res)~='table' or not PlayerOperationResults then return nil end
+  local arrTxt=res[PlayerOperationResults.ADDITIONAL_DESCRIPTION]
+  if type(arrTxt)~='table' then return nil end
+  local parts={}
+  for _,v in ipairs(arrTxt) do parts[#parts+1]=lookup(v) end
+  return #parts>0 and table.concat(parts,' ') or nil
+ end
+ for idx=0,nPlots-1 do
+  if not vis or vis:IsRevealed(idx) then
+   local pl=Map.GetPlotByIndex(idx)
+   if pl and pl:GetImprovementType()==campRow.Index then
+    local x,y=pl:GetX(),pl:GetY()
+    local ti=bm:GetTribeIndexAtLocation(x,y)
+    if type(ti)=='number' and ti>=0 then
+     local nt=bm.GetTribeNameType and bm:GetTribeNameType(ti) or nil
+     local nRow=nt and GameInfo.BarbarianTribeNames and GameInfo.BarbarianTribeNames[nt] or nil
+     local tname=nRow and lookup(nRow.TribeDisplayName) or ('Clan#'..tostring(ti))
+     local convCur=bm.GetTribeConversionPoints and bm:GetTribeConversionPoints(ti) or nil
+     local convReq=bm.GetTribeConversionPointsRequired and bm:GetTribeConversionPointsRequired(ti) or nil
+     local baseP={[PlayerOperations.PARAM_PLOT_ONE]=idx}
+     local ops=arr()
+     for _,opName in ipairs({'HIRE_CLAN','RANSOM_CLAN','BRIBE_CLAN'}) do
+      local opHash=PlayerOperations[opName]
+      if opHash then
+       local okC,canC,resC=pcall(UI.CanStartPlayerOperation,pid,opHash,baseP,false)
+       if okC and canC==true then
+        ops[#ops+1]={operation=opName,plot_index=idx,x=x,y=y,desc=fmtRes(resC)}
+       end
+      end
+     end
+     if PlayerOperations.INCITE_CLAN and bm.GetTribeInciteTargets then
+      local okI,canI=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.INCITE_CLAN,baseP,false)
+      if okI and canI==true then
+       local tgts=bm:GetTribeInciteTargets(ti,pid) or {}
+       local gold=p:GetTreasury():GetGoldBalance()
+       for _,tp in ipairs(tgts) do
+        local okCost,icost=pcall(bm.GetTribeInciteCost,bm,ti,pid,tp)
+        if okCost and type(icost)=='number' and icost<=gold then
+         local ip={[PlayerOperations.PARAM_PLOT_ONE]=idx,[PlayerOperations.PARAM_OTHER_PLAYER]=tp}
+         local okIT,canIT=pcall(UI.CanStartPlayerOperation,pid,PlayerOperations.INCITE_CLAN,ip,false)
+         if okIT and canIT==true then
+          ops[#ops+1]={operation='INCITE_CLAN',plot_index=idx,x=x,y=y,target_player=tp,cost=icost}
+         end
+        end
+       end
+      end
+     end
+     if #ops>0 then
+      clans[#clans+1]={index=ti,name=tname,x=x,y=y,plot_index=idx,conv=convCur,conv_req=convReq,actions=ops}
+     end
+    end
+   end
+  end
+ end
+ if #clans>0 then out.barbarian_clans=clans end
 end)
 print('CIVAI_JSON|'..CivAIEncode(out))
 out=nil

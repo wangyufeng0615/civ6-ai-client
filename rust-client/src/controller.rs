@@ -1694,9 +1694,11 @@ impl DesktopController {
             while Instant::now() < obs_deadline {
                 if let Ok(polled) = self.poll_game_once(true) {
                     let cur_human = polled.get("human").and_then(|v| v.as_i64());
+                    let human_cleared_targets = cur_human.map(|h| !numeric_players.contains(&h)).unwrap_or(true);
                     let flipped = matches!(cur_human, Some(h) if !(0..62).contains(&h))
-                        || cur_human.map(|h| !numeric_players.contains(&h)).unwrap_or(false)
-                        || polled.get("autoplay_active").and_then(|v| v.as_bool()) == Some(true);
+                        || (human_cleared_targets
+                            && (cur_human.is_some()
+                                || polled.get("autoplay_active").and_then(|v| v.as_bool()) == Some(true)));
                     if flipped {
                         break;
                     }

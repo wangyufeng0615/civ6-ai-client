@@ -47,6 +47,8 @@ function owner(manager){return manager.add(0x90).readPointer().add(0xd8).readS32
 function invalidate(reason){
   if(!armed)return;
   armed=false;grant=null;grants=[];nativeFallbackTurns.clear();invalidated=reason;
+  for(const s of players.values()){s.native_pass=false;s.suppressed_activate=false;}
+  roGuardActive=false;roLuaStates.clear();
   if(typeof resetCongressState==='function')resetCongressState();
   send({event:'context_invalidated',reason});
 }
@@ -100,12 +102,78 @@ function suppress(rva,name,signature,identify,onSuppressed){
 }
 // These roots dispatch strategic, city, diplomatic and unit controllers. Keep
 // ordinary economy, yields, movement rules and the player's type unchanged.
-for(const [rva,name,signature,onSuppressed] of [
-  [0x4005b0,'begin_turn',['pointer'],null],
-  [0x401050,'do_turn',['pointer'],id=>{const s=players.get(id);if(s&&!s.released)s.do_turn_generation=s.generation;}],
-  [0x4012f0,'activate',['pointer','bool'],id=>{const s=players.get(id);if(s){s.activated=true;s.activated_generation=s.generation;}}],
-  [0x4015d0,'deactivate',['pointer','bool'],id=>{const s=players.get(id);if(s)s.activated=false;}]
-])suppress(rva,name,signature,owner,onSuppressed);
+// begin_turn (0x4005b0) is internally self-balanced on world->turn_mgr+0x108 (+1 on entry, -1 on exit).
+suppress(0x4005b0,'begin_turn',['pointer'],owner,null);
+// do_turn (0x401050): only suppress when we own this turn (post-arm, not native_pass).
+// If arm() raced a pre-arm in-flight turn (generation===0 && !suppressed_activate), pass through
+// so vanilla AI subtasks finish and invoke deactivate() to decrement world->turn_mgr+0x108.
+const doTurnAddr=base.add(0x401050),doTurnOrig=new NativeFunction(doTurnAddr,'void',['pointer']);
+const doTurnRep=new NativeCallback(function(manager){
+  const id=owner(manager);
+  const s=armed?players.get(id):null;
+  if(s&&controlled(id)){
+    if(s.generation>0||s.suppressed_activate){
+      stats.suppressed.do_turn=(stats.suppressed.do_turn||0)+1;
+      if(!s.released)s.do_turn_generation=s.generation;
+      return;
+    }
+    s.native_pass=true;s.released=true;s.activated=true;
+    stats.pre_active_native_pass=(stats.pre_active_native_pass||0)+1;
+    send({event:'late_pre_active_native_pass',player:id,hook:'do_turn'});
+  }
+  doTurnOrig(manager);
+},'void',['pointer']);
+callbacks.push(doTurnRep);Interceptor.replace(doTurnAddr,doTurnRep);
+// activate (0x4012f0): increments world->turn_mgr+0x108 via 0x402d90.
+// Track exact suppression in s.suppressed_activate so deactivate() enforces a 1:1 balance invariant.
+const activateAddr=base.add(0x4012f0),activateOrig=new NativeFunction(activateAddr,'void',['pointer','bool']);
+const activateRep=new NativeCallback(function(manager,arg1){
+  const id=owner(manager);
+  const s=armed?players.get(id):null;
+  if(s&&controlled(id)){
+    if(s.generation>0){
+      stats.suppressed.activate=(stats.suppressed.activate||0)+1;
+      s.activated=true;
+      s.suppressed_activate=true;
+      s.activated_generation=s.generation;
+      return;
+    }
+    s.native_pass=true;s.released=true;s.activated=true;s.suppressed_activate=false;
+    stats.pre_active_native_pass=(stats.pre_active_native_pass||0)+1;
+    send({event:'late_pre_active_native_pass',player:id,hook:'activate'});
+  }else if(s){
+    s.activated=true;
+    s.suppressed_activate=false;
+  }
+  activateOrig(manager,arg1);
+},'void',['pointer','bool']);
+callbacks.push(activateRep);Interceptor.replace(activateAddr,activateRep);
+// deactivate (0x4015d0): decrements world->turn_mgr+0x108 via 0x401890 (which safely clamps at 0).
+// INVARIANT: suppress deactivate() IF AND ONLY IF we suppressed the matching activate()
+// (s.suppressed_activate===true). Every turn where vanilla activate() ran (pre-arm, race, or
+// native_pass fallback) MUST run vanilla deactivate() so world->turn_mgr+0x108 never leaks >0.
+const deactivateAddr=base.add(0x4015d0),deactivateOrig=new NativeFunction(deactivateAddr,'void',['pointer','bool']);
+const deactivateRep=new NativeCallback(function(manager,arg1){
+  const id=owner(manager);
+  const s=armed?players.get(id):null;
+  if(s&&controlled(id)&&s.suppressed_activate){
+    stats.suppressed.deactivate=(stats.suppressed.deactivate||0)+1;
+    s.activated=false;
+    s.suppressed_activate=false;
+    return;
+  }
+  if(s){
+    s.activated=false;
+    s.suppressed_activate=false;
+    if(s.native_pass){
+      s.native_pass=false;
+      stats.native_pass_deactivated=(stats.native_pass_deactivated||0)+1;
+    }
+    stats.deactivate_passthrough=(stats.deactivate_passthrough||0)+1;
+  }
+  deactivateOrig(manager,arg1);
+},'void',['pointer','bool']);
+callbacks.push(deactivateRep);Interceptor.replace(deactivateAddr,deactivateRep);
 // Completion callbacks run independently of the turn controller. Leaving the
 // normal research/civic queue empty lets the external model choose its next item.
 suppress(0x4fa9a0,'queue_next_tech',['pointer','int'],p=>p.add(0x98).readPointer().add(0xd8).readS32());
@@ -210,6 +278,7 @@ const doneReplacement=new NativeCallback(function(manager){
   const id=owner(manager);
   if(!controlled(id))return doneOriginal(manager);
   const s=players.get(id);
+  if(s.generation===0&&!s.suppressed_activate)return doneOriginal(manager);
   if(s.released)return 1;
   s.done_generation=s.generation;
   return 0;
@@ -219,7 +288,10 @@ const automationAddress=base.add(0x5c4a0);
 const automationOriginal=new NativeFunction(automationAddress,'void',['pointer']);
 const automationReplacement=new NativeCallback(function(p){
   const id=p.add(0xd8).readS32();
-  if(controlled(id)&&!players.get(id).released){stats.held++;return;}
+  if(controlled(id)){
+    const s=players.get(id);
+    if((s.generation>0||s.suppressed_activate)&&!s.released){stats.held++;return;}
+  }
   automationOriginal(p);
 },'void',['pointer']);
 callbacks.push(automationReplacement);Interceptor.replace(automationAddress,automationReplacement);
@@ -231,7 +303,7 @@ Interceptor.attach(base.add(0x5de40),{
     const active=(args[1].toInt32()&255)!==0;
     const prior=args[0].add(0x288).readU8()!==0;
     if(active&&!prior){
-      const state=players.get(id);state.generation++;state.released=false;
+      const state=players.get(id);state.generation++;state.released=false;state.suppressed_activate=false;
       const fb=nativeFallbackTurns.get(id)||0;
       if(fb>0){
         if(fb<=1)nativeFallbackTurns.delete(id);else nativeFallbackTurns.set(id,fb-1);
@@ -240,13 +312,16 @@ Interceptor.attach(base.add(0x5de40),{
         send({event:'native_fallback_turn_started',player:id,generation:state.generation});
       }else{
         state.native_pass=false;
-        send({event:'external_turn',player:id,generation:state.generation});
+        send({event:'external_turn',player:id,generation:state.generation,ai_processing_count:readAiProcessingCount()});
       }
     }
     if(!active&&prior){
       const state=players.get(id);
       const wasFallback=!!state.native_pass;
-      state.native_pass=false;
+      // Do NOT clear state.native_pass here: GameCore dispatches PlayerTurnDeactivated ->
+      // deactivate() (0x4015d0) AFTER SetTurnActive(false) onEnter(), and vanilla deactivate()
+      // must execute to decrement world->turn_mgr+0x108 back to 0. native_pass is cleared inside
+      // deactivate() (and always reset on the next SetTurnActive(true) above).
       send({event:'external_turn_deactivated',player:id,released:state.released,native_fallback:wasFallback});
     }
   }
@@ -377,17 +452,25 @@ rpc.exports={
       const active=getPlayer(id).add(0x288).readU8()!==0;
       // If a controlled AI is already mid-turn when arm() attaches, vanilla activate()
       // has already incremented world->turn_mgr's active AI processing counter (+0x108).
-      // Suppressing do_turn()/deactivate() on that in-flight turn leaks the counter at >=1
-      // and deadlocks CivilizationVI.exe in kRecieveMessage_AIProcessing (queuing GameUpdate).
-      // Pass through this one in-progress turn via native_pass so vanilla deactivate() decrements
-      // the counter back to 0; on deactivation (0x5de40) native_pass clears for the next turn.
-      players.set(id,{generation:0,released:true,activated:active,activated_generation:0,do_turn_generation:0,done_generation:0,native_pass:active});
+      // Pass through this one in-progress turn via native_pass (with suppressed_activate=false)
+      // so vanilla deactivate() runs 0x401890 to decrement +0x108 back to 0.
+      players.set(id,{generation:0,released:true,activated:active,suppressed_activate:false,activated_generation:0,do_turn_generation:0,done_generation:0,native_pass:active});
       if(active){
         stats.pre_active_native_pass=(stats.pre_active_native_pass||0)+1;
         send({event:'arm_pre_active_native_pass',player:id});
       }
     }
     armed=true;
+    // Post-arm barrier re-check: close any cross-thread window where GameCore flipped TurnActive
+    // 0->1 between reading +0x288 above and setting armed=true.
+    for(const id of ids){
+      const s=players.get(id);
+      if(s&&!s.native_pass&&s.generation===0&&!s.suppressed_activate&&getPlayer(id).add(0x288).readU8()!==0){
+        s.native_pass=true;s.released=true;s.activated=true;
+        stats.pre_active_native_pass=(stats.pre_active_native_pass||0)+1;
+        send({event:'arm_pre_active_native_pass',player:id,late_barrier:true});
+      }
+    }
     installReadonlyAirbag();
     return status();
   },
@@ -431,5 +514,5 @@ rpc.exports={
     return {active:roGuardActive,ready:roAirbagInstalled};
   },
   status,
-  disarm(){armed=false;grant=null;grants=[];nativeFallbackTurns.clear();for(const s of players.values())s.native_pass=false;roGuardActive=false;roLuaStates.clear();if(typeof resetCongressState==='function')resetCongressState();try{if(!invalidated)wake(1);}catch(_){}return {armed,grant,invalidated};}
+  disarm(){armed=false;grant=null;grants=[];nativeFallbackTurns.clear();for(const s of players.values()){s.native_pass=false;s.suppressed_activate=false;}roGuardActive=false;roLuaStates.clear();if(typeof resetCongressState==='function')resetCongressState();try{if(!invalidated)wake(1);}catch(_){}return {armed,grant,invalidated};}
 };

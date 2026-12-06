@@ -497,10 +497,11 @@ rpc.exports.configuredeals=(epoch,allowDrafts=false)=>{
   dealEpoch=epoch;dealDraftEnabled=allowDrafts;humanDealDraftEnabled=allowDrafts;
 };
 rpc.exports.pendingdeals=()=>{
+  if(!armed)return [];
   const now=Date.now();
   return Array.from(dealWaits.values()).map(req=>({...req,age_ms:Math.max(0,now-req.received_ms)}));
 };
-rpc.exports.offereddealquotes=()=>Array.from(dealQuoteOffers.values());
+rpc.exports.offereddealquotes=()=>armed?Array.from(dealQuoteOffers.values()):[];
 rpc.exports.authorizedealquote=(player,target,action,ticket,turn)=>{
   const p=dealWaits.get(dealKey(target,player));
   const allowedActions=p?.action===6?[1,2,10]:[1,2];

@@ -186,10 +186,11 @@ Interceptor.attach(base.add(0x3c0e59), function () {
 });
 
 rpc.exports.pendingcongress = function () {
+  if (!armed || !world || world.isNull()) return [];
   const seg = congressSegment();
   const turn = congressTurn();
-  return armed ? Array.from(congressPending.values()).map(ticket =>
-    ({...ticket, open: seg === ticket.segment && turn === ticket.turn, currentTurn: turn})) : [];
+  return Array.from(congressPending.values()).map(ticket =>
+    ({...ticket, open: seg === ticket.segment && turn === ticket.turn, currentTurn: turn}));
 };
 
 rpc.exports.authorizecongress = function (id, turn, operation, values) {

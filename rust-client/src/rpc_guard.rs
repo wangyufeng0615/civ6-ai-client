@@ -1349,8 +1349,31 @@ mod tests {
             "native_control.js must let already-active AI turns finish natively to avoid leaking turn_mgr+0x108"
         );
         assert!(
+            js.contains("if(s&&controlled(id)&&s.suppressed_activate)")
+                && js.contains("deactivateOrig(manager,arg1)"),
+            "deactivate() must ONLY be suppressed 1:1 when activate() was suppressed"
+        );
+        assert!(
+            js.contains("late_barrier:true") && js.contains("late_pre_active_native_pass"),
+            "arm() and turn hooks must close cross-thread pre-arm race windows"
+        );
+        assert!(
             js.contains("ai_processing_count:readAiProcessingCount()"),
             "native_control.js status() should expose read-only ai_processing_count telemetry"
         );
+        // Verify behavioral simulator passes all 10 adversarial race scenarios when node is available
+        let sim_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("tests")
+            .join("test_native_control_lifecycle.mjs");
+        assert!(sim_path.exists(), "behavioral lifecycle simulator missing");
+        if let Ok(out) = std::process::Command::new("node").arg(&sim_path).output() {
+            assert!(
+                out.status.success(),
+                "native_control.js lifecycle simulator failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

@@ -857,11 +857,13 @@ impl NativeHooks {
                 hooks.check()?;
 
                 let mut all_ids = hooks.players.clone();
-                all_ids.push(hooks.human);
+                if (0..62).contains(&hooks.human) {
+                    all_ids.push(hooks.human);
+                }
                 let ids_str: Vec<String> = all_ids.iter().map(|i| i.to_string()).collect();
                 t.execute(
                     &format!(
-                        "local ids={{{}}};for _,a in ipairs(ids) do for _,b in ipairs(ids) do if a<b and Players[a]:GetDiplomacy():HasMet(b) then local id=DiplomacyManager.FindOpenSessionID(a,b);if id then DiplomacyManager.GetSessionInfo(id) end end end end",
+                        "local ids={{{}}};for _,a in ipairs(ids) do for _,b in ipairs(ids) do if a<b and Players[a] and Players[b] and Players[a]:GetDiplomacy():HasMet(b) then local id=DiplomacyManager.FindOpenSessionID(a,b);if id then DiplomacyManager.GetSessionInfo(id) end end end end",
                         ids_str.join(",")
                     ),
                     "InGame",

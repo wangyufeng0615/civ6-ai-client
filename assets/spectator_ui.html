@@ -1477,7 +1477,15 @@
       // Status strip
       const acct = data.account;
       const tokenOk = !!data.token_configured;
-      if (acct) setFacet('f-acct', 'ok', `$${Number(acct.remaining_usd || 0).toFixed(2)}`, `${acct.label || '已验证'}，剩余额度`);
+      if (acct) {
+        const isUnlim = !!(acct.unlimited || acct.budget_usd == null);
+        setFacet(
+          'f-acct',
+          'ok',
+          isUnlim ? '不限额' : `$${Number(acct.remaining_usd || 0).toFixed(2)}`,
+          isUnlim ? `${acct.label || '已验证'}，不限额度` : `${acct.label || '已验证'}，剩余额度`
+        );
+      }
       else setFacet('f-acct', tokenOk ? '' : 'warn', tokenOk ? '已保存' : '未填写', '');
       const g = data.game || {};
       const gi = GAME_INFO(g);
@@ -1557,7 +1565,11 @@
       const editing = !tokenOk || tokenEditing;
       $('step-token').classList.toggle('editing', editing && tokenOk);
       $('token-done').hidden = editing || !tokenOk;
-      $('cfg-summary').textContent = acct ? `已验证：${acct.label || '邀请码有效'}，余额 $${Number(acct.remaining_usd || 0).toFixed(2)}` : (tokenOk ? '已保存' : '');
+      $('cfg-summary').textContent = acct
+        ? (acct.unlimited || acct.budget_usd == null
+            ? `已验证：${acct.label || '邀请码有效'}，不限额度`
+            : `已验证：${acct.label || '邀请码有效'}，余额 $${Number(acct.remaining_usd || 0).toFixed(2)}`)
+        : (tokenOk ? '已保存' : '');
 
       const launched = ['menu', 'loading', 'multiplayer_blocked', 'ruleset_unsupported', 'ingame_ready'].includes(g.status);
       const inSave = g.status === 'ingame_ready';

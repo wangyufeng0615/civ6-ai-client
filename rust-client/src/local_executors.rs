@@ -386,6 +386,28 @@ fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
         if let Some(params) = a.get("parameters").and_then(|v| v.as_array()) {
             for arg in params {
                 let k = req_str(arg.get("key"), "arg.key")?;
+                if op == "PURCHASE" && k == "PARAM_BUILDING_TYPE" {
+                    if let Some(bs) = arg.get("value").and_then(|v| v.as_str()) {
+                        body.push_str(&format!(
+                            "local _pb=assert(GameInfo.Buildings[{}]);assert(not _pb.IsWonder and not _pb.InternalOnly and _pb.PrereqDistrict~=nil,\"City purchase rejected by game rules: wonder or building without PrereqDistrict\")\n",
+                            lua_string(bs)
+                        ));
+                    }
+                } else if op == "PURCHASE" && k == "PARAM_DISTRICT_TYPE" {
+                    if let Some(ds) = arg.get("value").and_then(|v| v.as_str()) {
+                        body.push_str(&format!(
+                            "local _pd=assert(GameInfo.Districts[{}]);assert(not _pd.InternalOnly,\"City purchase rejected by game rules: internal-only district\")\n",
+                            lua_string(ds)
+                        ));
+                    }
+                } else if op == "PURCHASE" && k == "PARAM_UNIT_TYPE" {
+                    if let Some(us) = arg.get("value").and_then(|v| v.as_str()) {
+                        body.push_str(&format!(
+                            "local _pu=assert(GameInfo.Units[{}]);assert(_pu.CanTrain or _pu.MustPurchase or _pu.PurchaseYield~=nil,\"City purchase rejected by game rules: non-purchasable unit\")\n",
+                            lua_string(us)
+                        ));
+                    }
+                }
                 body.push_str(&format!(
                     "params[assert(CityCommandTypes[{}])]={}\n",
                     lua_string(k),
@@ -462,9 +484,35 @@ fn ui_action_lua_soft(a: &Value, player: i64, human: i64) -> Result<String, Stri
             "local c={target_lua};if not c then print(\"CIVAI_BATCH_SKIP|CITY_MISSING\") else local command=assert(CityCommandTypes[{}]);local params={{}}\n",
             lua_string(op)
         );
+        let mut purchase_guard_cond = "true".to_string();
         if let Some(params) = a.get("parameters").and_then(|v| v.as_array()) {
             for arg in params {
                 let k = req_str(arg.get("key"), "arg.key")?;
+                if op == "PURCHASE" && k == "PARAM_BUILDING_TYPE" {
+                    if let Some(bs) = arg.get("value").and_then(|v| v.as_str()) {
+                        body.push_str(&format!(
+                            "local _pb=GameInfo.Buildings[{}]\n",
+                            lua_string(bs)
+                        ));
+                        purchase_guard_cond = "(_pb~=nil and not _pb.IsWonder and not _pb.InternalOnly and _pb.PrereqDistrict~=nil)".to_string();
+                    }
+                } else if op == "PURCHASE" && k == "PARAM_DISTRICT_TYPE" {
+                    if let Some(ds) = arg.get("value").and_then(|v| v.as_str()) {
+                        body.push_str(&format!(
+                            "local _pd=GameInfo.Districts[{}]\n",
+                            lua_string(ds)
+                        ));
+                        purchase_guard_cond = "(_pd~=nil and not _pd.InternalOnly)".to_string();
+                    }
+                } else if op == "PURCHASE" && k == "PARAM_UNIT_TYPE" {
+                    if let Some(us) = arg.get("value").and_then(|v| v.as_str()) {
+                        body.push_str(&format!(
+                            "local _pu=GameInfo.Units[{}]\n",
+                            lua_string(us)
+                        ));
+                        purchase_guard_cond = "(_pu~=nil and (_pu.CanTrain or _pu.MustPurchase or _pu.PurchaseYield~=nil))".to_string();
+                    }
+                }
                 body.push_str(&format!(
                     "params[assert(CityCommandTypes[{}])]={}\n",
                     lua_string(k),
@@ -473,7 +521,7 @@ fn ui_action_lua_soft(a: &Value, player: i64, human: i64) -> Result<String, Stri
             }
         }
         return Ok(format!(
-            "{head}{body}if (CityManager.CanStartCommand(c,command,params,true))==true then CityManager.RequestCommand(c,command,params);print(\"CITY_COMMAND_REQUEST_RETURNED\") else print(\"CIVAI_BATCH_SKIP|RULE_REJECTED\") end end"
+            "{head}{body}if {purchase_guard_cond} and (CityManager.CanStartCommand(c,command,params,true))==true then CityManager.RequestCommand(c,command,params);print(\"CITY_COMMAND_REQUEST_RETURNED\") else print(\"CIVAI_BATCH_SKIP|RULE_REJECTED\") end end"
         ));
     }
     if kind == "unit_operation" || kind == "unit_command" {
@@ -1185,11 +1233,29 @@ pub fn inspect_request(
                 format!("CityManager.GetCity({actor},{cid})")
             };
             let mut pl = Vec::new();
+            let mut purchase_guard = "true".to_string();
             if let Some(arr) = action.get("parameters").and_then(|v| v.as_array()) {
                 for v in arr {
+                    let k = req_str(v.get("key"), "k")?;
+                    if op == "PURCHASE" && k == "PARAM_BUILDING_TYPE" {
+                        if let Some(bs) = v.get("value").and_then(|val| val.as_str()) {
+                            pl.push(format!("local _pb=GameInfo.Buildings[{}]", lua_string(bs)));
+                            purchase_guard = "(_pb~=nil and not _pb.IsWonder and not _pb.InternalOnly and _pb.PrereqDistrict~=nil)".to_string();
+                        }
+                    } else if op == "PURCHASE" && k == "PARAM_DISTRICT_TYPE" {
+                        if let Some(ds) = v.get("value").and_then(|val| val.as_str()) {
+                            pl.push(format!("local _pd=GameInfo.Districts[{}]", lua_string(ds)));
+                            purchase_guard = "(_pd~=nil and not _pd.InternalOnly)".to_string();
+                        }
+                    } else if op == "PURCHASE" && k == "PARAM_UNIT_TYPE" {
+                        if let Some(us) = v.get("value").and_then(|val| val.as_str()) {
+                            pl.push(format!("local _pu=GameInfo.Units[{}]", lua_string(us)));
+                            purchase_guard = "(_pu~=nil and (_pu.CanTrain or _pu.MustPurchase or _pu.PurchaseYield~=nil))".to_string();
+                        }
+                    }
                     pl.push(format!(
                         "params[assert(CityCommandTypes[{}])]={}",
-                        lua_string(req_str(v.get("key"), "k")?),
+                        lua_string(k),
                         city_cmd_param_lua(v)?
                     ));
                 }
@@ -1202,7 +1268,7 @@ pub fn inspect_request(
             (
                 "CityManager.CanStartCommand",
                 format!(
-                    "local c=assert({getter})\nlocal command=assert(CityCommandTypes[{}])\nlocal params={{}}\n{p_stmt}local can=(CityManager.CanStartCommand(c,command,params,true)==true)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
+                    "local c=assert({getter})\nlocal command=assert(CityCommandTypes[{}])\nlocal params={{}}\n{p_stmt}local can=({purchase_guard} and CityManager.CanStartCommand(c,command,params,true)==true)\nprint(\"CIVAI_JSON|\"..CivAIEncode({{can_start=can}}))",
                     lua_string(op)
                 ),
             )
@@ -3009,5 +3075,78 @@ mod tests {
         assert!(lua.contains("wc:IsInSession() and Game.GetCurrentTurnSegment()==-1255512453"), "{lua}");
         assert!(!lua.contains("Players[1000]:IsTurnActive()"), "must not require human IsTurnActive in Observer Mode: {lua}");
         assert!(lua.contains("UI.RequestPlayerOperation(actorID,operation,params)"), "{lua}");
+    }
+
+    #[test]
+    fn city_purchase_guards_wonders_internal_and_non_purchasable_units() {
+        let building_buy = json!({
+            "kind": "city_command",
+            "city_id": 131073,
+            "operation": "PURCHASE",
+            "parameters": [
+                {"key": "PARAM_BUILDING_TYPE", "value": "BUILDING_EIFFEL_TOWER"},
+                {"key": "PARAM_YIELD_TYPE", "value": "YIELD_GOLD"}
+            ]
+        });
+        let lua_hard = ui_action_lua(&building_buy, 4, 1000).unwrap();
+        assert!(lua_hard.contains("not _pb.IsWonder and not _pb.InternalOnly and _pb.PrereqDistrict~=nil"), "{lua_hard}");
+        assert!(lua_hard.contains("rejected by game rules"), "{lua_hard}");
+        let lua_soft = ui_action_lua_soft(&building_buy, 4, 1000).unwrap();
+        assert!(lua_soft.contains("not _pb.IsWonder and not _pb.InternalOnly and _pb.PrereqDistrict~=nil"), "{lua_soft}");
+
+        let district_buy = json!({
+            "kind": "city_command",
+            "city_id": 131073,
+            "operation": "PURCHASE",
+            "parameters": [
+                {"key": "PARAM_DISTRICT_TYPE", "value": "DISTRICT_WONDER"},
+                {"key": "PARAM_YIELD_TYPE", "value": "YIELD_GOLD"},
+                {"key": "PARAM_X", "value": 10},
+                {"key": "PARAM_Y", "value": 12}
+            ]
+        });
+        let d_hard = ui_action_lua(&district_buy, 4, 1000).unwrap();
+        assert!(d_hard.contains("not _pd.InternalOnly"), "{d_hard}");
+        let d_soft = ui_action_lua_soft(&district_buy, 4, 1000).unwrap();
+        assert!(d_soft.contains("not _pd.InternalOnly"), "{d_soft}");
+
+        let unit_buy = json!({
+            "kind": "city_command",
+            "city_id": 131073,
+            "operation": "PURCHASE",
+            "parameters": [
+                {"key": "PARAM_UNIT_TYPE", "value": "UNIT_GREAT_SCIENTIST"},
+                {"key": "PARAM_YIELD_TYPE", "value": "YIELD_GOLD"}
+            ]
+        });
+        let u_hard = ui_action_lua(&unit_buy, 4, 1000).unwrap();
+        assert!(u_hard.contains("_pu.CanTrain or _pu.MustPurchase or _pu.PurchaseYield~=nil"), "{u_hard}");
+        let u_soft = ui_action_lua_soft(&unit_buy, 4, 1000).unwrap();
+        assert!(u_soft.contains("_pu.CanTrain or _pu.MustPurchase or _pu.PurchaseYield~=nil"), "{u_soft}");
+
+        // Verify preflight (inspect_request) also guards building purchases before CanStartCommand
+        use std::collections::BTreeMap;
+        struct InspectTuner {
+            calls: Vec<String>,
+            st: BTreeMap<i32, String>,
+        }
+        impl TunerExec for InspectTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.st }
+            fn execute_with_timeout(&mut self, code: &str, _: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                self.calls.push(code.to_string());
+                Ok(vec![r#"CIVAI_JSON|{"can_start":false}"#.to_string()])
+            }
+        }
+        let mut t = InspectTuner { calls: vec![], st: BTreeMap::new() };
+        let meta = json!({"game_id": "CivAI_wonder_test", "player_id": 4, "human_player_id": 1000, "turn": 140});
+        let pf = inspect_request(&mut t, &building_buy, &meta).unwrap();
+        assert_eq!(pf["blocked"], json!(true));
+        assert!(t.calls[0].contains("not _pb.IsWonder and not _pb.InternalOnly and _pb.PrereqDistrict~=nil"), "{}", t.calls[0]);
+
+        // Verify extended_snapshot.lua skips wonders/internal buildings, internal districts, and non-purchasable units
+        let snap_lua = lua_text("extended_snapshot.lua").unwrap();
+        assert!(snap_lua.contains("if row.IsWonder or row.InternalOnly or not row.PrereqDistrict then skip_row=true end"));
+        assert!(snap_lua.contains("if not row.InternalOnly then"));
+        assert!(snap_lua.contains("if not row.CanTrain and not row.MustPurchase and not row.PurchaseYield then skip_row=true end"));
     }
 }

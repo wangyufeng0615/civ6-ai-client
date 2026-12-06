@@ -71,28 +71,39 @@ for _,c in p:GetCities():Members() do
  end
  for _,category in ipairs({{table='Units',field='UnitType',param='PARAM_UNIT_TYPE',kind='UNIT'},{table='Buildings',field='BuildingType',param='PARAM_BUILDING_TYPE',kind='BUILDING'}}) do
   for row in GameInfo[category.table]() do
-   for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
-    local currency=GameInfo.Yields[yield].Index
-    local params={};params[CityCommandTypes[category.param]]=row.Hash;params[CityCommandTypes.PARAM_YIELD_TYPE]=currency
-    local ok,can=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
-    if ok and can then
-     local cost=read('purchase.cost',function()
-      if category.kind=='UNIT' then
-       return c:GetGold():GetPurchaseCost(currency,row.Hash,MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
-      end
-      return c:GetGold():GetPurchaseCost(currency,row.Hash)
-     end)
-     item.purchases[#item.purchases+1]={item_type=category.kind,item=row[category.field],yield_type=yield,cost=cost}
-    end
-    if category.kind=='UNIT' and type(MilitaryFormationTypes)=='table' then
-     for _,fname in ipairs({'CORPS_MILITARY_FORMATION','ARMY_MILITARY_FORMATION'}) do
-      local fval=MilitaryFormationTypes[fname]
-      if fval~=nil then
-       local fp={};fp[CityCommandTypes.PARAM_UNIT_TYPE]=row.Hash;fp[CityCommandTypes.PARAM_YIELD_TYPE]=currency;fp[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]=fval
-       local okF,canF=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,fp,true)
-       if okF and canF then
-        local cost=read('purchase.formation_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash,fval)end)
-        item.purchases[#item.purchases+1]={item_type='UNIT',item=row.UnitType,yield_type=yield,cost=cost,formation=fname}
+   local skip_row=false
+   if category.kind=='BUILDING' then
+    -- GameCore CityCommand::PURCHASE dereferences pBuilding->PrereqDistrict without a null check
+    -- (+0x71c4bc reading 0x14); World Wonders (IsWonder=1, PrereqDistrict=NULL) and InternalOnly
+    -- buildings crash the game engine if purchased. Official ProductionPanel.lua never probes them.
+    if row.IsWonder or row.InternalOnly or not row.PrereqDistrict then skip_row=true end
+   elseif category.kind=='UNIT' then
+    if not row.CanTrain and not row.MustPurchase and not row.PurchaseYield then skip_row=true end
+   end
+   if not skip_row then
+    for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
+     local currency=GameInfo.Yields[yield].Index
+     local params={};params[CityCommandTypes[category.param]]=row.Hash;params[CityCommandTypes.PARAM_YIELD_TYPE]=currency
+     local ok,can=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
+     if ok and can then
+      local cost=read('purchase.cost',function()
+       if category.kind=='UNIT' then
+        return c:GetGold():GetPurchaseCost(currency,row.Hash,MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
+       end
+       return c:GetGold():GetPurchaseCost(currency,row.Hash)
+      end)
+      item.purchases[#item.purchases+1]={item_type=category.kind,item=row[category.field],yield_type=yield,cost=cost}
+     end
+     if category.kind=='UNIT' and type(MilitaryFormationTypes)=='table' then
+      for _,fname in ipairs({'CORPS_MILITARY_FORMATION','ARMY_MILITARY_FORMATION'}) do
+       local fval=MilitaryFormationTypes[fname]
+       if fval~=nil then
+        local fp={};fp[CityCommandTypes.PARAM_UNIT_TYPE]=row.Hash;fp[CityCommandTypes.PARAM_YIELD_TYPE]=currency;fp[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]=fval
+        local okF,canF=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,fp,true)
+        if okF and canF then
+         local cost=read('purchase.formation_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash,fval)end)
+         item.purchases[#item.purchases+1]={item_type='UNIT',item=row.UnitType,yield_type=yield,cost=cost,formation=fname}
+        end
        end
       end
      end
@@ -103,7 +114,8 @@ for _,c in p:GetCities():Members() do
  -- District purchases with gold or faith (e.g. Reyna/Moksha governor promotions; ProductionPanel.lua).
  if p:IsTurnActive() then
   for row in GameInfo.Districts() do
-   for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
+   if not row.InternalOnly then
+    for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
     local currency=GameInfo.Yields[yield].Index
     local params={[CityCommandTypes.PARAM_DISTRICT_TYPE]=row.Hash,[CityCommandTypes.PARAM_YIELD_TYPE]=currency}
     local okD,canD=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
@@ -134,9 +146,10 @@ for _,c in p:GetCities():Members() do
        end
       end
      end
-     if #sites>0 then
-      local cost=read('purchase.district_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash)end)
-      item.purchases[#item.purchases+1]={item_type='DISTRICT',item=row.DistrictType,yield_type=yield,cost=cost,placement_targets=sites}
+      if #sites>0 then
+       local cost=read('purchase.district_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash)end)
+       item.purchases[#item.purchases+1]={item_type='DISTRICT',item=row.DistrictType,yield_type=yield,cost=cost,placement_targets=sites}
+      end
      end
     end
    end

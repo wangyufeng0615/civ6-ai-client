@@ -174,6 +174,11 @@
       animation: rot .8s linear infinite;
     }
     @keyframes rot { to { transform: rotate(360deg); } }
+    .upd-prog { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+    .upd-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .upd-meta { color: var(--ink-2); font-variant-numeric: tabular-nums; margin-left: auto; font-size: 13px; }
+    .upd-bar { height: 5px; width: 100%; background: var(--line); border-radius: 999px; overflow: hidden; }
+    .upd-bar-fill { height: 100%; width: 0%; background: var(--accent); border-radius: 999px; transition: width .25s ease-out; }
 
     .toast {
       position: fixed; right: 16px; bottom: 16px; z-index: 40; max-width: 420px;
@@ -892,6 +897,7 @@
       showEndScreen(`正在重启到 v${latestVer || '新版本'}`, '新版本打开后会保留本局的选择');
     }
     async function handleApplyUpdate(btn) {
+      let kick = null;
       try {
         await withBusy(btn, '下载中', async () => {
           showToast('正在下载并校验新版本，完成后自动重启', 0);
@@ -901,11 +907,14 @@
             updBody.scenario = $('sel-scenario').value;
             updBody.route = $('sel-route').value;
           }
+          kick = setTimeout(() => { if (!isShuttingDown) refresh(false).then(schedulePoll); }, 250);
           await postApi('/api/update/apply', updBody);
         });
         showRestartingScreen(latestState && latestState.update && latestState.update.latest_version);
       } catch (e) {
         showToast(''); showErr(e.message); await refresh(true);
+      } finally {
+        if (kick) clearTimeout(kick);
       }
     }
     async function handleLaunchGame(btn) {
@@ -1507,7 +1516,7 @@
           const notes = upd.release_notes_zh ? `：${esc(upd.release_notes_zh)}` : '';
           if (upd.auto_state === 'downloading') {
             updEl.className = 'banner show';
-            updEl.innerHTML = `<span class="banner-body"><span class="spin" aria-hidden="true"></span>正在下载 v${lv}，完成后自动重启，对局进度不受影响</span>`;
+            updEl.innerHTML = `<div class="banner-body upd-prog"><div class="upd-row"><span><span class="spin" aria-hidden="true"></span>正在下载 v${lv}，完成后自动重启，对局进度不受影响</span><span class="upd-meta" id="upd-prog-meta">连接中...</span></div><div class="upd-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="upd-bar-fill" id="upd-prog-fill"></div></div></div>`;
             btnUpd.className = 'btn ghost'; btnUpd.textContent = '更新中'; btnUpd.disabled = true;
           } else {
             let msg;
@@ -1523,6 +1532,30 @@
           updEl.innerHTML = '';
           if (btnUpd.textContent !== '检查中') { btnUpd.className = 'btn ghost'; btnUpd.textContent = '检查更新'; btnUpd.disabled = false; }
         }
+      }
+      if ((upd.available || upd.required) && upd.auto_state === 'downloading') {
+        const p = upd.progress || {};
+        const dl = Number(p.downloaded || 0);
+        const tot = Number(p.total || 0);
+        const bps = Number(p.speed_bps || 0);
+        const pct = tot > 0 ? Math.min(100, Math.max(0, Math.round((dl * 100) / tot))) : 0;
+        const metaEl = $('upd-prog-meta');
+        const fillEl = $('upd-prog-fill');
+        const barEl = fillEl && fillEl.parentElement;
+        if (metaEl) {
+          if (tot > 0) {
+            const mb = b => (b / 1048576).toFixed(1);
+            const spd = bps >= 1048576 ? `${(bps / 1048576).toFixed(2)} MB/s`
+              : bps >= 1024 ? `${Math.round(bps / 1024)} KB/s`
+              : bps > 0 ? `${bps} B/s` : '';
+            metaEl.textContent = `${pct}% · ${mb(dl)} / ${mb(tot)} MB${spd ? ' · ' + spd : ''}`;
+          } else {
+            metaEl.textContent = '连接中...';
+          }
+        }
+        if (fillEl) fillEl.style.width = `${pct}%`;
+        if (barEl) barEl.setAttribute('aria-valuenow', String(pct));
+        btnUpd.textContent = tot > 0 ? `更新中 ${pct}%` : '更新中';
       }
 
       const ann = data.bootstrap && data.bootstrap.announcement_zh;
@@ -1667,7 +1700,8 @@
     function schedulePoll() {
       if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
       if (isShuttingDown || document.hidden) return;
-      pollTimer = setTimeout(async () => { pollTimer = null; await refresh(false); schedulePoll(); }, 1500);
+      const isDownloading = latestState && latestState.update && latestState.update.auto_state === 'downloading';
+      pollTimer = setTimeout(async () => { pollTimer = null; await refresh(false); schedulePoll(); }, isDownloading ? 350 : 1500);
     }
 
     // Events

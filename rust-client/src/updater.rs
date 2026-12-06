@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 use crate::{DEFAULT_SERVER_URL, VERSION};
@@ -331,15 +331,32 @@ fn verify_staged_file(staged: &Path, expected_size: u64, expected_sha_lower: &st
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: u64,
+    pub speed_bps: u64,
+}
+
 fn download_url_resumable(
     dl_url: &str,
     staged: &Path,
     expected_size: u64,
     expected_sha_lower: &str,
+    on_progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
 ) -> Result<(), String> {
     if let Some(parent) = staged.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
+    let emit = |downloaded: u64, total: u64, speed_bps: u64| {
+        if let Some(cb) = on_progress {
+            cb(DownloadProgress {
+                downloaded,
+                total,
+                speed_bps,
+            });
+        }
+    };
     let max_attempts = 4usize;
     let mut last_err = String::new();
     for attempt in 0..max_attempts {
@@ -349,6 +366,7 @@ fn download_url_resumable(
         let existing_len = fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
         if expected_size > 0 && existing_len == expected_size {
             if verify_staged_file(staged, expected_size, expected_sha_lower).is_ok() {
+                emit(expected_size, expected_size, 0);
                 return Ok(());
             }
             let _ = fs::remove_file(staged);
@@ -356,6 +374,7 @@ fn download_url_resumable(
             let _ = fs::remove_file(staged);
         }
         let offset = fs::metadata(staged).map(|m| m.len()).unwrap_or(0);
+        emit(offset, expected_size, 0);
         let agent = http_agent(60);
         let mut req = agent.get(dl_url);
         if offset > 0 {
@@ -391,11 +410,15 @@ fn download_url_resumable(
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 65536];
         let mut stream_err: Option<String> = None;
+        let mut last_report = Instant::now();
+        let mut window_bytes: u64 = 0;
+        let mut smoothed_bps: f64 = 0.0;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     total += n as u64;
+                    window_bytes += n as u64;
                     if expected_size > 0 && total > expected_size {
                         stream_err = Some("Downloaded file exceeds manifest size".to_string());
                         break;
@@ -404,12 +427,40 @@ fn download_url_resumable(
                         stream_err = Some(format!("write staged file failed: {e}"));
                         break;
                     }
+                    let elapsed = last_report.elapsed();
+                    let finished = expected_size > 0 && total == expected_size;
+                    if finished || elapsed >= Duration::from_millis(200) {
+                        let dt = elapsed.as_secs_f64();
+                        if dt > 0.001 && window_bytes > 0 {
+                            let inst = window_bytes as f64 / dt;
+                            smoothed_bps = if smoothed_bps <= 0.0 {
+                                inst
+                            } else {
+                                smoothed_bps * 0.6 + inst * 0.4
+                            };
+                        }
+                        emit(total, expected_size, smoothed_bps.max(0.0).round() as u64);
+                        window_bytes = 0;
+                        last_report = Instant::now();
+                    }
                 }
                 Err(e) => {
                     stream_err = Some(format!("read stream failed: {e}"));
                     break;
                 }
             }
+        }
+        if window_bytes > 0 {
+            let dt = last_report.elapsed().as_secs_f64();
+            if dt > 0.001 {
+                let inst = window_bytes as f64 / dt;
+                smoothed_bps = if smoothed_bps <= 0.0 {
+                    inst
+                } else {
+                    smoothed_bps * 0.6 + inst * 0.4
+                };
+            }
+            emit(total, expected_size, smoothed_bps.max(0.0).round() as u64);
         }
         let _ = file.flush();
         drop(file);
@@ -425,7 +476,10 @@ fn download_url_resumable(
             continue;
         }
         match verify_staged_file(staged, expected_size, expected_sha_lower) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                emit(total, expected_size.max(total), smoothed_bps.max(0.0).round() as u64);
+                return Ok(());
+            }
             Err(ve) => {
                 let _ = fs::remove_file(staged);
                 return Err(ve);
@@ -455,6 +509,24 @@ pub fn download_verified_update_with_mirror(
     mirror_base_url: Option<&str>,
     public_key_b64: &str,
 ) -> Result<PathBuf, String> {
+    download_verified_update_with_progress(
+        manifest,
+        dest_exe,
+        server_url,
+        mirror_base_url,
+        public_key_b64,
+        None,
+    )
+}
+
+pub fn download_verified_update_with_progress(
+    manifest: &Value,
+    dest_exe: &Path,
+    server_url: &str,
+    mirror_base_url: Option<&str>,
+    public_key_b64: &str,
+    on_progress: Option<&(dyn Fn(DownloadProgress) + Send + Sync)>,
+) -> Result<PathBuf, String> {
     verify_manifest_signature(manifest, public_key_b64)?;
     let raw_url = manifest
         .get("url")
@@ -471,7 +543,9 @@ pub fn download_verified_update_with_mirror(
         .ok_or_else(|| "Manifest missing size".to_string())?;
     let primary_url = validate_download_url(raw_url, server_url)?;
 
-    let mut candidates: Vec<String> = Vec::new();
+    // Prefer the high-bandwidth primary release host first; only fall back to the WS relay mirror
+    // when the primary host fails (avoids getting trapped on a low-bandwidth relay pipe).
+    let mut candidates: Vec<String> = vec![primary_url.clone()];
     if raw_url.starts_with("/v1/releases/") {
         if let Some(m) = mirror_base_url.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(m_url) = validate_download_url(raw_url, m) {
@@ -481,7 +555,6 @@ pub fn download_verified_update_with_mirror(
             }
         }
     }
-    candidates.push(primary_url);
 
     let staged = PathBuf::from(format!("{}.new", dest_exe.display()));
     let _ = fs::remove_file(&staged);
@@ -490,7 +563,7 @@ pub fn download_verified_update_with_mirror(
         if idx > 0 {
             let _ = fs::remove_file(&staged);
         }
-        match download_url_resumable(cand, &staged, expected_size, &expected_sha) {
+        match download_url_resumable(cand, &staged, expected_size, &expected_sha, on_progress) {
             Ok(()) => return Ok(staged),
             Err(e) => {
                 crate::diag::append_log(&format!("[updater] download from {cand} failed: {e}"));
@@ -701,11 +774,11 @@ mod tests {
     }
 
     #[test]
-    fn resumable_download_recovers_from_mid_stream_drop_and_mirror_404() {
+    fn resumable_download_prefers_primary_reports_progress_and_recovers_mid_stream() {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         let mut secret = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut secret);
@@ -725,16 +798,10 @@ mod tests {
             &sk,
         );
 
-        // Mirror returns 404 -> primary drops at 40KB on 1st request, honors Range on 2nd -> verifies SHA-256
+        // Mirror should NOT be hit when primary succeeds.
         let mirror_l = TcpListener::bind("127.0.0.1:0").unwrap();
         let mirror_port = mirror_l.local_addr().unwrap().port();
-        let mirror_t = std::thread::spawn(move || {
-            if let Ok((mut s, _)) = mirror_l.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
-            }
-        });
+        mirror_l.set_nonblocking(true).unwrap();
 
         let primary_l = TcpListener::bind("127.0.0.1:0").unwrap();
         let primary_port = primary_l.local_addr().unwrap().port();
@@ -784,6 +851,87 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("civ6_upd_resume_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let dest = dir.join("app.exe");
+        let events: Arc<Mutex<Vec<DownloadProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let staged = download_verified_update_with_progress(
+            &mf,
+            &dest,
+            &format!("http://127.0.0.1:{primary_port}"),
+            Some(&format!("http://127.0.0.1:{mirror_port}")),
+            &pub_b64,
+            Some(&move |p| {
+                events_cb.lock().unwrap().push(p);
+            }),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(
+            mirror_l.accept().is_err(),
+            "mirror must not be contacted when primary succeeds"
+        );
+        let evs = events.lock().unwrap();
+        assert!(evs.len() >= 2, "expected progress callbacks, got {}", evs.len());
+        assert_eq!(evs.last().unwrap().downloaded, payload.len() as u64);
+        assert_eq!(evs.last().unwrap().total, payload.len() as u64);
+        for w in evs.windows(2) {
+            assert!(w[1].downloaded >= w[0].downloaded, "progress must be monotonic");
+        }
+        primary_t.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_falls_back_to_mirror_when_primary_returns_404() {
+        use std::net::TcpListener;
+
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let sk = SigningKey::from_bytes(&secret);
+        let pub_b64 = B64.encode(sk.verifying_key().to_bytes());
+        let payload = b"FALLBACK-MIRROR-OK-PAYLOAD".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let mf = sign_manifest(
+            serde_json::json!({
+                "version": "0.3.2",
+                "min_required_version": "0.2.0",
+                "url": "/v1/releases/app-0.3.2.exe",
+                "sha256": sha,
+                "size": payload.len(),
+                "release_notes_zh": "mirror fallback",
+            }),
+            &sk,
+        );
+
+        let primary_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_port = primary_l.local_addr().unwrap().port();
+        let primary_t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = primary_l.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+            }
+        });
+
+        let mirror_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mirror_port = mirror_l.local_addr().unwrap().port();
+        let payload_m = payload.clone();
+        let mirror_t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = mirror_l.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_m.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&payload_m);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("civ6_upd_fallback_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("app.exe");
         let staged = download_verified_update_with_mirror(
             &mf,
             &dest,
@@ -793,9 +941,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&staged).unwrap(), payload);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-        mirror_t.join().unwrap();
         primary_t.join().unwrap();
+        mirror_t.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

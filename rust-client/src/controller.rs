@@ -35,8 +35,8 @@ use crate::settings::{
 };
 use crate::tuner::{Tuner, TunerExec};
 use crate::updater::{
-    check_for_update, download_verified_update_with_mirror, fetch_json, normalize_http_base,
-    post_json, spawn_swap_helper, version_lt, PUBLIC_KEY_B64,
+    check_for_update, download_verified_update_with_progress, fetch_json, normalize_http_base,
+    post_json, spawn_swap_helper, version_lt, DownloadProgress, PUBLIC_KEY_B64,
 };
 use crate::ws_transport::{WebSocketClient, WebSocketCloseHandle};
 use crate::VERSION;
@@ -205,6 +205,7 @@ struct CtrlInner {
     auto_update_attempted_version: Option<String>,
     auto_update_state: String,
     auto_update_error: Option<String>,
+    auto_update_progress: Option<Value>,
     launched_at: Option<f64>,
     seen_pids: HashMap<u32, f64>,
     tuner_ok_pids: HashSet<u32>,
@@ -269,6 +270,7 @@ impl DesktopController {
                 auto_update_attempted_version: None,
                 auto_update_state: "idle".to_string(),
                 auto_update_error: None,
+                auto_update_progress: None,
                 launched_at: None,
                 seen_pids: HashMap::new(),
                 tuner_ok_pids: HashSet::new(),
@@ -289,11 +291,22 @@ impl DesktopController {
     }
 
     fn set_update_auto_state(&self, auto_state: &str, auto_error: Option<&str>) {
-        {
+        let progress = {
             let mut g = self.inner.lock().unwrap();
             g.auto_update_state = auto_state.to_string();
             g.auto_update_error = auto_error.map(|s| s.to_string());
-        }
+            if auto_state != "downloading" {
+                g.auto_update_progress = None;
+            } else if g.auto_update_progress.is_none() {
+                g.auto_update_progress = Some(json!({
+                    "downloaded": 0u64,
+                    "total": 0u64,
+                    "pct": 0u64,
+                    "speed_bps": 0u64,
+                }));
+            }
+            g.auto_update_progress.clone()
+        };
         let mut upd_obj = self
             .spectator
             .field("update")
@@ -305,6 +318,37 @@ impl DesktopController {
             "auto_error".into(),
             auto_error.map(|s| json!(s)).unwrap_or(Value::Null),
         );
+        upd_obj.insert("progress".into(), progress.unwrap_or(Value::Null));
+        self.spectator
+            .update_control(json!({"update": Value::Object(upd_obj)}));
+    }
+
+    fn set_update_download_progress(&self, prog: DownloadProgress) {
+        let pct = if prog.total > 0 {
+            prog.downloaded.saturating_mul(100).checked_div(prog.total).unwrap_or(0).min(100)
+        } else {
+            0
+        };
+        let pval = json!({
+            "downloaded": prog.downloaded,
+            "total": prog.total,
+            "pct": pct,
+            "speed_bps": prog.speed_bps,
+        });
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.auto_update_state != "downloading" {
+                return;
+            }
+            g.auto_update_progress = Some(pval.clone());
+        }
+        let mut upd_obj = self
+            .spectator
+            .field("update")
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        upd_obj.insert("progress".into(), pval);
         self.spectator
             .update_control(json!({"update": Value::Object(upd_obj)}));
     }
@@ -640,7 +684,7 @@ impl DesktopController {
                 let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
                 Some(format!("{scheme}://{host}{port}"))
             });
-        let (auto_state, auto_error) = {
+        let (auto_state, auto_error, auto_progress) = {
             let mut g = self.inner.lock().unwrap();
             let prev_ver = g
                 .latest_manifest
@@ -656,16 +700,22 @@ impl DesktopController {
             if next_ver.is_some() && next_ver != prev_ver && !g.auto_update_in_progress {
                 g.auto_update_state = "idle".to_string();
                 g.auto_update_error = None;
+                g.auto_update_progress = None;
             }
             g.latest_manifest = manifest;
             g.mirror_http_base = mirror_http_base;
-            (g.auto_update_state.clone(), g.auto_update_error.clone())
+            (
+                g.auto_update_state.clone(),
+                g.auto_update_error.clone(),
+                g.auto_update_progress.clone(),
+            )
         };
         upd_public.insert("auto_state".into(), json!(auto_state));
         upd_public.insert(
             "auto_error".into(),
             auto_error.map(|s| json!(s)).unwrap_or(Value::Null),
         );
+        upd_public.insert("progress".into(), auto_progress.unwrap_or(Value::Null));
         let upd_val = Value::Object(upd_public);
         self.spectator.update_control(json!({"update": upd_val}));
         Ok((base, cfg, upd_val))
@@ -974,12 +1024,13 @@ impl DesktopController {
         let mirror_base = self.inner.lock().unwrap().mirror_http_base.clone();
 
         // Download & verify first so a failed download never interrupts an active match.
-        let staged = match download_verified_update_with_mirror(
+        let staged = match download_verified_update_with_progress(
             &manifest,
             &current_exe,
             &base,
             mirror_base.as_deref(),
             &self.public_key_b64,
+            Some(&|p| self.set_update_download_progress(p)),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -2900,5 +2951,36 @@ mod tests {
         );
         assert!(new_url.contains("players=0%2C1%2C2") || new_url.contains("players=0,1,2"));
         assert_eq!(new_sel, json!([0, 1, 2]));
+    }
+
+    #[test]
+    fn update_download_progress_exposed_and_cleared_on_state_transition() {
+        let st = SpectatorState::new(Some(HashMap::new()), false);
+        let env = FakeEnv::new(1000.0);
+        let ctrl = DesktopController::with_env(
+            st.clone(),
+            ClientSettings::default(),
+            env,
+            false,
+            PUBLIC_KEY_B64,
+        );
+
+        ctrl.set_update_auto_state("downloading", None);
+        ctrl.set_update_download_progress(DownloadProgress {
+            downloaded: 18_000_000,
+            total: 36_000_000,
+            speed_bps: 1_900_000,
+        });
+        let snap = st.snapshot();
+        assert_eq!(snap["update"]["auto_state"], json!("downloading"));
+        assert_eq!(snap["update"]["progress"]["pct"], json!(50));
+        assert_eq!(snap["update"]["progress"]["downloaded"], json!(18_000_000));
+        assert_eq!(snap["update"]["progress"]["total"], json!(36_000_000));
+        assert_eq!(snap["update"]["progress"]["speed_bps"], json!(1_900_000));
+
+        ctrl.set_update_auto_state("failed", Some("network timeout"));
+        let snap2 = st.snapshot();
+        assert_eq!(snap2["update"]["auto_state"], json!("failed"));
+        assert_eq!(snap2["update"]["progress"], Value::Null);
     }
 }

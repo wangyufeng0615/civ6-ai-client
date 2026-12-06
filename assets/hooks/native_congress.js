@@ -32,6 +32,7 @@ const congressComponent = new NativeFunction(base.add(0x26c770), 'pointer', ['in
 const congressPending = new Map();
 const castingDiscussion = new Map();
 let congressTransfer = null;
+let congressSegmentWaitHooked = false;
 
 function congressTurn() { return world.add(0xc0).readS32(); }
 function congressSegment() {
@@ -40,16 +41,63 @@ function congressSegment() {
   return null;
 }
 
+function hasOpenCongressPending() {
+  if (!armed) return false;
+  const seg = congressSegment();
+  if (seg === null) return false;
+  const turn = congressTurn();
+  for (const [id, ticket] of congressPending.entries()) {
+    if (controlled(id) && ticket.turn === turn && ticket.segment === seg) {
+      const player = congressPlayer(id);
+      if (!player.isNull() && player.add(0x258).readU8()) return true;
+    }
+  }
+  return false;
+}
+
+function resetCongressState() {
+  congressPending.clear();
+  castingDiscussion.clear();
+  congressTransfer = null;
+}
+
+function clearUnbuiltCongressTransfer() {
+  if (congressTransfer && !congressTransfer.built && !congressTransfer.received) {
+    congressTransfer = null;
+  }
+}
+
+// Keep TURNSEG_WORLDCONGRESS_1 / TURNSEG_WORLDCONGRESS_2 open while controlled AIs
+// have held ballots awaiting submission. Essential in Observer Mode (zero human players,
+// where stock HasPlayersPendingInCurrentSegment immediately returns false and resolves
+// Congress in <1ms with 0 votes for controlled AIs) and also prevents premature resolution
+// if a human clicks Submit before controlled AIs finish casting ballots.
+if (typeof civaiCongressSegmentWaitRva === 'number' && civaiCongressSegmentWaitRva > 0 &&
+    typeof civaiCongressSegmentWaitBytes === 'string' && civaiCongressSegmentWaitBytes.length > 0) {
+  check(civaiCongressSegmentWaitRva, civaiCongressSegmentWaitBytes);
+  const waitAddr = base.add(civaiCongressSegmentWaitRva);
+  const origHasWaiting = new NativeFunction(waitAddr, 'bool', []);
+  const holdCongressSegment = new NativeCallback(function () {
+    if (hasOpenCongressPending()) return 1;
+    return origHasWaiting();
+  }, 'bool', []);
+  callbacks.push(holdCongressSegment);
+  Interceptor.replace(waitAddr, holdCongressSegment);
+  congressSegmentWaitHooked = true;
+}
+
 for (const [entry,segment] of [[0x419a10,regularCongress],[0x412840,specialCongress]]) {
   const address = base.add(entry);
   const stock = new NativeFunction(address, 'void', ['pointer', 'pointer']);
   const hold = new NativeCallback(function (ai, congress) {
     const player = ai.add(0x90).readPointer();
     const id = player.add(0xd8).readS32();
-    if (controlled(id) && this.returnAddress.equals(base.add(0x94d0fd)) &&
+    const isObserverNoHold = !congressSegmentWaitHooked && (human === 1000 || human === -1);
+    if (!isObserverNoHold && controlled(id) && this.returnAddress.equals(base.add(0x94d0fd)) &&
         congressSegment() === segment && congressMajor(player) && player.add(0x258).readU8()) {
       const turn = congressTurn();
-      if (!congressPending.has(id)) {
+      const prev = congressPending.get(id);
+      if (!prev || prev.turn !== turn || prev.segment !== segment) {
         congressPending.set(id, {player:id, turn, segment});
         send({event:'congress_votes_held', player:id, turn, segment, caller:this.returnAddress.sub(base).toString()});
       }
@@ -138,14 +186,21 @@ Interceptor.attach(base.add(0x3c0e59), function () {
 });
 
 rpc.exports.pendingcongress = function () {
+  const seg = congressSegment();
+  const turn = congressTurn();
   return armed ? Array.from(congressPending.values()).map(ticket =>
-    ({...ticket, open:congressSegment()===ticket.segment, currentTurn:congressTurn()})) : [];
+    ({...ticket, open: seg === ticket.segment && turn === ticket.turn, currentTurn: turn})) : [];
 };
 
 rpc.exports.authorizecongress = function (id, turn, operation, values) {
+  const curTurn = congressTurn();
+  const curSeg = congressSegment();
+  if (congressTransfer && (congressTransfer.turn !== curTurn || congressTransfer.segment !== curSeg)) {
+    congressTransfer = null;
+  }
   const pending = congressPending.get(id);
-  if (!controlled(id) || !pending || pending.turn !== turn || congressTurn() !== turn ||
-      congressSegment() !== pending.segment || congressTransfer || !Array.isArray(values)) throw new Error('No matching Congress operation');
+  if (!controlled(id) || !pending || pending.turn !== turn || curTurn !== turn ||
+      curSeg !== pending.segment || congressTransfer || !Array.isArray(values)) throw new Error('No matching Congress operation');
   const isInt = value => Number.isInteger(value) && (value | 0) === value;
   let keys;
   if (operation === resolutionVote && pending.segment === regularCongress && values.length === resolutionKeys.length &&
@@ -177,6 +232,9 @@ rpc.exports.finishcongressrequest = function () {
   if (ticket.operation === submitCongress) {
     if (congressComponent(ticket.player).add(0x2cc).readS32() !== ticket.turn) throw new Error('Unconfirmed Congress submission');
     congressPending.delete(ticket.player);
+    if (!hasOpenCongressPending()) {
+      wake(1);
+    }
   }
   congressTransfer = null;
 };

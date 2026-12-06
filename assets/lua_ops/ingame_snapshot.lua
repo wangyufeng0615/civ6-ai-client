@@ -293,7 +293,7 @@ for _,u in p:GetUnits():Members()do
     -- Special target-based unit operations (only query targets when engine reports operation possible).
     local special={}
     local targetOps={'UNITOPERATION_SWAP_UNITS','UNITOPERATION_TELEPORT_TO_CITY','UNITOPERATION_AIR_ATTACK',
-      'UNITOPERATION_DEPLOY','UNITOPERATION_REBASE','UNITOPERATION_AIRLIFT','UNITOPERATION_PARADROP',
+      'UNITOPERATION_DEPLOY','UNITOPERATION_REBASE',
       'UNITOPERATION_COASTAL_RAID','UNITOPERATION_DESIGNATE_PARK','UNITOPERATION_PLANT_FOREST','UNITOPERATION_BUILD_ROUTE'}
     for _,opName in ipairs(targetOps) do
       local opRow=GameInfo.UnitOperations[opName]
@@ -381,35 +381,38 @@ for _,u in p:GetUnits():Members()do
         end
       end
     end
-    -- Heroes & Legends Mode: targeted Hero active abilities (strictly gated to UNIT_HERO_* units).
+    -- Target-based unit commands: Airlift, Paradrop, plus Heroes & Legends active abilities (gated to UNIT_HERO_*).
+    local specialCmds={}
+    local targetCmds={'UNITCOMMAND_AIRLIFT','UNITCOMMAND_PARADROP'}
     local heroUnitType=uRow and uRow.UnitType or nil
     if type(heroUnitType)=='string' and heroUnitType:find('UNIT_HERO_')==1 then
-      local heroTargetCmds={'UNITCOMMAND_KILL_WEAKER_UNIT','UNITCOMMAND_TRANSFORM_UNIT','UNITCOMMAND_RESTORE_UNIT_MOVES','UNITCOMMAND_NAVAL_GOLD_RAID'}
-      local hSpecial={}
-      for _,cName in ipairs(heroTargetCmds) do
-        local cmdRow=GameInfo.UnitCommands[cName]
-        if cmdRow then
-          local okPre,canPre=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,{},true)
-          if okPre and canPre==true then
-            local okF,fRes=pcall(UnitManager.GetCommandTargets,u,cmdRow.Hash)
-            local fPlots=okF and type(fRes)=='table' and fRes[UnitCommandResults.PLOTS]
-            if type(fPlots)=='table' and #fPlots>0 then
-              local targets=arr()
-              for _,idx in ipairs(fPlots) do
-                local pl=Map.GetPlotByIndex(idx)
-                if pl then
-                  local cp={[UnitCommandTypes.PARAM_X]=pl:GetX(),[UnitCommandTypes.PARAM_Y]=pl:GetY()}
-                  local okC,canC=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,cp,true)
-                  if okC and canC==true then targets[#targets+1]={x=pl:GetX(),y=pl:GetY()} end
-                end
+      for _,hc in ipairs({'UNITCOMMAND_KILL_WEAKER_UNIT','UNITCOMMAND_TRANSFORM_UNIT','UNITCOMMAND_RESTORE_UNIT_MOVES','UNITCOMMAND_NAVAL_GOLD_RAID'}) do
+        targetCmds[#targetCmds+1]=hc
+      end
+    end
+    for _,cName in ipairs(targetCmds) do
+      local cmdRow=GameInfo.UnitCommands[cName]
+      if cmdRow then
+        local okPre,canPre=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,{},true)
+        if okPre and canPre==true then
+          local okF,fRes=pcall(UnitManager.GetCommandTargets,u,cmdRow.Hash)
+          local fPlots=okF and type(fRes)=='table' and fRes[UnitCommandResults.PLOTS]
+          if type(fPlots)=='table' and #fPlots>0 then
+            local targets=arr()
+            for _,idx in ipairs(fPlots) do
+              local pl=Map.GetPlotByIndex(idx)
+              if pl and visibility:IsRevealed(pl:GetX(),pl:GetY()) then
+                local cp={[UnitCommandTypes.PARAM_X]=pl:GetX(),[UnitCommandTypes.PARAM_Y]=pl:GetY()}
+                local okC,canC=pcall(UnitManager.CanStartCommand,u,cmdRow.Hash,cp,true)
+                if okC and canC==true then targets[#targets+1]={x=pl:GetX(),y=pl:GetY()} end
               end
-              if #targets>0 then hSpecial[cName]=targets end
             end
+            if #targets>0 then specialCmds[cName]=targets end
           end
         end
       end
-      if next(hSpecial)~=nil then item.special_command_targets=hSpecial end
     end
+    if next(specialCmds)~=nil then item.special_command_targets=specialCmds end
   end
   if p:IsTurnActive() and GameInfo.Units[u:GetType()].MakeTradeRoute then
     local ok,options=pcall(tradeOptions,u)
@@ -482,10 +485,8 @@ for _,u in p:GetUnits():Members()do
     UNITOPERATION_HARVEST_RESOURCE=true,UNITOPERATION_REMOVE_FEATURE=true,
     UNITOPERATION_PILLAGE=true,UNITOPERATION_REPAIR=true,UNITOPERATION_PILLAGE_ROUTE=true,UNITOPERATION_REPAIR_ROUTE=true,
     UNITOPERATION_REMOVE_IMPROVEMENT=true,UNITOPERATION_CLEAR_CONTAMINATION=true,
-    UNITOPERATION_CONDEMN_HERETIC=true,UNITOPERATION_CONVERT_BARBARIANS=true,UNITOPERATION_EXCAVATE=true,
-    UNITOPERATION_TOURISM_BOMB=true,UNITOPERATION_PLUNDER_TRADE_ROUTE=true,
-    UNITOPERATION_BUILDING_PRODUCTION=true,UNITOPERATION_DISTRICT_PRODUCTION=true,
-    UNITOPERATION_PROJECT_PRODUCTION=true,UNITOPERATION_WONDER_PRODUCTION=true,
+    UNITOPERATION_CONVERT_BARBARIANS=true,UNITOPERATION_EXCAVATE=true,
+    UNITOPERATION_TOURISM_BOMB=true,
     UNITOPERATION_SPREAD_RELIGION=true,UNITOPERATION_REMOVE_HERESY=true,UNITOPERATION_RELIGIOUS_HEAL=true,
     UNITOPERATION_FOUND_RELIGION=true,UNITOPERATION_EVANGELIZE_BELIEF=true,UNITOPERATION_LAUNCH_INQUISITION=true,
   }
@@ -519,6 +520,9 @@ for _,u in p:GetUnits():Members()do
   local probeNoArgCmd={
     UNITCOMMAND_UPGRADE=true,UNITCOMMAND_DELETE=true,UNITCOMMAND_CANCEL=true,UNITCOMMAND_WAKE=true,
     UNITCOMMAND_ENTER_FORMATION=true,UNITCOMMAND_EXIT_FORMATION=true,UNITCOMMAND_ACTIVATE_GREAT_PERSON=true,
+    UNITCOMMAND_PROJECT_PRODUCTION=true,UNITCOMMAND_WONDER_PRODUCTION=true,
+    UNITCOMMAND_DISTRICT_PRODUCTION=true,UNITCOMMAND_BUILDING_PRODUCTION=true,
+    UNITCOMMAND_CONDEMN_HERETIC=true,UNITCOMMAND_PLUNDER_TRADE_ROUTE=true,
   }
   local _uRowCmd=GameInfo.Units[u:GetType()]
   local isHeroUnit=_uRowCmd and type(_uRowCmd.UnitType)=='string' and _uRowCmd.UnitType:find('UNIT_HERO_')==1

@@ -98,6 +98,22 @@ pub fn friendly_error(raw: &str) -> String {
 
     let hint: Option<&str> = if any(&["token quota exhausted", "quota exhausted"]) {
         Some("邀请码的额度已经用完了。请在内测群里联系管理员续额度。")
+    } else if any(&[
+        "upstreambalanceerror",
+        "insufficient balance",
+        "insufficient_balance",
+        "insufficient credits",
+        "insufficient_credits",
+        "credit_balance_exhausted",
+        "billing_hard_limit_reached",
+        "insufficient_quota",
+        "out of credits",
+        "credit balance is too low",
+        "exceeded your current quota",
+        "余额不足",
+    ]) || has_status(&low, "402")
+    {
+        Some("云端 AI 服务余额暂时不足，群主处理中，会尽快处理。当前托管会自动重试，充值恢复后将自动继续。")
     } else if any(&["token expired"]) {
         Some("邀请码已过期。请在内测群里联系管理员换一个新码。")
     } else if any(&["token disabled"]) {
@@ -500,6 +516,11 @@ mod tests {
         assert!(m.starts_with("邀请码无效"), "{m}");
         let m = friendly_error("WebSocket upgrade failed: HTTP 503: Server at maximum concurrent session capacity");
         assert!(m.starts_with("云端同时在跑的对局已经满了"), "{m}");
+        let m = friendly_error("UpstreamBalanceError: DeepSeek Decisions HTTP 402; no retry/fallback: Insufficient Balance");
+        assert!(m.contains("群主处理中"), "{m}");
+        assert!(m.contains("尽快处理"), "{m}");
+        let m = friendly_error("OpenAI Decisions HTTP 429: insufficient_quota");
+        assert!(m.contains("群主处理中"), "{m}");
     }
 
     #[test]

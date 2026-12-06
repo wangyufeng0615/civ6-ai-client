@@ -65,8 +65,8 @@ local out={
 }
 -- Cache static GameInfo lookup tables once per GameCore Lua VM to avoid ~15,000 SQLite lookups per snapshot.
 local GI=CIVAI_SNAP_GI_CACHE
-if not GI or not GI.continentsReady then
-  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},units={},continents={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true,continentsReady=true}
+if not GI or not GI.wondersReady then
+  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},wonders={},units={},continents={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true,continentsReady=true,wondersReady=true}
   for r in GameInfo.Terrains() do GI.terrains[r.Index]=r.TerrainType end
   for r in GameInfo.Features() do GI.features[r.Index]=r.FeatureType end
   pcall(function() for r in GameInfo.Continents() do GI.continents[r.Index]=r.ContinentType end end)
@@ -81,6 +81,7 @@ if not GI or not GI.continentsReady then
     if u.PrereqTech then local t=GI.techUnlocks[u.PrereqTech]; if not t then t={}; GI.techUnlocks[u.PrereqTech]=t end; t[#t+1]=u.UnitType end
   end
   for b in GameInfo.Buildings() do
+    if b.IsWonder then GI.wonders[b.Index]=b.BuildingType end
     if b.PrereqTech then local t=GI.techUnlocks[b.PrereqTech]; if not t then t={}; GI.techUnlocks[b.PrereqTech]=t end; t[#t+1]=b.BuildingType end
   end
   for d in GameInfo.Districts() do
@@ -285,11 +286,21 @@ for i=0,Map.GetPlotCount()-1 do
       tile.improvement_pillaged=impType and plot:IsImprovementPillaged() or false
       tile.route=plot:GetRouteType()
       tile.route_pillaged=tile.route>=0 and plot:IsRoutePillaged() or false
-      if tile.owner==pid and plot:GetDistrictType()>=0 then
+      if plot:GetDistrictType()>=0 then
         -- Base district type (a civilization's unique district counts as the one it replaces).
+        -- Emitted for own tiles and currently visible foreign tiles (strictly respecting fog of war).
         local base=GI.districts[plot:GetDistrictType()]
         if base and GI.districtBase[base] then base=GI.districtBase[base] end
-        tile.district=base
+        if base then tile.district=base end
+      end
+      local wt=plot.GetWonderType and plot:GetWonderType() or -1
+      if type(wt)=='number' and wt>=0 and GI.wonders[wt] then
+        if (not plot.IsWonderComplete) or plot:IsWonderComplete() then
+          tile.wonder=GI.wonders[wt]
+        end
+      end
+      if plot.IsNationalPark and plot:IsNationalPark() then
+        tile.national_park=true
       end
       if tile.owner==pid and not impType and plot:GetDistrictType()<0 then
         -- Engine terrain/feature/resource check plus the improvement's own tech/civic prerequisite; no ranking.

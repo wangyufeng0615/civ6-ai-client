@@ -47,6 +47,7 @@ function owner(manager){return manager.add(0x90).readPointer().add(0xd8).readS32
 function invalidate(reason){
   if(!armed)return;
   armed=false;grant=null;grants=[];nativeFallbackTurns.clear();invalidated=reason;
+  if(typeof resetCongressState==='function')resetCongressState();
   send({event:'context_invalidated',reason});
 }
 function controlled(id){
@@ -390,7 +391,7 @@ rpc.exports={
     grants=next;
     return grants.length;
   },
-  cleargrant(){grant=null;grants=[];},
+  cleargrant(){grant=null;grants=[];if(typeof clearUnbuiltCongressTransfer==='function')clearUnbuiltCongressTransfer();},
   allowgreatperson(player,person){
     if(!controlled(player)||!Number.isInteger(person))throw new Error('Invalid great person allowance');
     greatPersonAllowed.add(player+':'+person);
@@ -412,5 +413,5 @@ rpc.exports={
     return {active:roGuardActive,ready:roAirbagInstalled};
   },
   status,
-  disarm(){armed=false;grant=null;grants=[];nativeFallbackTurns.clear();for(const s of players.values())s.native_pass=false;roGuardActive=false;roLuaStates.clear();try{if(!invalidated)wake(1);}catch(_){}return {armed,grant,invalidated};}
+  disarm(){armed=false;grant=null;grants=[];nativeFallbackTurns.clear();for(const s of players.values())s.native_pass=false;roGuardActive=false;roLuaStates.clear();if(typeof resetCongressState==='function')resetCongressState();try{if(!invalidated)wake(1);}catch(_){}return {armed,grant,invalidated};}
 };

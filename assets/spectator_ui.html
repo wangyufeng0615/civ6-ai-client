@@ -245,10 +245,10 @@
     .note.warn { background: var(--warn-soft); }
     .note b { font-weight: 600; }
 
-    .pick-bar { display: flex; align-items: center; gap: 12px; }
+    .pick-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
     .pick-bar .cnt { font-size: 15px; color: var(--ink-2); }
     .pick-bar .seg { margin-left: auto; }
-    .civ-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 8px; }
+    .civ-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 8px; }
     .civ-row {
       display: grid; grid-template-columns: 20px minmax(0,1fr) auto; grid-template-rows: auto auto; column-gap: 12px;
       align-items: center; padding: 10px 14px; border: 1px solid var(--line-2); border-radius: 6px; cursor: pointer; background: var(--surface);
@@ -262,6 +262,9 @@
     .civ-row.sel .c-ctl { color: var(--accent); font-weight: 600; }
     .civ-row.human { cursor: default; background: var(--surface-2); border-style: dashed; }
     .civ-row.human:hover { border-color: var(--line-2); }
+    .civ-row.no-bonus { border-style: dashed; background: var(--surface-2); }
+    .civ-row.no-bonus.sel { border-color: var(--accent); background: var(--accent-soft); }
+    .civ-row.no-bonus .c-ctl { font-size: 13px; white-space: nowrap; }
     .opts { display: flex; gap: 16px; flex-wrap: wrap; }
     .opt { display: flex; flex-direction: column; gap: 6px; color: var(--ink-2); font-size: 14px; }
     .opt select { height: 38px; font-size: 15px; color: var(--ink); }
@@ -303,8 +306,14 @@
     th.n, td.n { text-align: right; }
     .t-civ { display: flex; align-items: center; gap: 8px; min-width: 0; }
     .t-civ i { width: 3px; height: 26px; border-radius: 2px; flex: none; }
+    .t-civ-h { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
     .t-civ b { display: block; font-weight: 600; white-space: nowrap; }
     .t-civ span { display: block; color: var(--mute); font-size: 13px; white-space: nowrap; }
+    .t-civ .tag-nb {
+      display: inline-block; padding: 0 5px; line-height: 17px; border-radius: 3px;
+      border: 1px solid var(--line-2); background: var(--surface-2); color: var(--mute);
+      font-size: 11px; font-weight: 400; cursor: help;
+    }
     .ctl { white-space: nowrap; font-size: 13px; color: var(--mute); }
     .ctl.ext { color: var(--accent); font-weight: 600; }
     .ctl.me { color: var(--ink); }
@@ -477,6 +486,7 @@
     <div class="banners">
       <div id="ann-banner" class="banner" role="status"></div>
       <div id="upd-banner" class="banner warn" role="status"></div>
+      <div id="balance-banner" class="banner warn" role="alert"></div>
       <div id="err-banner" class="banner err" role="alert"></div>
       <div id="victory-banner" class="banner ok" role="status"></div>
     </div>
@@ -673,6 +683,17 @@
 
   <div id="toast-banner" class="toast" role="status"></div>
 
+  <div id="balance-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="balance-modal-title">
+    <div class="modal-card">
+      <h3 id="balance-modal-title">云端 AI 余额暂时不足</h3>
+      <p id="balance-modal-body">云端 AI 服务账户余额暂时不足，群主处理中，会尽快处理。当前托管已暂停并会自动重试，充值恢复后将自动继续，无需关闭游戏。</p>
+      <div class="modal-actions">
+        <button id="btn-balance-retry" class="btn" data-action="retry-session" type="button">立即重试</button>
+        <button id="btn-balance-ok" class="btn primary" data-action="close-balance-modal" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+
   <div id="exit-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="exit-modal-title">
     <div class="modal-card">
       <h3 id="exit-modal-title">退出客户端？</h3>
@@ -734,9 +755,11 @@
     const planArrivedAt = new Map();
 
     let dismissedFatalError = '';
+    let seenBalancePopupSeq = 0;
+    let seenBalanceRecoveredSeq = 0;
     let toastTimer = null;
 
-    let sigCivGrid = '', sigUpdBanner = '', sigChart = '', sigTable = '', sigFeed = '', sigDist = '', sigCivFilters = '', sigHosts = '';
+    let sigCivGrid = '', sigPresets = '', sigUpdBanner = '', sigChart = '', sigTable = '', sigFeed = '', sigDist = '', sigCivFilters = '', sigHosts = '';
     let chartCtx = null;
     const colorOf = new Map();
 
@@ -969,6 +992,20 @@
     }
     function openExitModal() { $('exit-modal').classList.add('show'); $('btn-cancel-exit').focus(); }
     function closeExitModal() { $('exit-modal').classList.remove('show'); }
+    function openBalanceModal(title, body) {
+      $('balance-modal-title').textContent = title || '云端 AI 余额暂时不足';
+      $('balance-modal-body').textContent = body || '云端 AI 服务账户余额暂时不足，群主处理中，会尽快处理。当前托管已暂停并会自动重试，充值恢复后将自动继续，无需关闭游戏。';
+      $('balance-modal').classList.add('show');
+      $('btn-balance-ok').focus();
+    }
+    function closeBalanceModal() { $('balance-modal').classList.remove('show'); }
+    async function handleRetrySession(btn) {
+      try {
+        await withBusy(btn, '重试中', async () => { await postApi('/api/session/retry', {}, true); });
+        closeBalanceModal();
+        await refresh(true);
+      } catch (e) { showToast(e.message); }
+    }
     async function performShutdown(btn) {
       try {
         isShuttingDown = true;
@@ -981,13 +1018,59 @@
     }
 
     // Picker
+    const HIGH_DIFFICULTIES = new Set([
+      'DIFFICULTY_KING', 'DIFFICULTY_EMPEROR', 'DIFFICULTY_IMMORTAL', 'DIFFICULTY_DEITY',
+    ]);
+    function isHighDifficultyGame(data) {
+      const g = (data && data.game) || {};
+      const diff = String(g.difficulty || (data && data.difficulty) || '').trim().toUpperCase();
+      return HIGH_DIFFICULTIES.has(diff);
+    }
+    function isOriginHumanSeat(p, data) {
+      if (!p) return false;
+      if (p.human) return true;
+      const g = (data && data.game) || {};
+      const ohid = g.origin_human_id != null ? Number(g.origin_human_id)
+        : (data && data.origin_human_id != null ? Number(data.origin_human_id) : null);
+      return ohid != null && Number(p.id) === ohid;
+    }
+    function isNoBonusSeat(p, data) {
+      if (!p) return false;
+      if (typeof p.no_ai_bonus === 'boolean') return p.no_ai_bonus;
+      return isHighDifficultyGame(data) && isOriginHumanSeat(p, data);
+    }
+    function civCardCtlLabel(p, isObs, isSel, data) {
+      const isLockedHuman = !isObs && !!(p && p.human);
+      if (isLockedHuman) return '你自己';
+      if (isNoBonusSeat(p, data)) return isSel ? '无难度加成 · 外置 AI' : '无难度加成 · 原版 AI';
+      if (isOriginHumanSeat(p, data)) return isSel ? '原玩家位 · 外置 AI' : '原玩家位 · 原版 AI';
+      return isSel ? '外置 AI' : '原版 AI';
+    }
+    function renderPresets(data) {
+      const isObs = $('sel-scenario').value === 'observer';
+      const highObs = isObs && isHighDifficultyGame(data);
+      const nextSig = highObs ? 'obs-high' : 'std';
+      if (nextSig === sigPresets) return;
+      sigPresets = nextSig;
+      $('presets').innerHTML = highObs
+        ? '<button data-preset="fair_half" type="button">公平对照（半数）</button>' +
+          '<button data-preset="ai_all" type="button">全部电脑位</button>' +
+          '<button data-preset="all_with_0" type="button">含0号位全选</button>' +
+          '<button data-preset="none" type="button">全不选</button>'
+        : '<button data-preset="all" type="button">全选</button>' +
+          '<button data-preset="top1" type="button">只选分数最高的</button>' +
+          '<button data-preset="none" type="button">全不选</button>';
+    }
     function updateStartControls() {
       const btn = $('btn-start');
       const hint = $('start-hint');
       const n = selectedIds.size;
       const g = (latestState && latestState.game) || {};
-      const aiCount = (g.players || []).filter(p => !p.human && p.alive && p.id < 62).length;
-      $('sel-count').textContent = g.status === 'ingame_ready' ? `已选 ${n} 个，共 ${aiCount} 个电脑文明` : '';
+      const isObs = $('sel-scenario').value === 'observer';
+      const visible = (g.players || []).filter(p => p.alive && p.id < 62);
+      const denom = isObs ? visible.length : visible.filter(p => !p.human).length;
+      const unitLabel = isObs ? '个文明' : '个电脑文明';
+      $('sel-count').textContent = g.status === 'ingame_ready' ? `已选 ${n} 个，共 ${denom} ${unitLabel}` : '';
       const tokenOk = !!(latestState && latestState.token_configured);
       const upd = (latestState && latestState.update) || {};
       let msg = '';
@@ -1000,17 +1083,36 @@
     }
     function pickPreset(mode) {
       const isObs = $('sel-scenario').value === 'observer';
-      const players = ((latestState && latestState.game && latestState.game.players) || []).filter(p => (isObs || !p.human) && p.alive && p.id < 62);
+      const allAlive = ((latestState && latestState.game && latestState.game.players) || []).filter(p => p.alive && p.id < 62);
+      const players = isObs ? allAlive : allAlive.filter(p => !p.human);
+      const fairAi = allAlive
+        .filter(p => !isNoBonusSeat(p, latestState) && !isOriginHumanSeat(p, latestState))
+        .sort((a, b) => a.id - b.id);
       selectedIds.clear();
-      if (mode === 'all') players.forEach(p => selectedIds.add(p.id));
-      else if (mode === 'top1' && players.length) selectedIds.add([...players].sort((a, b) => (b.score || 0) - (a.score || 0))[0].id);
+      if (mode === 'fair_half') {
+        const src = fairAi.length ? fairAi : players;
+        if (src.length) {
+          const half = Math.max(1, Math.floor(src.length / 2));
+          src.slice(0, half).forEach(p => selectedIds.add(p.id));
+        }
+      } else if (mode === 'ai_all') {
+        const src = fairAi.length ? fairAi : players;
+        src.forEach(p => selectedIds.add(p.id));
+      } else if (mode === 'all_with_0') {
+        allAlive.forEach(p => selectedIds.add(p.id));
+      } else if (mode === 'all') {
+        players.forEach(p => selectedIds.add(p.id));
+      } else if (mode === 'top1' && players.length) {
+        selectedIds.add([...players].sort((a, b) => (b.score || 0) - (a.score || 0))[0].id);
+      }
       hasInitializedSelection = true;
       sigCivGrid = '';
       renderCivGrid(latestState);
     }
-    function civGridSignature(visible) {
+    function civGridSignature(visible, data) {
       const scen = $('sel-scenario').value;
-      return scen + '::' + visible.map(p => `${p.id}:${p.score ?? 0}:${p.human ? 1 : 0}:${selectedIds.has(p.id) ? 1 : 0}:${p.civ_zh}`).join('|');
+      const hi = isHighDifficultyGame(data) ? 1 : 0;
+      return `${scen}:${hi}::` + visible.map(p => `${p.id}:${p.score ?? 0}:${p.human ? 1 : 0}:${isNoBonusSeat(p, data) ? 1 : 0}:${isOriginHumanSeat(p, data) ? 1 : 0}:${selectedIds.has(p.id) ? 1 : 0}:${p.civ_zh}`).join('|');
     }
     function applyScenarioAndRoute(scenario, route) {
       const selScen = $('sel-scenario');
@@ -1025,7 +1127,7 @@
       const g = (data && data.game) || {};
       const ready = g.status === 'ingame_ready';
       if (!ready) {
-        hasInitializedSelection = false; lastLobbySig = ''; sigCivGrid = '';
+        hasInitializedSelection = false; lastLobbySig = ''; sigCivGrid = ''; sigPresets = '';
         updateStartControls();
         return;
       }
@@ -1047,17 +1149,17 @@
       const isObs = $('sel-scenario').value === 'observer';
       const validSet = new Set((isObs ? visible : aiList).map(p => p.id));
       for (const id of Array.from(selectedIds)) if (!validSet.has(id)) selectedIds.delete(id);
+      renderPresets(data);
       updateStartControls();
-      const nextSig = civGridSignature(visible);
+      const nextSig = civGridSignature(visible, data);
       if (nextSig === sigCivGrid) return;
       sigCivGrid = nextSig;
       $('civ-grid').innerHTML = visible.map(p => {
         const isLockedHuman = !isObs && !!p.human;
         const isSel = !isLockedHuman && selectedIds.has(p.id);
-        const ctlLabel = isLockedHuman
-          ? '你自己'
-          : (p.human ? (isSel ? '原玩家位 · 外置 AI' : '原玩家位 · 原版 AI') : (isSel ? '外置 AI' : '原版 AI'));
-        return `<label class="civ-row${isLockedHuman ? ' human' : ''}${isSel ? ' sel' : ''}" data-civ-card="${p.id}">
+        const noBonus = isNoBonusSeat(p, data);
+        const ctlLabel = civCardCtlLabel(p, isObs, isSel, data);
+        return `<label class="civ-row${isLockedHuman ? ' human' : ''}${!isLockedHuman && noBonus ? ' no-bonus' : ''}${isSel ? ' sel' : ''}" data-civ-card="${p.id}">
           <input type="checkbox" data-civ-id="${p.id}" ${isSel ? 'checked' : ''} ${isLockedHuman ? 'disabled' : ''} />
           <span class="c-name">${esc(p.civ_zh || ('文明 ' + p.id))}</span>
           <span class="c-leader">${esc(p.leader_zh || '')}</span>
@@ -1203,8 +1305,11 @@
         const pct = Math.round((Number(p.score || 0) / maxScore) * 100);
         const vic = (p.victory_pills || []).map(x => `<span>${esc(x)}</span>`).join('');
         const ext = p.role_zh === '外部 AI';
+        const nbTag = p.no_ai_bonus === true && role.cls !== 'me'
+          ? '<span class="tag-nb" title="原玩家席位，高难度下无 AI 产值与开局兵力加成">无加成</span>'
+          : '';
         return `<tr class="${ext ? 'ext' : ''}">
-          <td><div class="t-civ"><i style="background:${civColor(p.id)}"></i><div><b>${esc(p.civ_zh || ('文明 ' + p.id))}</b><span>${esc(p.leader_zh || '')}</span></div></div></td>
+          <td><div class="t-civ"><i style="background:${civColor(p.id)}"></i><div><div class="t-civ-h"><b>${esc(p.civ_zh || ('文明 ' + p.id))}</b>${nbTag}</div><span>${esc(p.leader_zh || '')}</span></div></div></td>
           <td class="stc">${ext
             ? `<div class="sx" data-pid="${p.id}" data-k="quick"><i class="sd"></i><span class="sl">快速</span><span class="sv"></span></div><div class="sx" data-pid="${p.id}" data-k="deep"><i class="sd"></i><span class="sl">深度</span><span class="sv"></span></div>`
             : `<span class="ctl ${role.cls}">${role.text}</span>`}</td>
@@ -1352,6 +1457,7 @@
       const s = String(d.status_zh || '');
       if (d.fatal_error) return ['err', '已中止', s];
       if (d.budget_fallback) return ['warn', '额度用尽', d.budget_fallback];
+      if (d.upstream_balance && d.upstream_balance.paused) return ['warn', '余额不足 · 等待恢复', s || d.upstream_balance.message_zh || ''];
       if (!d.running) return ['', '未托管', ''];
       if (/重连|重试|繁忙|波动|切换/.test(s)) {
         const m = s.match(/\((\d+\/\d+)\)/);
@@ -1468,6 +1574,44 @@
       ingame_ready: ['ok', `第 ${g.turn ?? '?'} 回合`, ''],
     }[g.status] || ['', '检测中', '']);
 
+    function renderBalanceBanner(data) {
+      const el = $('balance-banner');
+      if (!el) return;
+      const bal = data && data.upstream_balance;
+      if (bal && bal.paused) {
+        const title = bal.title_zh || (bal.mode === 'byok' ? '自带 API 账户余额不足' : '云端 AI 余额暂时不足');
+        const msg = bal.message_zh || '云端 AI 服务账户余额暂时不足，群主处理中，会尽快处理。当前托管已暂停并会自动重试，充值恢复后将自动继续，无需关闭游戏。';
+        const attempt = Number(bal.attempt || 1);
+        let suffix = '';
+        if (bal.retrying) {
+          suffix = `（正在第 ${attempt} 次重试...）`;
+        } else if (bal.next_retry_at_ms) {
+          const rem = Math.max(0, Math.ceil((Number(bal.next_retry_at_ms) - Date.now()) / 1000));
+          suffix = rem > 0 ? `（${rem} 秒后自动重试 · 第 ${attempt} 次）` : `（即将自动重试 · 第 ${attempt} 次）`;
+        } else if (bal.retry_in_sec) {
+          suffix = `（${Number(bal.retry_in_sec)} 秒后自动重试 · 第 ${attempt} 次）`;
+        }
+        el.className = 'banner warn show';
+        el.innerHTML = `<span class="banner-body"><b>${esc(title)}</b>：${esc(msg)} <span class="num">${esc(suffix)}</span></span>` +
+          `<button class="btn primary" data-action="retry-session" type="button">立即重试</button>` +
+          `<button class="btn danger" data-action="stop-session" type="button">停止托管</button>`;
+        const pseq = Number(bal.popup_seq || 0);
+        if (pseq > seenBalancePopupSeq) {
+          seenBalancePopupSeq = pseq;
+          openBalanceModal(title, msg);
+        }
+      } else {
+        el.className = 'banner warn';
+        el.innerHTML = '';
+        if ($('balance-modal').classList.contains('show')) closeBalanceModal();
+        const rseq = Number((bal && bal.recovered_seq) || 0);
+        if (bal && bal.recovered && rseq > seenBalanceRecoveredSeq) {
+          seenBalanceRecoveredSeq = rseq;
+          showToast(bal.message_zh || '云端 AI 账户余额已恢复，托管已自动继续！', 5000);
+        }
+      }
+    }
+
     // Master render
     function renderAll(data) {
       const ver = 'v' + (data.app_version || '0.0.1');
@@ -1564,6 +1708,7 @@
       else annEl.classList.remove('show');
 
       if (data.fatal_error && data.fatal_error !== dismissedFatalError) showErr('托管已中止：' + data.fatal_error);
+      renderBalanceBanner(data);
 
       const vb = $('victory-banner');
       if (data.victory && data.victory.won) {
@@ -1721,6 +1866,8 @@
         else if (act === 'restart-game') handleRestartGame(a);
         else if (act === 'refresh-game') handleRefreshGame(a);
         else if (act === 'start-session') handleStartSession(a);
+        else if (act === 'retry-session') handleRetrySession(a);
+        else if (act === 'close-balance-modal') closeBalanceModal();
         else if (act === 'stop-session') handleStopSession(a);
         else if (act === 'toggle-plans') { plansOpen = !plansOpen; if (latestState) renderFeed(latestState, true); }
         else if (act === 'more-events') { visibleEventLimit += 60; if (latestState) renderFeed(latestState, true); }
@@ -1752,6 +1899,7 @@
         return;
       }
       if (evt.target === $('exit-modal')) closeExitModal();
+      if (evt.target === $('balance-modal')) closeBalanceModal();
     });
 
     $('settings-form').addEventListener('submit', handleSaveSettings);
@@ -1761,7 +1909,8 @@
       const val = evt.target.value;
       const isTd = val === 'tower_defense_t25' || val === 'tower_defense_now';
       $('route-wrap').hidden = isTd;
-      if (isTd || val === 'observer') pickPreset('all');
+      if (isTd) pickPreset('all');
+      else if (val === 'observer') pickPreset(isHighDifficultyGame(latestState) ? 'fair_half' : 'all');
       else { sigCivGrid = ''; renderCivGrid(latestState); }
     });
     $('civ-grid').addEventListener('change', evt => {
@@ -1770,10 +1919,15 @@
       const id = Number(cb.dataset.civId);
       if (cb.checked) selectedIds.add(id); else selectedIds.delete(id);
       hasInitializedSelection = true;
-      const row = cb.closest('[data-civ-card]');
-      if (row) { row.classList.toggle('sel', cb.checked); row.querySelector('.c-ctl').textContent = cb.checked ? '外置 AI' : '原版 AI'; }
       const visible = ((latestState && latestState.game && latestState.game.players) || []).filter(p => p.id < 62 && p.alive);
-      sigCivGrid = civGridSignature(visible);
+      const p = visible.find(x => x.id === id);
+      const isObs = $('sel-scenario').value === 'observer';
+      const row = cb.closest('[data-civ-card]');
+      if (row) {
+        row.classList.toggle('sel', cb.checked);
+        row.querySelector('.c-ctl').textContent = civCardCtlLabel(p, isObs, cb.checked, latestState);
+      }
+      sigCivGrid = civGridSignature(visible, latestState);
       updateStartControls();
     });
 
@@ -1791,6 +1945,7 @@
     document.addEventListener('keydown', evt => {
       if (evt.key === 'Escape') {
         if ($('exit-modal').classList.contains('show')) closeExitModal();
+        if ($('balance-modal').classList.contains('show')) closeBalanceModal();
       }
     });
     window.addEventListener('storage', evt => {
@@ -1805,7 +1960,12 @@
       else if (!isShuttingDown) refresh(false).then(schedulePoll);
     });
 
-    setInterval(() => { if (!document.hidden && latestState && view === 'live') renderHosts(latestState); }, 1000);
+    setInterval(() => {
+      if (!document.hidden && latestState) {
+        if (view === 'live') renderHosts(latestState);
+        if (latestState.upstream_balance && latestState.upstream_balance.paused) renderBalanceBanner(latestState);
+      }
+    }, 1000);
 
     syncThemeButton();
     refresh(true).then(schedulePoll);

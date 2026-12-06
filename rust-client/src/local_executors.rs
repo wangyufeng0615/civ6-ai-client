@@ -42,10 +42,49 @@ const UI_ACTION_KINDS: &[&str] = &[
     "player_operation",
 ];
 const GREAT_PERSON_AWARDS: &[&str] = &["RECRUIT_GREAT_PERSON", "PATRONIZE_GREAT_PERSON"];
-const ESPIONAGE_TARGET_OPS: &[&str] = &[
+pub(crate) const ESPIONAGE_TARGET_OPS: &[&str] = &[
+    "UNITOPERATION_SPY_BREACH_DAM",
     "UNITOPERATION_SPY_COUNTERSPY",
+    "UNITOPERATION_SPY_DISRUPT_ROCKETRY",
+    "UNITOPERATION_SPY_FABRICATE_SCANDAL",
+    "UNITOPERATION_SPY_FOMENT_UNREST",
+    "UNITOPERATION_SPY_GAIN_SOURCES",
+    "UNITOPERATION_SPY_GREAT_WORK_HEIST",
+    "UNITOPERATION_SPY_LISTENING_POST",
+    "UNITOPERATION_SPY_NEUTRALIZE_GOVERNOR",
+    "UNITOPERATION_SPY_RECRUIT_PARTISANS",
+    "UNITOPERATION_SPY_SABOTAGE_PRODUCTION",
+    "UNITOPERATION_SPY_SIPHON_FUNDS",
+    "UNITOPERATION_SPY_STEAL_TECH_BOOST",
     "UNITOPERATION_SPY_TRAVEL_NEW_CITY",
 ];
+
+/// Normalize the 8 Civ 6 `UnitCommands` that older servers may still send with legacy
+/// `UNITOPERATION_*` names (and/or `kind="unit_operation"`). Verified against `DebugGameplay.sqlite`:
+/// all 8 exist only in `UnitCommands` and not in `UnitOperations`.
+pub(crate) fn normalize_unit_action<'a>(kind: &'a str, op: &'a str) -> (&'a str, &'a str) {
+    if kind != "unit_operation" && kind != "unit_command" {
+        return (kind, op);
+    }
+    let aliased = match op {
+        "UNITOPERATION_PROJECT_PRODUCTION" => Some("UNITCOMMAND_PROJECT_PRODUCTION"),
+        "UNITOPERATION_WONDER_PRODUCTION" => Some("UNITCOMMAND_WONDER_PRODUCTION"),
+        "UNITOPERATION_DISTRICT_PRODUCTION" => Some("UNITCOMMAND_DISTRICT_PRODUCTION"),
+        "UNITOPERATION_BUILDING_PRODUCTION" => Some("UNITCOMMAND_BUILDING_PRODUCTION"),
+        "UNITOPERATION_CONDEMN_HERETIC" => Some("UNITCOMMAND_CONDEMN_HERETIC"),
+        "UNITOPERATION_PLUNDER_TRADE_ROUTE" => Some("UNITCOMMAND_PLUNDER_TRADE_ROUTE"),
+        "UNITOPERATION_AIRLIFT" => Some("UNITCOMMAND_AIRLIFT"),
+        "UNITOPERATION_PARADROP" => Some("UNITCOMMAND_PARADROP"),
+        _ => None,
+    };
+    if let Some(cmd) = aliased {
+        return ("unit_command", cmd);
+    }
+    if kind == "unit_operation" && op.starts_with("UNITCOMMAND_") {
+        return ("unit_command", op);
+    }
+    (kind, op)
+}
 const PLAYER_EXCLUDED: &[&str] = &["EXECUTE_SCRIPT", "START_OBSERVER_MODE"];
 
 const GUARD_FN_LUA: &str = concat!(
@@ -127,7 +166,7 @@ pub fn unit_param_lua(arg: &Value) -> Result<String, String> {
                 return Ok(format!("assert(GameInfo.Districts[{}]).Hash", lua_string(val_str)))
             }
             "PARAM_IMPROVEMENT_TYPE" => {
-                return Ok(format!("assert(GameInfo.Improvements[{}]).Index", lua_string(val_str)))
+                return Ok(format!("assert(GameInfo.Improvements[{}]).Hash", lua_string(val_str)))
             }
             "PARAM_PROJECT_TYPE" => {
                 return Ok(format!("assert(GameInfo.Projects[{}]).Hash", lua_string(val_str)))
@@ -360,8 +399,9 @@ fn ui_action_lua(a: &Value, player: i64, human: i64) -> Result<String, String> {
     }
     if kind == "unit_operation" || kind == "unit_command" {
         let uid = req_i64(a.get("unit_id"), "unit_id")?;
-        let op = req_str(a.get("operation"), "operation")?;
-        let is_cmd = kind == "unit_command";
+        let raw_op = req_str(a.get("operation"), "operation")?;
+        let (norm_kind, op) = normalize_unit_action(kind, raw_op);
+        let is_cmd = norm_kind == "unit_command";
         let (enum_name, table, method) = if is_cmd {
             ("UnitCommandTypes", "UnitCommands", "Command")
         } else {
@@ -438,8 +478,9 @@ fn ui_action_lua_soft(a: &Value, player: i64, human: i64) -> Result<String, Stri
     }
     if kind == "unit_operation" || kind == "unit_command" {
         let uid = req_i64(a.get("unit_id"), "unit_id")?;
-        let op = req_str(a.get("operation"), "operation")?;
-        let is_cmd = kind == "unit_command";
+        let raw_op = req_str(a.get("operation"), "operation")?;
+        let (norm_kind, op) = normalize_unit_action(kind, raw_op);
+        let is_cmd = norm_kind == "unit_command";
         let (enum_name, table, method) = if is_cmd {
             ("UnitCommandTypes", "UnitCommands", "Command")
         } else {
@@ -658,8 +699,15 @@ pub fn is_batchable_wave_action(action: &Value) -> bool {
     let Some(obj) = action.as_object() else {
         return false;
     };
-    let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let op = obj.get("operation").and_then(|v| v.as_str());
+    let raw_kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_op = obj.get("operation").and_then(|v| v.as_str());
+    let (kind, op) = match raw_op {
+        Some(o) => {
+            let (nk, no) = normalize_unit_action(raw_kind, o);
+            (nk, Some(no))
+        }
+        None => (raw_kind, None),
+    };
     match kind {
         "unit_operation" => {
             if obj.get("target_unit_id").map(|v| !v.is_null()).unwrap_or(false)
@@ -761,8 +809,9 @@ pub fn inspect_wave_actions(
         if !is_batchable_wave_action(act) {
             break;
         }
-        let kind = act.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        let op = act.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_kind = act.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_op = act.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+        let (kind, op) = normalize_unit_action(raw_kind, raw_op);
         let empty_slice: &[Value] = &[];
         let params_slice = act
             .get("parameters")
@@ -1046,8 +1095,9 @@ pub fn inspect_request(
     action: &Value,
     state_meta: &Value,
 ) -> Result<Value, String> {
-    let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    let (kind, op) = normalize_unit_action(raw_kind, raw_op);
     if kind == "unit_operation" && op == "UNITOPERATION_MOVE_TO" {
         if let Some(combined) = inspect_move_combined(t, action, state_meta)? {
             return Ok(combined);
@@ -1306,8 +1356,9 @@ struct FastItem {
 /// Anything else (founding, purchases, governments, policies, player ops, GP activation) keeps the
 /// one-request-per-call path.
 fn is_fast_batch_action(action: &Value) -> bool {
-    let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-    let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+    let (kind, op) = normalize_unit_action(raw_kind, raw_op);
     match kind {
         "unit_operation" => !ESPIONAGE_TARGET_OPS.contains(&op),
         "unit_command" => op != "UNITCOMMAND_ACTIVATE_GREAT_PERSON",
@@ -2063,7 +2114,7 @@ print("CIVAI_JSON|"..CivAIEncode({{id=assert(DiplomacyManager.FindOpenSessionID(
                 r#"{}
 local actorID={actor};local player=assert(Players[actorID])
 assert(player:IsAlive() and player:IsMajor() and not player:IsHuman() and not player:IsTurnActive(),"Expected living nonhuman Congress participant")
-assert(Game.GetCurrentGameTurn()=={turn} and ((AutoplayManager and AutoplayManager.IsActive()) or (Players[{human}] and Players[{human}]:IsTurnActive())),"Congress turn changed")
+assert(Game.GetCurrentGameTurn()=={turn},"Congress turn changed")
 local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
 "#,
                 guard_lua(gid, human)?
@@ -2732,5 +2783,231 @@ mod tests {
         assert!(out.contains_key(&0), "first move is batched");
         assert!(!out.contains_key(&1), "second move whose intermediate path crosses first move's dest plot must split out");
         assert!(!out.contains_key(&2), "later moves after split await live inspect");
+    }
+
+    #[test]
+    fn normalize_unit_action_maps_all_eight_legacy_unit_commands() {
+        let pairs = [
+            ("UNITOPERATION_PROJECT_PRODUCTION", "UNITCOMMAND_PROJECT_PRODUCTION"),
+            ("UNITOPERATION_WONDER_PRODUCTION", "UNITCOMMAND_WONDER_PRODUCTION"),
+            ("UNITOPERATION_DISTRICT_PRODUCTION", "UNITCOMMAND_DISTRICT_PRODUCTION"),
+            ("UNITOPERATION_BUILDING_PRODUCTION", "UNITCOMMAND_BUILDING_PRODUCTION"),
+            ("UNITOPERATION_CONDEMN_HERETIC", "UNITCOMMAND_CONDEMN_HERETIC"),
+            ("UNITOPERATION_PLUNDER_TRADE_ROUTE", "UNITCOMMAND_PLUNDER_TRADE_ROUTE"),
+            ("UNITOPERATION_AIRLIFT", "UNITCOMMAND_AIRLIFT"),
+            ("UNITOPERATION_PARADROP", "UNITCOMMAND_PARADROP"),
+        ];
+        for (legacy, canonical) in pairs {
+            assert_eq!(
+                normalize_unit_action("unit_operation", legacy),
+                ("unit_command", canonical)
+            );
+            assert_eq!(
+                normalize_unit_action("unit_command", legacy),
+                ("unit_command", canonical)
+            );
+            assert_eq!(
+                normalize_unit_action("unit_operation", canonical),
+                ("unit_command", canonical)
+            );
+            assert_eq!(
+                normalize_unit_action("unit_command", canonical),
+                ("unit_command", canonical)
+            );
+        }
+        assert_eq!(
+            normalize_unit_action("unit_operation", "UNITOPERATION_MOVE_TO"),
+            ("unit_operation", "UNITOPERATION_MOVE_TO")
+        );
+        assert_eq!(
+            normalize_unit_action("player_operation", "WORLD_CONGRESS_RESOLUTION_VOTE"),
+            ("player_operation", "WORLD_CONGRESS_RESOLUTION_VOTE")
+        );
+    }
+
+    #[test]
+    fn legacy_unit_command_aliases_emit_unit_command_lua_and_inspect() {
+        use std::collections::BTreeMap;
+        struct MockTuner {
+            calls: Vec<(String, String)>,
+            st: BTreeMap<i32, String>,
+        }
+        impl TunerExec for MockTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.st }
+            fn execute_with_timeout(&mut self, code: &str, ctx: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                self.calls.push((ctx.to_string(), code.to_string()));
+                Ok(vec![r#"CIVAI_JSON|{"can_start":true}"#.to_string()])
+            }
+        }
+        let proj = json!({
+            "kind": "unit_operation",
+            "unit_id": 42,
+            "operation": "UNITOPERATION_PROJECT_PRODUCTION",
+            "parameters": []
+        });
+        let airlift = json!({
+            "kind": "unit_operation",
+            "unit_id": 43,
+            "operation": "UNITOPERATION_AIRLIFT",
+            "parameters": [{"key": "PARAM_X", "value": 10}, {"key": "PARAM_Y", "value": 20}]
+        });
+        for (act, expected_cmd) in [
+            (&proj, "UNITCOMMAND_PROJECT_PRODUCTION"),
+            (&airlift, "UNITCOMMAND_AIRLIFT"),
+        ] {
+            let strict = ui_action_lua(act, 2, 0).unwrap();
+            let soft = ui_action_lua_soft(act, 2, 0).unwrap();
+            for lua in [&strict, &soft] {
+                assert!(lua.contains(&format!("GameInfo.UnitCommands[\"{expected_cmd}\"]")), "{lua}");
+                assert!(lua.contains("UnitManager.CanStartCommand"), "{lua}");
+                assert!(lua.contains("UnitManager.RequestCommand"), "{lua}");
+                assert!(!lua.contains("UnitManager.RequestOperation"), "{lua}");
+                assert!(!lua.contains("GameInfo.UnitOperations"), "{lua}");
+            }
+        }
+        assert!(ui_action_lua(&airlift, 2, 0).unwrap().contains("UnitCommandTypes[\"PARAM_X\"]"));
+
+        let mut t = MockTuner { calls: vec![], st: BTreeMap::new() };
+        let meta = json!({"game_id": "CivAI_cmd", "turn": 50, "player_id": 2, "human_player_id": 0});
+        let res = inspect_request(&mut t, &proj, &meta).unwrap();
+        assert_eq!(res["source"], json!("UnitManager.CanStartCommand"));
+        assert_eq!(res["can_start"], json!(true));
+        assert!(t.calls[0].1.contains(r#"GameInfo.UnitCommands["UNITCOMMAND_PROJECT_PRODUCTION"]"#));
+    }
+
+    #[test]
+    fn espionage_target_ops_cover_all_14_spy_ops_and_bypass_preflight_and_fast_batch() {
+        use std::collections::BTreeMap;
+        struct NeverCalledTuner(BTreeMap<i32, String>);
+        impl TunerExec for NeverCalledTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.0 }
+            fn execute_with_timeout(&mut self, _: &str, _: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                panic!("Tuner must not be called for espionage target op inspect_request");
+            }
+        }
+        let expected_ops = [
+            "UNITOPERATION_SPY_BREACH_DAM",
+            "UNITOPERATION_SPY_COUNTERSPY",
+            "UNITOPERATION_SPY_DISRUPT_ROCKETRY",
+            "UNITOPERATION_SPY_FABRICATE_SCANDAL",
+            "UNITOPERATION_SPY_FOMENT_UNREST",
+            "UNITOPERATION_SPY_GAIN_SOURCES",
+            "UNITOPERATION_SPY_GREAT_WORK_HEIST",
+            "UNITOPERATION_SPY_LISTENING_POST",
+            "UNITOPERATION_SPY_NEUTRALIZE_GOVERNOR",
+            "UNITOPERATION_SPY_RECRUIT_PARTISANS",
+            "UNITOPERATION_SPY_SABOTAGE_PRODUCTION",
+            "UNITOPERATION_SPY_SIPHON_FUNDS",
+            "UNITOPERATION_SPY_STEAL_TECH_BOOST",
+            "UNITOPERATION_SPY_TRAVEL_NEW_CITY",
+        ];
+        assert_eq!(ESPIONAGE_TARGET_OPS.len(), expected_ops.len());
+        let mut t = NeverCalledTuner(BTreeMap::new());
+        let meta = json!({"game_id": "CivAI_spy", "turn": 80, "player_id": 1, "human_player_id": 0});
+        for op in expected_ops {
+            assert!(ESPIONAGE_TARGET_OPS.contains(&op), "missing {op}");
+            let act = json!({
+                "kind": "unit_operation",
+                "unit_id": 99,
+                "operation": op,
+                "parameters": [{"key": "PARAM_X", "value": 12}, {"key": "PARAM_Y", "value": 8}]
+            });
+            assert!(!is_fast_batch_action(&act), "{op} must not enter fast batch");
+            assert_eq!(inspect_request(&mut t, &act, &meta).unwrap(), Value::Null);
+            let lua = ui_action_lua(&act, 1, 0).unwrap();
+            assert!(lua.contains("UnitManager.RequestOperation"), "{lua}");
+            assert!(!lua.contains("UnitManager.CanStartOperation"), "{op} must skip nil-targetPlot CanStartOperation: {lua}");
+        }
+    }
+
+    #[test]
+    fn param_improvement_type_uses_hash_not_index() {
+        let lua_expr = unit_param_lua(&json!({
+            "key": "PARAM_IMPROVEMENT_TYPE",
+            "value": "IMPROVEMENT_MINE"
+        }))
+        .unwrap();
+        assert_eq!(
+            lua_expr,
+            r#"assert(GameInfo.Improvements["IMPROVEMENT_MINE"]).Hash"#
+        );
+    }
+
+    #[test]
+    fn congress_submit_guard_supports_observer_mode_without_human_turn_active() {
+        use std::collections::BTreeMap;
+        struct CongressTuner {
+            calls: Vec<(String, String)>,
+            st: BTreeMap<i32, String>,
+        }
+        impl TunerExec for CongressTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.st }
+            fn execute_with_timeout(&mut self, code: &str, ctx: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                self.calls.push((ctx.to_string(), code.to_string()));
+                Ok(vec!["CONGRESS_REQUEST_RETURNED".to_string()])
+            }
+        }
+        struct CongressHooks {
+            m: HashMap<u32, String>,
+            authorized: usize,
+            cleared: usize,
+        }
+        impl NativeHooksApi for CongressHooks {
+            fn world_congress(&self) -> bool { true }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.m }
+            fn check(&self) -> Result<(), String> { Ok(()) }
+            fn status(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(0) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> { self.cleared += 1; Ok(()) }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> {
+                self.authorized += 1;
+                Ok(())
+            }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+            fn disarm_only(&mut self) -> Result<Value, String> { Ok(json!({})) }
+            fn close(&mut self) {}
+        }
+        let mut t = CongressTuner { calls: vec![], st: BTreeMap::new() };
+        let mut h = CongressHooks { m: HashMap::new(), authorized: 0, cleared: 0 };
+        let params = json!({
+            "game_id": "CivAI_obs_wc",
+            "human": 1000,
+            "player": 1,
+            "turn": 51,
+            "segment": -1255512453,
+            "action": {
+                "kind": "player_operation",
+                "operation": "WORLD_CONGRESS_RESOLUTION_VOTE",
+                "parameters": [
+                    {"key": "PARAM_RESOLUTION_TYPE", "value": 100},
+                    {"key": "PARAM_RESOLUTION_OPTION", "value": 1},
+                    {"key": "PARAM_RESOLUTION_SELECTION", "value": 0},
+                    {"key": "PARAM_WORLD_CONGRESS_VOTES", "value": 2}
+                ]
+            }
+        });
+        let res = execute_diplo_or_congress(&mut t, &mut h, "congress_submit", &params).unwrap();
+        assert_eq!(h.authorized, 1);
+        assert_eq!(h.cleared, 1);
+        assert_eq!(res["lines"], json!(["CONGRESS_REQUEST_RETURNED"]));
+        let lua = &t.calls[0].1;
+        assert!(lua.contains("Game.GetCurrentGameTurn()==51"), "{lua}");
+        assert!(lua.contains("wc:IsInSession() and Game.GetCurrentTurnSegment()==-1255512453"), "{lua}");
+        assert!(!lua.contains("Players[1000]:IsTurnActive()"), "must not require human IsTurnActive in Observer Mode: {lua}");
+        assert!(lua.contains("UI.RequestPlayerOperation(actorID,operation,params)"), "{lua}");
     }
 }

@@ -44,7 +44,20 @@ pub(crate) fn is_safe_profile(v: &Value) -> bool {
             m.iter().all(|(k, v)| is_addr(k) && v.as_str().is_some_and(val_ok))
         }),
     };
-    map_ok("address_map", &is_addr) && map_ok("check_bytes", &is_hex)
+    let congress_wait_ok = match (
+        obj.get("congress_segment_wait_rva"),
+        obj.get("congress_segment_wait_bytes"),
+    ) {
+        (None, None) => true,
+        (Some(rva), Some(hex)) => {
+            rva.as_u64().is_some()
+                && hex
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s.len() % 2 == 0 && is_hex(s))
+        }
+        _ => false,
+    };
+    map_ok("address_map", &is_addr) && map_ok("check_bytes", &is_hex) && congress_wait_ok
 }
 
 /// The Civ 6 build the hooks target: the built-in default, unless a signed probe pack moved it
@@ -771,9 +784,18 @@ impl NativeHooks {
                 .get("player_operation_return_rva")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0x1B8A4A);
+            let congress_wait_rva_js = match expected.get("congress_segment_wait_rva").and_then(|v| v.as_u64()) {
+                Some(v) => v.to_string(),
+                None => "null".to_string(),
+            };
+            let congress_wait_bytes_js = expected
+                .get("congress_segment_wait_bytes")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let trace_gp = std::env::var("CIVAI_TRACE_GP").map(|v| v == "1").unwrap_or(false);
             let mut source = format!(
-                "'use strict';\nconst civaiPlayerOperationReturn={ret_rva};\nconst civaiHoldGreatPersonAwards={is_known};\nconst civaiTraceGreatPersonAward={trace_gp};\nconst civaiHoldReligionChoices={is_known};\nconst civaiDiplomacyEnabled={diplomacy};\n"
+                "'use strict';\nconst civaiPlayerOperationReturn={ret_rva};\nconst civaiCongressSegmentWaitRva={congress_wait_rva_js};\nconst civaiCongressSegmentWaitBytes={};\nconst civaiHoldGreatPersonAwards={is_known};\nconst civaiTraceGreatPersonAward={trace_gp};\nconst civaiHoldReligionChoices={is_known};\nconst civaiDiplomacyEnabled={diplomacy};\n",
+                serde_json::to_string(congress_wait_bytes_js).unwrap()
             );
             source.push_str(read_asset_text("hooks/native_control.js")?);
             if diplomacy {
@@ -1082,13 +1104,12 @@ impl NativeHooksApi for NativeHooks {
             return Err("World Congress mode is disabled".to_string());
         }
         let operation = self.authorize(t, player, action)?;
-        let vals: Vec<Value> = action
+        let op_name = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+        let params = action
             .get("parameters")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| "Missing congress parameters".to_string())?
-            .iter()
-            .map(|p| p.get("value").cloned().unwrap_or(Value::Null))
-            .collect();
+            .ok_or_else(|| "Missing congress parameters".to_string())?;
+        let vals = extract_congress_param_values(op_name, params);
         let res = self
             .rpc(
                 "authorizecongress",
@@ -1401,15 +1422,16 @@ impl NativeHooks {
                 (kind.to_string(), String::new()),
             ),
             "unit_operation" | "unit_command" => {
-                let table = if kind == "unit_operation" {
+                let raw_op = action
+                    .get("operation")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing operation".to_string())?;
+                let (norm_kind, op) = crate::local_executors::normalize_unit_action(kind, raw_op);
+                let table = if norm_kind == "unit_operation" {
                     "UnitOperations"
                 } else {
                     "UnitCommands"
                 };
-                let op = action
-                    .get("operation")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Missing operation".to_string())?;
                 let uid = action
                     .get("unit_id")
                     .and_then(|v| v.as_i64())
@@ -1420,7 +1442,7 @@ impl NativeHooks {
                         serde_json::to_string(op).unwrap()
                     )),
                     uid,
-                    (kind.to_string(), op.to_string()),
+                    (norm_kind.to_string(), op.to_string()),
                 )
             }
             "city_command" => {
@@ -1473,6 +1495,7 @@ impl NativeHooks {
             other => return Err(format!("Unsupported native request kind: {other:?}")),
         };
 
+        let grant_kind = ck.0.clone();
         let operation = if let Some(&cached) = self.op_hash_cache.get(&ck) {
             cached
         } else if let Some(lua) = code {
@@ -1493,8 +1516,46 @@ impl NativeHooks {
             self.op_hash_cache.insert(ck, 0);
             0
         };
-        Ok((kind.to_string(), entity, operation))
+        Ok((grant_kind, entity, operation))
     }
+}
+
+/// Extract Congress vote scalar parameter values in the exact key order expected by `native_congress.js`
+/// (`resolutionKeys` / `discussionKeys`), regardless of how the caller ordered `parameters`.
+pub(crate) fn extract_congress_param_values(op_name: &str, params: &[Value]) -> Vec<Value> {
+    let expected_keys: Option<&[&str]> = match op_name {
+        "WORLD_CONGRESS_RESOLUTION_VOTE" => Some(&[
+            "PARAM_RESOLUTION_TYPE",
+            "PARAM_RESOLUTION_OPTION",
+            "PARAM_RESOLUTION_SELECTION",
+            "PARAM_WORLD_CONGRESS_VOTES",
+        ]),
+        "WORLD_CONGRESS_DISCUSSION_VOTE" => Some(&[
+            "PARAM_PLAYER_ONE",
+            "PARAM_PLAYER_TWO",
+            "PARAM_WORLD_CONGRESS_VOTES",
+        ]),
+        "WORLD_CONGRESS_SUBMIT_TURN" => Some(&[]),
+        _ => None,
+    };
+    if let Some(keys) = expected_keys {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let mut by_key: HashMap<&str, Value> = HashMap::new();
+        for p in params {
+            if let Some(k) = p.get("key").and_then(|v| v.as_str()) {
+                by_key.insert(k, p.get("value").cloned().unwrap_or(Value::Null));
+            }
+        }
+        if keys.iter().all(|k| by_key.contains_key(k)) {
+            return keys.iter().map(|k| by_key[k].clone()).collect();
+        }
+    }
+    params
+        .iter()
+        .map(|p| p.get("value").cloned().unwrap_or(Value::Null))
+        .collect()
 }
 
 impl Drop for NativeHooks {
@@ -1531,6 +1592,71 @@ mod tests {
         assert!(remapped.contains("rpc.exports"));
         // Verify remapped RVA matches steam-26595377 (0x3c0e59 -> 0x3c0719)
         assert!(remapped.contains("0x3c0719"));
+        assert!(remapped.contains("holdCongressSegment"));
+        assert!(remapped.contains("hasOpenCongressPending"));
+        assert!(remapped.contains("resetCongressState"));
+        assert!(remapped.contains("clearUnbuiltCongressTransfer"));
+        assert!(remapped.contains("wake(1)"));
+    }
+
+    #[test]
+    fn congress_segment_wait_profile_validation_and_steam_26595377_entry() {
+        assert!(is_safe_profile(&json!({
+            "congress_segment_wait_rva": 377216,
+            "congress_segment_wait_bytes": "4883ec28"
+        })));
+        assert!(!is_safe_profile(&json!({
+            "congress_segment_wait_rva": 377216,
+            "congress_segment_wait_bytes": "not_hex"
+        })));
+        assert!(!is_safe_profile(&json!({
+            "congress_segment_wait_rva": 377216,
+            "congress_segment_wait_bytes": "488"
+        })));
+        assert!(!is_safe_profile(&json!({
+            "congress_segment_wait_rva": 377216
+        })));
+        assert!(!is_safe_profile(&json!({
+            "congress_segment_wait_bytes": "4883ec28"
+        })));
+
+        let p265 = resolve_build_profile("steam-26595377").unwrap();
+        assert_eq!(
+            p265.get("congress_segment_wait_rva").and_then(|v| v.as_u64()),
+            Some(0x5c180)
+        );
+        let bytes = p265
+            .get("congress_segment_wait_bytes")
+            .and_then(|v| v.as_str())
+            .unwrap();
+        assert_eq!(bytes, "4883ec28e8379c2a00488b48504883c050488b5008483bca");
+        assert!(is_safe_profile(&p265));
+    }
+
+    #[test]
+    fn extract_congress_param_values_canonicalizes_key_order() {
+        let res_params = vec![
+            json!({"key": "PARAM_WORLD_CONGRESS_VOTES", "value": 3}),
+            json!({"key": "PARAM_RESOLUTION_SELECTION", "value": 7}),
+            json!({"key": "PARAM_RESOLUTION_TYPE", "value": -12345}),
+            json!({"key": "PARAM_RESOLUTION_OPTION", "value": 2}),
+        ];
+        assert_eq!(
+            extract_congress_param_values("WORLD_CONGRESS_RESOLUTION_VOTE", &res_params),
+            vec![json!(-12345), json!(2), json!(7), json!(3)]
+        );
+
+        let disc_params = vec![
+            json!({"key": "PARAM_WORLD_CONGRESS_VOTES", "value": -2}),
+            json!({"key": "PARAM_PLAYER_TWO", "value": 4}),
+            json!({"key": "PARAM_PLAYER_ONE", "value": 1}),
+        ];
+        assert_eq!(
+            extract_congress_param_values("WORLD_CONGRESS_DISCUSSION_VOTE", &disc_params),
+            vec![json!(1), json!(4), json!(-2)]
+        );
+
+        assert!(extract_congress_param_values("WORLD_CONGRESS_SUBMIT_TURN", &[]).is_empty());
     }
 
     #[test]

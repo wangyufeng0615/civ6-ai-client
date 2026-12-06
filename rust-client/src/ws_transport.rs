@@ -29,6 +29,7 @@ const MAX_WS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const WS_COMPRESS_HEADER: &str = "X-CivAI-WS-Compress";
 const DEFAULT_WS_HEARTBEAT_IDLE: Duration = Duration::from_secs(25);
 const DEFAULT_WS_HEARTBEAT_GRACE: Duration = Duration::from_secs(20);
+const WS_READ_POLL_SLICE: Duration = Duration::from_millis(500);
 
 use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, SOCKET};
 
@@ -91,6 +92,7 @@ fn enable_win32_tcp_keepalive(stream: &TcpStream) {
 
 pub struct WebSocketCloseHandle {
     closed: Arc<AtomicBool>,
+    retry_now: Arc<AtomicBool>,
     raw_tcp: Mutex<Option<TcpStream>>,
 }
 
@@ -107,6 +109,14 @@ impl WebSocketCloseHandle {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+
+    pub fn request_retry_now(&self) {
+        self.retry_now.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_retry_now(&self) -> bool {
+        self.retry_now.swap(false, Ordering::SeqCst)
+    }
 }
 
 pub struct WebSocketClient {
@@ -115,6 +125,7 @@ pub struct WebSocketClient {
     supports_gzip: bool,
     heartbeat_idle: Duration,
     heartbeat_grace: Duration,
+    last_rx: Instant,
     awaiting_pong_since: Option<Instant>,
 }
 
@@ -237,15 +248,16 @@ impl WebSocketClient {
             .map(|s| s.split(',').any(|p| p.trim().eq_ignore_ascii_case("gzip")))
             .unwrap_or(false);
 
-        // Use bounded read timeout so silent half-open proxy/Wi-Fi drops trigger an active
-        // WebSocket Ping/Pong liveness check instead of hanging indefinitely on read().
+        // Use bounded read slice so silent half-open proxy/Wi-Fi drops trigger an active
+        // WebSocket Ping/Pong liveness check and client control frames (e.g. retry_now) flush promptly.
+        let read_slice = DEFAULT_WS_HEARTBEAT_IDLE.min(WS_READ_POLL_SLICE);
         match ws.get_mut() {
             MaybeTlsStream::Plain(s) => {
-                let _ = s.set_read_timeout(Some(DEFAULT_WS_HEARTBEAT_IDLE));
+                let _ = s.set_read_timeout(Some(read_slice));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(45)));
             }
             MaybeTlsStream::NativeTls(tls) => {
-                let _ = tls.get_ref().set_read_timeout(Some(DEFAULT_WS_HEARTBEAT_IDLE));
+                let _ = tls.get_ref().set_read_timeout(Some(read_slice));
                 let _ = tls.get_ref().set_write_timeout(Some(Duration::from_secs(45)));
             }
             _ => {}
@@ -255,11 +267,13 @@ impl WebSocketClient {
             ws,
             close_handle: Arc::new(WebSocketCloseHandle {
                 closed: Arc::new(AtomicBool::new(false)),
+                retry_now: Arc::new(AtomicBool::new(false)),
                 raw_tcp: Mutex::new(tcp_for_close),
             }),
             supports_gzip,
             heartbeat_idle: DEFAULT_WS_HEARTBEAT_IDLE,
             heartbeat_grace: DEFAULT_WS_HEARTBEAT_GRACE,
+            last_rx: Instant::now(),
             awaiting_pong_since: None,
         })
     }
@@ -267,12 +281,13 @@ impl WebSocketClient {
     pub fn set_heartbeat_timeouts(&mut self, idle: Duration, grace: Duration) {
         self.heartbeat_idle = idle;
         self.heartbeat_grace = grace;
+        let read_slice = idle.min(WS_READ_POLL_SLICE);
         match self.ws.get_mut() {
             MaybeTlsStream::Plain(s) => {
-                let _ = s.set_read_timeout(Some(idle));
+                let _ = s.set_read_timeout(Some(read_slice));
             }
             MaybeTlsStream::NativeTls(tls) => {
-                let _ = tls.get_ref().set_read_timeout(Some(idle));
+                let _ = tls.get_ref().set_read_timeout(Some(read_slice));
             }
             _ => {}
         }
@@ -312,12 +327,17 @@ impl WebSocketClient {
             if self.close_handle.is_closed() {
                 return Ok(None);
             }
+            if self.close_handle.take_retry_now() {
+                let _ = self.send_json(&json!({"kind": "client_control", "action": "retry_now"}));
+            }
             match self.ws.read() {
                 Ok(Message::Text(txt)) => {
+                    self.last_rx = Instant::now();
                     self.awaiting_pong_since = None;
                     return Ok(Some(txt));
                 }
                 Ok(Message::Binary(bin)) => {
+                    self.last_rx = Instant::now();
                     self.awaiting_pong_since = None;
                     if bin.len() >= 2 && bin[0] == 0x1f && bin[1] == 0x8b {
                         let mut decoder =
@@ -341,10 +361,12 @@ impl WebSocketClient {
                     return Ok(Some(s));
                 }
                 Ok(Message::Ping(payload)) => {
+                    self.last_rx = Instant::now();
                     self.awaiting_pong_since = None;
                     let _ = self.ws.send(Message::Pong(payload));
                 }
                 Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {
+                    self.last_rx = Instant::now();
                     self.awaiting_pong_since = None;
                     continue;
                 }
@@ -353,7 +375,7 @@ impl WebSocketClient {
                     let code = frame.as_ref().map(|f| u16::from(f.code));
                     self.close();
                     if let Some(c) = code {
-                        if matches!(c, 1001 | 1006 | 1012 | 1013 | 4012) {
+                        if matches!(c, 1001 | 1006 | 1012 | 1013 | 4012 | 4013) {
                             return Err(WsError::Transport(format!(
                                 "Server draining or reloading (close code {c})"
                             )));
@@ -373,6 +395,9 @@ impl WebSocketClient {
                     if self.close_handle.is_closed() {
                         return Ok(None);
                     }
+                    if self.close_handle.take_retry_now() {
+                        let _ = self.send_json(&json!({"kind": "client_control", "action": "retry_now"}));
+                    }
                     if let Some(sent) = self.awaiting_pong_since {
                         if sent.elapsed() >= self.heartbeat_grace {
                             return Err(WsError::Transport(
@@ -381,10 +406,12 @@ impl WebSocketClient {
                         }
                         continue;
                     }
-                    self.ws
-                        .send(Message::Ping(b"hb".to_vec()))
-                        .map_err(|e| WsError::Transport(format!("WS heartbeat ping failed: {e}")))?;
-                    self.awaiting_pong_since = Some(Instant::now());
+                    if self.last_rx.elapsed() >= self.heartbeat_idle {
+                        self.ws
+                            .send(Message::Ping(b"hb".to_vec()))
+                            .map_err(|e| WsError::Transport(format!("WS heartbeat ping failed: {e}")))?;
+                        self.awaiting_pong_since = Some(Instant::now());
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -664,5 +691,42 @@ mod tests {
             "close code 1012 must be retryable Transport, got {err2:?}"
         );
         srv2.join().unwrap();
+    }
+
+    #[test]
+    fn ws_retry_now_sends_client_control_frame_and_4013_is_retryable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut ws = accept(sock).unwrap();
+            let txt = ws.read().unwrap().into_text().unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["kind"], "client_control");
+            assert_eq!(v["action"], "retry_now");
+            ws.close(Some(CloseFrame {
+                code: CloseCode::from(4013),
+                reason: "balance wait".into(),
+            }))
+            .unwrap();
+            let _ = ws.read();
+        });
+        let mut client = WebSocketClient::connect(
+            &format!("ws://127.0.0.1:{port}/v1/session"),
+            &[("Authorization".into(), "Bearer rn".into())],
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let ch = client.close_handle();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            ch.request_retry_now();
+        });
+        let err = client.recv_message().unwrap_err();
+        assert!(
+            matches!(&err, WsError::Transport(m) if m.contains("4013")),
+            "close code 4013 must be retryable Transport, got {err:?}"
+        );
+        srv.join().unwrap();
     }
 }

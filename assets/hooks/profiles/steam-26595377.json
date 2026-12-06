@@ -8,6 +8,8 @@
  "executable_sha256": "080928a2820d341f4dfaa07877d7b11a6a1a007752c39f09330a70993b10456b",
  "executable_image_size": 57720832,
  "player_operation_return_rva": 1804122,
+ "congress_segment_wait_rva": 377216,
+ "congress_segment_wait_bytes": "4883ec28e8379c2a00488b48504883c050488b5008483bca",
  "module_entries": [
   {
    "rva": 378016,

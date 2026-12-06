@@ -195,6 +195,7 @@ struct CtrlInner {
     guard: Option<Arc<ClientRPCHandler>>,
     session_thread: Option<thread::JoinHandle<()>>,
     session_active: Arc<AtomicBool>,
+    retry_now_flag: Arc<AtomicBool>,
     active_session: Option<ActiveSessionPrefs>,
     starting: bool,
     stop_requested: bool,
@@ -209,6 +210,9 @@ struct CtrlInner {
     launched_at: Option<f64>,
     seen_pids: HashMap<u32, f64>,
     tuner_ok_pids: HashSet<u32>,
+    last_difficulty: Option<String>,
+    last_origin_human_id: Option<i64>,
+    last_context_game_id: Option<String>,
 }
 
 pub struct DesktopController {
@@ -260,6 +264,7 @@ impl DesktopController {
                 guard: None,
                 session_thread: None,
                 session_active: Arc::new(AtomicBool::new(false)),
+                retry_now_flag: Arc::new(AtomicBool::new(false)),
                 active_session: None,
                 starting: false,
                 stop_requested: false,
@@ -274,6 +279,9 @@ impl DesktopController {
                 launched_at: None,
                 seen_pids: HashMap::new(),
                 tuner_ok_pids: HashSet::new(),
+                last_difficulty: None,
+                last_origin_human_id: None,
+                last_context_game_id: None,
             }),
             on_shutdown: Mutex::new(None),
         })
@@ -829,6 +837,9 @@ impl DesktopController {
                 g.launched_at = None;
                 g.seen_pids.clear();
                 g.tuner_ok_pids.clear();
+                g.last_difficulty = None;
+                g.last_origin_human_id = None;
+                g.last_context_game_id = None;
             }
             let info = json!({"status": "not_running", "turn": null, "game_id": null, "players": []});
             self.spectator.update_control(json!({"game": info, "match_prefs": Value::Null}));
@@ -887,6 +898,12 @@ impl DesktopController {
                     g.tuner_ok_pids.extend(pid_set.iter().copied());
                 }
                 if !states.contains("InGame") || !states.contains("GameCore_Tuner") {
+                    {
+                        let mut g = self.inner.lock().unwrap();
+                        g.last_difficulty = None;
+                        g.last_origin_human_id = None;
+                        g.last_context_game_id = None;
+                    }
                     let info = json!({"status": "menu", "turn": null, "game_id": null, "players": []});
                     self.spectator.update_control(json!({"game": info, "match_prefs": Value::Null}));
                     return Ok(info);
@@ -925,20 +942,107 @@ impl DesktopController {
                         return Ok(info);
                     }
                 }
-                let players_val = ctx.get("players").cloned().unwrap_or_else(|| json!([]));
-                let gid_opt = ctx.get("game_id").and_then(|v| v.as_str());
+                let mut players_val = ctx.get("players").cloned().unwrap_or_else(|| json!([]));
+                let gid_opt = ctx
+                    .get("game_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let autoplay_active = ctx
+                    .get("autoplay_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let local_human = ctx
+                    .get("human")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&id| (0..62).contains(&id));
+                let ctx_diff = ctx
+                    .get("difficulty")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let ctx_origin_human = ctx
+                    .get("origin_human_id")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&id| (0..62).contains(&id))
+                    .or_else(|| (!autoplay_active).then_some(local_human).flatten())
+                    .or_else(|| {
+                        players_val
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find_map(|p| {
+                                    (p.get("human").and_then(|v| v.as_bool()) == Some(true))
+                                        .then(|| p.get("id").and_then(|v| v.as_i64()))
+                                        .flatten()
+                                        .filter(|&id| (0..62).contains(&id))
+                                })
+                            })
+                    });
+                let (difficulty, origin_human_id) = {
+                    let mut g = self.inner.lock().unwrap();
+                    let same_match = match (gid_opt, g.last_context_game_id.as_deref()) {
+                        (Some(cur), Some(prev)) => cur == prev,
+                        _ => true,
+                    };
+                    if !same_match {
+                        g.last_difficulty = None;
+                        g.last_origin_human_id = None;
+                    }
+                    if let Some(gid) = gid_opt {
+                        g.last_context_game_id = Some(gid.to_string());
+                    }
+                    if let Some(ref d) = ctx_diff {
+                        g.last_difficulty = Some(d.clone());
+                    }
+                    if let Some(oh) = ctx_origin_human {
+                        g.last_origin_human_id = Some(oh);
+                    } else if g.last_origin_human_id.is_none()
+                        && autoplay_active
+                        && players_val.as_array().is_some_and(|arr| {
+                            arr.iter().any(|p| p.get("id").and_then(|v| v.as_i64()) == Some(0))
+                        })
+                    {
+                        g.last_origin_human_id = Some(0);
+                    }
+                    (g.last_difficulty.clone(), g.last_origin_human_id)
+                };
+                if let Some(arr) = players_val.as_array_mut() {
+                    for p in arr.iter_mut() {
+                        if let Some(obj) = p.as_object_mut() {
+                            let pid = obj.get("id").and_then(|v| v.as_i64());
+                            let no_ai_bonus = crate::local_spectator::seat_has_no_ai_bonus(
+                                pid,
+                                origin_human_id,
+                                difficulty.as_deref(),
+                            );
+                            obj.insert("no_ai_bonus".into(), json!(no_ai_bonus));
+                        }
+                    }
+                }
                 let match_prefs = self.resolve_match_prefs(
                     gid_opt,
                     players_val.as_array().map(Vec::as_slice).unwrap_or(&[]),
                 );
+                let diff_val = difficulty.as_deref().map(|s| json!(s)).unwrap_or(Value::Null);
+                let ohid_val = origin_human_id.map(|id| json!(id)).unwrap_or(Value::Null);
                 let info = json!({
                     "status": "ingame_ready",
                     "ruleset": ruleset.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null),
                     "turn": ctx.get("turn").cloned().unwrap_or(Value::Null),
                     "game_id": ctx.get("game_id").cloned().unwrap_or(Value::Null),
+                    "human": ctx.get("human").cloned().unwrap_or(Value::Null),
+                    "autoplay_active": autoplay_active,
+                    "difficulty": diff_val.clone(),
+                    "origin_human_id": ohid_val.clone(),
                     "players": players_val,
                 });
-                self.spectator.update_control(json!({"game": info, "match_prefs": match_prefs}));
+                self.spectator.update_control(json!({
+                    "game": info,
+                    "match_prefs": match_prefs,
+                    "difficulty": diff_val,
+                    "origin_human_id": ohid_val,
+                }));
                 Ok(info)
             }
         }
@@ -1283,6 +1387,8 @@ impl DesktopController {
 
             "/api/session/start" => self.start_session(&payload),
 
+            "/api/session/retry" => self.retry_session_now(),
+
             "/api/session/stop" => {
                 self.stop_session();
                 Ok(json!({"ok": true}))
@@ -1446,10 +1552,12 @@ impl DesktopController {
         );
         let is_observer = scenario_norm == "observer";
         let return_human = game
-            .get("human")
+            .get("origin_human_id")
             .and_then(|v| v.as_i64())
+            .or_else(|| game.get("human").and_then(|v| v.as_i64()))
             .filter(|&h| (0..62).contains(&h))
             .unwrap_or(0) as i32;
+        let session_difficulty = game.get("difficulty").cloned().unwrap_or(Value::Null);
         let route_norm = extract_route_from_payload(payload, &scenario_norm);
 
         let map_mode = payload
@@ -1572,6 +1680,10 @@ impl DesktopController {
             self.env.set_observer_mode(true, return_human).map_err(|e| {
                 format!("开启看海观战模式失败（AutoplayManager）：{e}")
             })?;
+            {
+                let mut g = self.inner.lock().unwrap();
+                g.last_origin_human_id = Some(return_human as i64);
+            }
             crate::diag::append_log(&format!(
                 "[observer] AutoplayManager activated (return_player={return_human}, players={players_spec})"
             ));
@@ -1587,6 +1699,8 @@ impl DesktopController {
         self.spectator.update_control(json!({
             "running": true,
             "selected_players": selected_val,
+            "difficulty": session_difficulty,
+            "origin_human_id": return_human,
         }));
 
         let active_prefs = ActiveSessionPrefs {
@@ -1608,6 +1722,11 @@ impl DesktopController {
             self.allow_test_human,
         ));
         let session_active = Arc::new(AtomicBool::new(true));
+        let retry_now_bg = {
+            let g = self.inner.lock().unwrap();
+            g.retry_now_flag.store(false, Ordering::SeqCst);
+            Arc::clone(&g.retry_now_flag)
+        };
         let this = Arc::clone(self);
         let guard_bg = Arc::clone(&guard);
         let active_bg = Arc::clone(&session_active);
@@ -1618,19 +1737,38 @@ impl DesktopController {
             .spawn(move || {
                 let headers = vec![("Authorization".to_string(), auth_hdr)];
                 let backoff_secs: [u64; 6] = [2, 3, 5, 8, 12, 15];
+                let balance_backoff_secs: [u64; 6] = [15, 20, 30, 30, 45, 60];
+                const MAX_BALANCE_RETRIES: usize = 120;
                 let mut ever_connected = false;
                 let mut retry_idx: usize = 0;
+                let mut balance_retry_idx: usize = 0;
                 let mut using_fallback_ws = false;
                 let mut primary_connect_fails: usize = 0;
 
                 let is_non_retryable_http = |msg: &str| {
                     let low = msg.to_ascii_lowercase();
                     low.contains("401")
-                        || low.contains("402")
                         || low.contains("403")
                         || low.contains("400")
                         || low.contains("404")
                         || low.contains("426")
+                };
+                let is_balance_retryable = |msg: &str| {
+                    let low = msg.to_ascii_lowercase();
+                    low.contains("402")
+                        || low.contains("4013")
+                        || low.contains("upstreambalanceerror")
+                        || low.contains("insufficient balance")
+                        || low.contains("insufficient_balance")
+                        || low.contains("insufficient credits")
+                        || low.contains("insufficient_credits")
+                        || low.contains("credit_balance_exhausted")
+                        || low.contains("billing_hard_limit_reached")
+                        || low.contains("insufficient_quota")
+                        || low.contains("out of credits")
+                        || low.contains("credit balance is too low")
+                        || low.contains("exceeded your current quota")
+                        || low.contains("余额不足")
                 };
                 let is_fast_server_reload = |msg: &str| {
                     let low = msg.to_ascii_lowercase();
@@ -1640,6 +1778,40 @@ impl DesktopController {
                         || low.contains("1013")
                         || low.contains("4012")
                         || low.contains("draining")
+                };
+                let sleep_interruptible = |wait_s: u64, this_ref: &DesktopController, retry_flag: &AtomicBool| {
+                    let mut elapsed_ms = 0u64;
+                    let total_ms = wait_s.saturating_mul(1000);
+                    while elapsed_ms < total_ms {
+                        if this_ref.inner.lock().unwrap().stop_requested {
+                            break;
+                        }
+                        if retry_flag.swap(false, Ordering::SeqCst) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(200));
+                        elapsed_ms += 200;
+                    }
+                };
+                let push_client_balance_wait = |this_ref: &DesktopController, attempt: usize, wait_s: u64, retrying_now: bool, first_popup: bool| {
+                    let status_zh = if retrying_now {
+                        format!("余额不足（群主处理中），正在第 {attempt} 次重试...")
+                    } else {
+                        format!("余额不足（群主处理中），{wait_s} 秒后自动重试（第 {attempt} 次）...")
+                    };
+                    this_ref.spectator.push(&json!({
+                        "kind": "upstream_balance",
+                        "paused": true,
+                        "recovered": false,
+                        "popup": first_popup,
+                        "retrying": retrying_now,
+                        "attempt": attempt,
+                        "retry_in_sec": if retrying_now { 0 } else { wait_s },
+                        "mode": "managed",
+                        "title_zh": "云端 AI 余额暂时不足",
+                        "message_zh": "云端 AI 服务账户余额暂时不足，群主处理中，会尽快处理。当前托管已暂停并会自动重试，充值恢复后将自动继续，无需关闭游戏。",
+                        "status_zh": status_zh,
+                    }));
                 };
 
                 let run_res: Result<(), crate::ws_transport::WsError> = loop {
@@ -1654,6 +1826,32 @@ impl DesktopController {
                         }
                         Err(err) => {
                             let user_stopped = this.inner.lock().unwrap().stop_requested;
+                            let err_str = err.to_string();
+                            let already_balance_paused = this
+                                .spectator
+                                .field("upstream_balance")
+                                .get("paused")
+                                .and_then(|v| v.as_bool())
+                                == Some(true);
+                            let is_balance_err = is_balance_retryable(&err_str);
+                            if !user_stopped
+                                && (is_balance_err || already_balance_paused)
+                                && balance_retry_idx < MAX_BALANCE_RETRIES
+                            {
+                                let wait_s = balance_backoff_secs
+                                    [balance_retry_idx.min(balance_backoff_secs.len() - 1)];
+                                balance_retry_idx += 1;
+                                let first_popup = balance_retry_idx == 1 && !already_balance_paused;
+                                crate::diag::append_log(&format!(
+                                    "[balance retry] connect failed ({err_str}); attempt={balance_retry_idx}/{MAX_BALANCE_RETRIES} wait={wait_s}s"
+                                ));
+                                push_client_balance_wait(&this, balance_retry_idx, wait_s, false, first_popup);
+                                sleep_interruptible(wait_s, &this, &retry_now_bg);
+                                if !this.inner.lock().unwrap().stop_requested {
+                                    push_client_balance_wait(&this, balance_retry_idx, 0, true, false);
+                                }
+                                continue;
+                            }
                             let is_retryable_transport = matches!(
                                 &err,
                                 crate::ws_transport::WsError::Transport(m) if !is_non_retryable_http(m)
@@ -1693,14 +1891,7 @@ impl DesktopController {
                                         format!("云端繁忙，正在重试连接 ({retry_idx}/{max_tries})...")
                                     },
                                 }));
-                                let mut elapsed_ms = 0u64;
-                                while elapsed_ms < wait_s * 1000 {
-                                    if this.inner.lock().unwrap().stop_requested {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(200));
-                                    elapsed_ms += 200;
-                                }
+                                sleep_interruptible(wait_s, &this, &retry_now_bg);
                                 continue;
                             }
                             break Err(err);
@@ -1720,10 +1911,18 @@ impl DesktopController {
                         }
                         g.ws_close = Some(ch);
                     }
-                    this.spectator.push(&json!({
-                        "kind": "status",
-                        "status_zh": if was_reconnect { "已自动重连云端大脑" } else { "已连云端大脑" }
-                    }));
+                    let was_balance_paused = this
+                        .spectator
+                        .field("upstream_balance")
+                        .get("paused")
+                        .and_then(|v| v.as_bool())
+                        == Some(true);
+                    if !was_balance_paused {
+                        this.spectator.push(&json!({
+                            "kind": "status",
+                            "status_zh": if was_reconnect { "已自动重连云端大脑" } else { "已连云端大脑" }
+                        }));
+                    }
 
                     match ws.run_rpc_loop(
                         |method, params| {
@@ -1758,12 +1957,20 @@ impl DesktopController {
                             res
                         },
                         |ev| {
-                            if ev.get("kind").and_then(|v| v.as_str()) == Some("fatal_error") {
+                            let kind = ev.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                            if kind == "fatal_error" {
                                 let et = ev.get("error_type").and_then(|v| v.as_str()).unwrap_or("");
                                 let em = ev.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                                if is_game_context_reset(&format!("{et}: {em}")) {
+                                let combined = format!("{et}: {em}");
+                                if is_game_context_reset(&combined) || is_balance_retryable(&combined) {
                                     return;
                                 }
+                            }
+                            if kind == "decision_event"
+                                || (kind == "upstream_balance"
+                                    && ev.get("paused").and_then(|v| v.as_bool()) == Some(false))
+                            {
+                                balance_retry_idx = 0;
                             }
                             this.spectator.push(ev);
                         },
@@ -1775,7 +1982,8 @@ impl DesktopController {
                                 g.ws_close = None;
                             }
                             let user_stopped = this.inner.lock().unwrap().stop_requested;
-                            if !user_stopped && is_game_context_reset(&err.to_string()) {
+                            let err_str = err.to_string();
+                            if !user_stopped && is_game_context_reset(&err_str) {
                                 // Cleanly detach Frida & close FireTuner immediately so Civ 6 can
                                 // rebuild the restarted map unhindered, then auto-reattach once ready.
                                 let old_gid = {
@@ -1857,6 +2065,31 @@ impl DesktopController {
                                     }
                                 }
                             }
+                            let already_balance_paused = this
+                                .spectator
+                                .field("upstream_balance")
+                                .get("paused")
+                                .and_then(|v| v.as_bool())
+                                == Some(true);
+                            let is_balance_err = is_balance_retryable(&err_str);
+                            if !user_stopped
+                                && (is_balance_err || already_balance_paused)
+                                && balance_retry_idx < MAX_BALANCE_RETRIES
+                            {
+                                let wait_s = balance_backoff_secs
+                                    [balance_retry_idx.min(balance_backoff_secs.len() - 1)];
+                                balance_retry_idx += 1;
+                                let first_popup = balance_retry_idx == 1 && !already_balance_paused;
+                                crate::diag::append_log(&format!(
+                                    "[balance retry] session loop interrupted ({err_str}); attempt={balance_retry_idx}/{MAX_BALANCE_RETRIES} wait={wait_s}s"
+                                ));
+                                push_client_balance_wait(&this, balance_retry_idx, wait_s, false, first_popup);
+                                sleep_interruptible(wait_s, &this, &retry_now_bg);
+                                if !this.inner.lock().unwrap().stop_requested {
+                                    push_client_balance_wait(&this, balance_retry_idx, 0, true, false);
+                                }
+                                continue;
+                            }
                             let can_retry = !user_stopped
                                 && retry_idx < backoff_secs.len()
                                 && matches!(&err, crate::ws_transport::WsError::Transport(m) if !is_non_retryable_http(m));
@@ -1872,14 +2105,7 @@ impl DesktopController {
                                         format!("网络波动，正在自动重连 ({retry_idx}/{})...", backoff_secs.len())
                                     },
                                 }));
-                                let mut elapsed_ms = 0u64;
-                                while elapsed_ms < wait_s * 1000 {
-                                    if this.inner.lock().unwrap().stop_requested {
-                                        break;
-                                    }
-                                    thread::sleep(Duration::from_millis(200));
-                                    elapsed_ms += 200;
-                                }
+                                sleep_interruptible(wait_s, &this, &retry_now_bg);
                                 continue;
                             }
                             break Err(err);
@@ -1935,10 +2161,49 @@ impl DesktopController {
         g.starting || g.session_active.load(Ordering::SeqCst)
     }
 
+    pub fn retry_session_now(&self) -> Result<Value, String> {
+        let (ws_close, active) = {
+            let g = self.inner.lock().unwrap();
+            let is_active = g.session_active.load(Ordering::SeqCst) || g.ws_close.is_some();
+            if is_active {
+                g.retry_now_flag.store(true, Ordering::SeqCst);
+            }
+            (g.ws_close.clone(), is_active)
+        };
+        if !active {
+            return Err("当前没有正在进行的托管会话".to_string());
+        }
+        if let Some(ch) = ws_close {
+            ch.request_retry_now();
+        }
+        let cur_bal = self.spectator.field("upstream_balance");
+        if cur_bal.get("paused").and_then(|v| v.as_bool()) == Some(true) {
+            let attempt = cur_bal.get("attempt").and_then(|v| v.as_u64()).unwrap_or(1);
+            let mode = cur_bal.get("mode").and_then(|v| v.as_str()).unwrap_or("managed");
+            let title_zh = cur_bal.get("title_zh").and_then(|v| v.as_str()).unwrap_or("");
+            let message_zh = cur_bal.get("message_zh").and_then(|v| v.as_str()).unwrap_or("");
+            self.spectator.push(&json!({
+                "kind": "upstream_balance",
+                "paused": true,
+                "recovered": false,
+                "popup": false,
+                "retrying": true,
+                "attempt": attempt,
+                "retry_in_sec": 0,
+                "mode": mode,
+                "title_zh": title_zh,
+                "message_zh": message_zh,
+                "status_zh": format!("正在立即重试（第 {attempt} 次）..."),
+            }));
+        }
+        Ok(json!({"ok": true}))
+    }
+
     pub fn stop_session(&self) {
         let (ws_close, guard, th, was_active) = {
             let mut g = self.inner.lock().unwrap();
             g.stop_requested = true;
+            g.retry_now_flag.store(false, Ordering::SeqCst);
             g.active_session = None;
             let active = g.ws_close.is_some()
                 || g.guard.is_some()
@@ -1969,6 +2234,7 @@ impl DesktopController {
         if was_active {
             self.spectator.update_control(json!({
                 "running": false,
+                "upstream_balance": null,
                 "status_zh": "已停止托管（已交回原版 AI）",
             }));
         }
@@ -2275,6 +2541,7 @@ mod tests {
         now_ms: AtomicU64,
         pids: Mutex<Vec<u32>>,
         probe_mode: Mutex<u8>, // 0=io_err, 1=menu, 2=ingame
+        custom_ctx: Mutex<Option<Value>>,
         opened_urls: Mutex<Vec<String>>,
         saved_cfgs: Mutex<Vec<ClientSettings>>,
         tuner_opt: Mutex<civ6_locator::TunerOption>,
@@ -2288,6 +2555,7 @@ mod tests {
                 now_ms: AtomicU64::new((t_sec * 1000.0) as u64),
                 pids: Mutex::new(vec![]),
                 probe_mode: Mutex::new(0),
+                custom_ctx: Mutex::new(None),
                 opened_urls: Mutex::new(vec![]),
                 saved_cfgs: Mutex::new(vec![]),
                 tuner_opt: Mutex::new(civ6_locator::TunerOption::Disabled),
@@ -2341,16 +2609,24 @@ mod tests {
                     states: ["InGame".to_string(), "GameCore_Tuner".to_string()]
                         .into_iter()
                         .collect(),
-                    ctx: Some(json!({
-                        "is_multiplayer": false,
-                        "turn": 1,
-                        "game_id": "test-g1",
-                        "human": 0,
-                        "players": [
-                            {"id": 0, "human": true, "alive": true},
-                            {"id": 1, "human": false, "alive": true},
-                        ],
-                    })),
+                    ctx: Some(
+                        self.custom_ctx
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_else(|| {
+                                json!({
+                                    "is_multiplayer": false,
+                                    "turn": 1,
+                                    "game_id": "test-g1",
+                                    "human": 0,
+                                    "players": [
+                                        {"id": 0, "human": true, "alive": true},
+                                        {"id": 1, "human": false, "alive": true},
+                                    ],
+                                })
+                            }),
+                    ),
                     runtime_err: None,
                 },
             }
@@ -2982,5 +3258,94 @@ mod tests {
         let snap2 = st.snapshot();
         assert_eq!(snap2["update"]["auto_state"], json!("failed"));
         assert_eq!(snap2["update"]["progress"], Value::Null);
+    }
+
+    #[test]
+    fn observer_mode_preserves_origin_human_and_high_difficulty_no_ai_bonus() {
+        let st = SpectatorState::new(Some(HashMap::new()), false);
+        let env = FakeEnv::new(100.0);
+        *env.pids.lock().unwrap() = vec![4242];
+        *env.probe_mode.lock().unwrap() = 2;
+        *env.custom_ctx.lock().unwrap() = Some(json!({
+            "is_multiplayer": false,
+            "turn": 1,
+            "game_id": "deity-match",
+            "human": 0,
+            "autoplay_active": false,
+            "difficulty": "DIFFICULTY_DEITY",
+            "origin_human_id": 0,
+            "players": [
+                {"id": 0, "human": true, "alive": true},
+                {"id": 1, "human": false, "alive": true},
+                {"id": 2, "human": false, "alive": true},
+            ],
+        }));
+
+        let ctrl = DesktopController::with_env(
+            st.clone(),
+            ClientSettings::default(),
+            env.clone(),
+            false,
+            PUBLIC_KEY_B64,
+        );
+
+        let info = ctrl.poll_game_once(false).unwrap();
+        assert_eq!(info["difficulty"], json!("DIFFICULTY_DEITY"));
+        assert_eq!(info["origin_human_id"], json!(0));
+        assert_eq!(info["players"][0]["no_ai_bonus"], json!(true));
+        assert_eq!(info["players"][1]["no_ai_bonus"], json!(false));
+
+        // Simulate AutoplayManager taking over: local human becomes 1000, seat 0 human=false,
+        // and even if Lua omits origin_human_id, controller preserves seat 0 and Deity difficulty.
+        *env.custom_ctx.lock().unwrap() = Some(json!({
+            "is_multiplayer": false,
+            "turn": 5,
+            "game_id": "deity-match",
+            "human": 1000,
+            "autoplay_active": true,
+            "difficulty": "DIFFICULTY_DEITY",
+            "players": [
+                {"id": 0, "human": false, "alive": true},
+                {"id": 1, "human": false, "alive": true},
+                {"id": 2, "human": false, "alive": true},
+            ],
+        }));
+        let info_obs = ctrl.poll_game_once(true).unwrap();
+        assert_eq!(info_obs["origin_human_id"], json!(0));
+        assert_eq!(info_obs["difficulty"], json!("DIFFICULTY_DEITY"));
+        assert_eq!(info_obs["players"][0]["no_ai_bonus"], json!(true));
+        assert_eq!(info_obs["players"][1]["no_ai_bonus"], json!(false));
+
+        // Live scoreboard pushed during observer mode preserves no_ai_bonus on seat 0.
+        st.push(&json!({
+            "kind": "scoreboard",
+            "turn": 5,
+            "players": [
+                {"id": 0, "is_human": false, "is_external_ai": false, "score": 30},
+                {"id": 1, "is_human": false, "is_external_ai": true, "score": 65},
+            ],
+        }));
+        let snap = st.snapshot();
+        assert_eq!(snap["players"][0]["no_ai_bonus"], json!(true));
+        assert_eq!(snap["players"][1]["no_ai_bonus"], json!(false));
+
+        // Switching to a Prince match clears high-difficulty flag so no_ai_bonus is false.
+        *env.custom_ctx.lock().unwrap() = Some(json!({
+            "is_multiplayer": false,
+            "turn": 1,
+            "game_id": "prince-match",
+            "human": 0,
+            "autoplay_active": false,
+            "difficulty": "DIFFICULTY_PRINCE",
+            "origin_human_id": 0,
+            "players": [
+                {"id": 0, "human": true, "alive": true},
+                {"id": 1, "human": false, "alive": true},
+            ],
+        }));
+        let info_prince = ctrl.poll_game_once(true).unwrap();
+        assert_eq!(info_prince["difficulty"], json!("DIFFICULTY_PRINCE"));
+        assert_eq!(info_prince["players"][0]["no_ai_bonus"], json!(false));
+        assert_eq!(info_prince["players"][1]["no_ai_bonus"], json!(false));
     }
 }

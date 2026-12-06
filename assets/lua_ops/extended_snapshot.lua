@@ -174,6 +174,20 @@ for _,c in p:GetCities():Members() do
  item.occupied=read('city.occupied',function()return c:IsOccupied()end)
  item.owner_before_occupation=read('city.owner_before_occupation',function()return c:GetOwnerBeforeOccupation()end)
  item.founder=read('city.founder',function()return c:GetOriginalOwner()end)
+ -- City power status (Gathering Storm CityPanelPower.lua / PowerLensManager.lua).
+ read('city.power',function()
+  local pw=c.GetPower and c:GetPower() or nil
+  if not pw then return end
+  local req=pw.GetRequiredPower and pw:GetRequiredPower() or 0
+  local free=pw.GetFreePower and pw:GetFreePower() or 0
+  local temp=pw.GetTemporaryPower and pw:GetTemporaryPower() or 0
+  local gen=free+temp
+  if pw.IsFullyPoweredByActiveProject and pw:IsFullyPoweredByActiveProject()==true and gen<req then gen=req end
+  local powered=(req<=0) or (pw.IsFullyPowered and pw:IsFullyPowered()==true) or false
+  item.power_required=req
+  item.power_generated=gen
+  item.is_powered=powered
+ end)
  item.religion=read('city.religion',function()
   local r=c:GetReligion();if not r then return nil end
   local maj=r:GetMajorityReligion()

@@ -81,11 +81,38 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Returns `true` iff `difficulty` is strictly above Prince (`DIFFICULTY_PRINCE`),
+/// i.e. King / Emperor / Immortal / Deity where Civ 6 grants AI-only bonuses.
+pub fn is_high_difficulty(difficulty: Option<&str>) -> bool {
+    let Some(raw) = difficulty.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    matches!(
+        raw.to_ascii_uppercase().as_str(),
+        "DIFFICULTY_KING" | "DIFFICULTY_EMPEROR" | "DIFFICULTY_IMMORTAL" | "DIFFICULTY_DEITY"
+    )
+}
+
+/// Returns `true` iff `player_id` is the original human seat in a game above Prince difficulty,
+/// where Civ 6's engine permanently denies AI yield & starting-unit bonuses even in Observer mode.
+pub fn seat_has_no_ai_bonus(
+    player_id: Option<i64>,
+    origin_human_id: Option<i64>,
+    difficulty: Option<&str>,
+) -> bool {
+    match (player_id, origin_human_id) {
+        (Some(pid), Some(ohid)) if pid == ohid => is_high_difficulty(difficulty),
+        _ => false,
+    }
+}
+
 struct SpectatorInner {
     rev: u64,
     cached_rev: u64,
     cached_json: Vec<u8>,
     zh_map: HashMap<String, String>,
+    balance_popup_seq: u64,
+    balance_recovered_seq: u64,
     state: Map<String, Value>,
 }
 
@@ -144,6 +171,8 @@ impl SpectatorState {
             "bootstrap": null,
             "update": {"available": false, "required": false, "current_version": VERSION, "latest_version": VERSION},
             "game": {"status": "not_running", "turn": null, "game_id": null, "players": []},
+            "difficulty": null,
+            "origin_human_id": null,
             "match_prefs": null,
             "running": false,
             "selected_players": [],
@@ -161,6 +190,7 @@ impl SpectatorState {
             "s1_stats": {"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}},
             "victory": null,
             "budget_fallback": null,
+            "upstream_balance": null,
             "fatal_error": null,
         });
         let st = Self {
@@ -169,6 +199,8 @@ impl SpectatorState {
                 cached_rev: 0,
                 cached_json: Vec::new(),
                 zh_map: initial_map,
+                balance_popup_seq: 0,
+                balance_recovered_seq: 0,
                 state: initial_val.as_object().unwrap().clone(),
             })),
         };
@@ -222,6 +254,74 @@ impl SpectatorState {
     pub fn update_control_map(&self, fields: Map<String, Value>) {
         let mut g = self.inner.lock().unwrap();
         let mut changed = false;
+
+        let game_in = fields.get("game").and_then(|v| v.as_object());
+        let eff_difficulty: Option<String> = fields
+            .get("difficulty")
+            .or_else(|| game_in.and_then(|o| o.get("difficulty")))
+            .map(|v| {
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| {
+                g.state
+                    .get("difficulty")
+                    .or_else(|| g.state.get("game").and_then(|v| v.get("difficulty")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+        let eff_origin_human_id: Option<i64> = fields
+            .get("origin_human_id")
+            .or_else(|| game_in.and_then(|o| o.get("origin_human_id")))
+            .map(|v| v.as_i64().filter(|&id| (0..62).contains(&id)))
+            .unwrap_or_else(|| {
+                g.state
+                    .get("origin_human_id")
+                    .or_else(|| g.state.get("game").and_then(|v| v.get("origin_human_id")))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&id| (0..62).contains(&id))
+            })
+            .or_else(|| {
+                game_in.and_then(|o| {
+                    o.get("human")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&id| (0..62).contains(&id))
+                        .or_else(|| {
+                            o.get("players")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| {
+                                    arr.iter().find_map(|p| {
+                                        (p.get("human").and_then(|v| v.as_bool()) == Some(true))
+                                            .then(|| p.get("id").and_then(|v| v.as_i64()))
+                                            .flatten()
+                                            .filter(|&id| (0..62).contains(&id))
+                                    })
+                                })
+                        })
+                })
+            });
+
+        if !fields.contains_key("difficulty") {
+            if let Some(d_val) = game_in.and_then(|o| o.get("difficulty")) {
+                if g.state.get("difficulty") != Some(d_val) {
+                    g.state.insert("difficulty".into(), d_val.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !fields.contains_key("origin_human_id") {
+            if let Some(oh_val) = game_in.and_then(|o| o.get("origin_human_id")) {
+                if g.state.get("origin_human_id") != Some(oh_val) {
+                    g.state.insert("origin_human_id".into(), oh_val.clone());
+                    changed = true;
+                }
+            }
+        }
+
         for (k, v) in fields {
             let new_val = if k == "game" {
                 if let Some(mut obj) = v.as_object().cloned() {
@@ -242,6 +342,13 @@ impl SpectatorState {
                                     let leader = row.get("leader").and_then(|x| x.as_str());
                                     row.insert("leader_zh".into(), json!(g.tr_str(leader)));
                                 }
+                                let pid = row.get("id").and_then(|x| x.as_i64());
+                                let no_ai_bonus = seat_has_no_ai_bonus(
+                                    pid,
+                                    eff_origin_human_id,
+                                    eff_difficulty.as_deref(),
+                                );
+                                row.insert("no_ai_bonus".into(), json!(no_ai_bonus));
                                 translated.push(Value::Object(row));
                             }
                         }
@@ -286,6 +393,7 @@ impl SpectatorState {
         );
         g.state.insert("victory".into(), Value::Null);
         g.state.insert("budget_fallback".into(), Value::Null);
+        g.state.insert("upstream_balance".into(), Value::Null);
         g.state.insert("fatal_error".into(), Value::Null);
         g.state.insert("status_zh".into(), json!(status_zh));
         g.bump_rev();
@@ -317,6 +425,30 @@ impl SpectatorState {
 
         match kind {
             "scoreboard" => {
+                let eff_diff: Option<String> = event
+                    .get("difficulty")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| g.state.get("difficulty").and_then(|v| v.as_str()))
+                    .or_else(|| {
+                        g.state
+                            .get("game")
+                            .and_then(|v| v.get("difficulty"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let eff_ohid: Option<i64> = event
+                    .get("origin_human_id")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| g.state.get("origin_human_id").and_then(|v| v.as_i64()))
+                    .or_else(|| {
+                        g.state
+                            .get("game")
+                            .and_then(|v| v.get("origin_human_id"))
+                            .and_then(|v| v.as_i64())
+                    })
+                    .filter(|&id| (0..62).contains(&id));
                 let mut rows = Vec::new();
                 if let Some(players) = event.get("players").and_then(|v| v.as_array()) {
                     for p in players {
@@ -369,6 +501,13 @@ impl SpectatorState {
                             }
                         }
                         let id_val = p.get("id").cloned().unwrap_or(Value::Null);
+                        let pid = id_val.as_i64();
+                        let no_ai_bonus = p
+                            .get("no_ai_bonus")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or_else(|| {
+                                seat_has_no_ai_bonus(pid, eff_ohid, eff_diff.as_deref())
+                            });
                         let civ_zh_raw = g.tr_str(p.get("civ").and_then(|v| v.as_str()));
                         let civ_zh = if civ_zh_raw.is_empty() {
                             format!("文明 {id_val}")
@@ -393,6 +532,7 @@ impl SpectatorState {
                             "leader_zh": leader_zh,
                             "role_zh": role_zh,
                             "is_external_ai": p.get("is_external_ai").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "no_ai_bonus": no_ai_bonus,
                             "victory_goal": p.get("victory_goal").cloned().unwrap_or(Value::Null),
                             "score": p.get("score").cloned().unwrap_or(Value::Null),
                             "cities": p.get("cities").cloned().unwrap_or(Value::Null),
@@ -563,6 +703,26 @@ impl SpectatorState {
                     let dn = evs.len() - 300;
                     evs.drain(0..dn);
                 }
+                if g.state
+                    .get("upstream_balance")
+                    .and_then(|v| v.get("paused"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    g.balance_recovered_seq += 1;
+                    let rseq = g.balance_recovered_seq;
+                    let pseq = g.balance_popup_seq;
+                    g.state.insert(
+                        "upstream_balance".into(),
+                        json!({
+                            "paused": false,
+                            "recovered": true,
+                            "popup_seq": pseq,
+                            "recovered_seq": rseq,
+                            "message_zh": "云端 AI 账户余额已恢复，托管已自动继续！",
+                        }),
+                    );
+                }
                 g.bump_rev();
                 return json!({"ok": true, "translated": {"summary_zh": summary_zh, "steps_zh": steps_zh}});
             }
@@ -731,6 +891,106 @@ impl SpectatorState {
                 g.state.insert("budget_fallback".into(), json!(msg));
                 g.state
                     .insert("status_zh".into(), json!("预算封顶（已交回原版 AI）"));
+            }
+            "upstream_balance" => {
+                let paused = event.get("paused").and_then(|v| v.as_bool()).unwrap_or(true);
+                if paused {
+                    let prev_paused = g
+                        .state
+                        .get("upstream_balance")
+                        .and_then(|v| v.get("paused"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let want_popup = event.get("popup").and_then(|v| v.as_bool()).unwrap_or(!prev_paused);
+                    if want_popup || !prev_paused {
+                        g.balance_popup_seq += 1;
+                    }
+                    let pseq = g.balance_popup_seq;
+                    let rseq = g.balance_recovered_seq;
+                    let mode = event.get("mode").and_then(|v| v.as_str()).unwrap_or("managed");
+                    let default_title = if mode == "byok" {
+                        "自带 API 账户余额不足"
+                    } else {
+                        "云端 AI 余额暂时不足"
+                    };
+                    let default_msg = if mode == "byok" {
+                        "你自带的大模型 API 账户余额不足，当前托管已暂停等待。充值后客户端会自动继续当前托管，无需关闭游戏。"
+                    } else {
+                        "云端 AI 服务账户余额暂时不足，群主处理中，会尽快处理。当前托管已暂停并会自动重试，充值恢复后将自动继续，无需关闭游戏。"
+                    };
+                    let title_zh = event
+                        .get("title_zh")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_title);
+                    let message_zh = event
+                        .get("message_zh")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(default_msg);
+                    let attempt = event.get("attempt").and_then(|v| v.as_u64()).unwrap_or(1);
+                    let retry_in_sec = event.get("retry_in_sec").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let retrying = event.get("retrying").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let next_retry_at_ms = event
+                        .get("next_retry_at_ms")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| {
+                            if !retrying && retry_in_sec > 0 {
+                                Some(now_ms().saturating_add(retry_in_sec * 1000))
+                            } else {
+                                None
+                            }
+                        });
+                    crate::diag::append_log(&format!(
+                        "[upstream_balance] paused attempt={attempt} retry_in={retry_in_sec}s retrying={retrying} mode={mode}"
+                    ));
+                    g.state.insert("fatal_error".into(), Value::Null);
+                    g.state.insert(
+                        "upstream_balance".into(),
+                        json!({
+                            "paused": true,
+                            "recovered": false,
+                            "popup_seq": pseq,
+                            "recovered_seq": rseq,
+                            "retrying": retrying,
+                            "attempt": attempt,
+                            "retry_in_sec": retry_in_sec,
+                            "next_retry_at_ms": next_retry_at_ms,
+                            "provider": event.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
+                            "mode": mode,
+                            "title_zh": title_zh,
+                            "message_zh": message_zh,
+                        }),
+                    );
+                } else {
+                    let was_paused = g
+                        .state
+                        .get("upstream_balance")
+                        .and_then(|v| v.get("paused"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if was_paused || event.get("recovered").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        g.balance_recovered_seq += 1;
+                    }
+                    let pseq = g.balance_popup_seq;
+                    let rseq = g.balance_recovered_seq;
+                    let msg = event
+                        .get("message_zh")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("云端 AI 账户余额已恢复，托管已自动继续！");
+                    crate::diag::append_log("[upstream_balance] recovered; resuming takeover");
+                    g.state.insert(
+                        "upstream_balance".into(),
+                        json!({
+                            "paused": false,
+                            "recovered": true,
+                            "popup_seq": pseq,
+                            "recovered_seq": rseq,
+                            "message_zh": msg,
+                        }),
+                    );
+                }
             }
             "fatal_error" => {
                 let etype = event
@@ -1254,6 +1514,126 @@ mod tests {
         assert_eq!(snap2["fatal_error"], "RuntimeError: boom");
         assert_eq!(snap2["status_zh"], "云端异常（已中止）");
 
+        // 6. Upstream balance paused (popup once), countdown update (no duplicate popup), and recovery
+        st.push(&json!({
+            "kind": "upstream_balance",
+            "paused": true,
+            "popup": true,
+            "attempt": 1,
+            "retry_in_sec": 15,
+            "mode": "managed",
+            "status_zh": "余额不足（群主处理中），15 秒后自动重试（第 1 次）...",
+        }));
+        let b1 = st.snapshot();
+        assert_eq!(b1["upstream_balance"]["paused"], json!(true));
+        assert_eq!(b1["upstream_balance"]["popup_seq"], json!(1));
+        assert!(b1["fatal_error"].is_null());
+        assert!(b1["upstream_balance"]["message_zh"].as_str().unwrap().contains("群主处理中"));
+
+        st.push(&json!({
+            "kind": "upstream_balance",
+            "paused": true,
+            "popup": false,
+            "attempt": 2,
+            "retry_in_sec": 20,
+            "mode": "managed",
+        }));
+        let b2 = st.snapshot();
+        assert_eq!(b2["upstream_balance"]["popup_seq"], json!(1));
+        assert_eq!(b2["upstream_balance"]["attempt"], json!(2));
+
+        st.push(&json!({
+            "kind": "upstream_balance",
+            "paused": false,
+            "recovered": true,
+            "message_zh": "云端 AI 账户余额已恢复，托管已自动继续！",
+        }));
+        let b3 = st.snapshot();
+        assert_eq!(b3["upstream_balance"]["paused"], json!(false));
+        assert_eq!(b3["upstream_balance"]["recovered"], json!(true));
+        assert_eq!(b3["upstream_balance"]["recovered_seq"], json!(1));
+
         srv.shutdown();
+    }
+
+    #[test]
+    fn high_difficulty_and_observer_no_ai_bonus_propagation() {
+        assert!(!is_high_difficulty(None));
+        assert!(!is_high_difficulty(Some("")));
+        assert!(!is_high_difficulty(Some("UNKNOWN")));
+        assert!(!is_high_difficulty(Some("DIFFICULTY_SETTLER")));
+        assert!(!is_high_difficulty(Some("DIFFICULTY_CHIEFTAIN")));
+        assert!(!is_high_difficulty(Some("DIFFICULTY_WARLORD")));
+        assert!(!is_high_difficulty(Some("DIFFICULTY_PRINCE")));
+        assert!(is_high_difficulty(Some("DIFFICULTY_KING")));
+        assert!(is_high_difficulty(Some("DIFFICULTY_EMPEROR")));
+        assert!(is_high_difficulty(Some("DIFFICULTY_IMMORTAL")));
+        assert!(is_high_difficulty(Some("DIFFICULTY_DEITY")));
+        assert!(is_high_difficulty(Some(" difficulty_deity ")));
+
+        let st = SpectatorState::new(Some(HashMap::new()), false);
+
+        // Deity lobby: seat 0 is original human -> no_ai_bonus = true; seat 1 -> false.
+        st.update_control(json!({
+            "game": {
+                "status": "ingame_ready",
+                "turn": 1,
+                "game_id": "deity-obs-1",
+                "difficulty": "DIFFICULTY_DEITY",
+                "origin_human_id": 0,
+                "players": [
+                    {"id": 0, "human": true, "alive": true, "civ": "CIVILIZATION_INDONESIA"},
+                    {"id": 1, "human": false, "alive": true, "civ": "CIVILIZATION_CHINA"},
+                ],
+            }
+        }));
+        let snap1 = st.snapshot();
+        assert_eq!(snap1["difficulty"], json!("DIFFICULTY_DEITY"));
+        assert_eq!(snap1["origin_human_id"], json!(0));
+        assert_eq!(snap1["game"]["players"][0]["no_ai_bonus"], json!(true));
+        assert_eq!(snap1["game"]["players"][1]["no_ai_bonus"], json!(false));
+
+        // After reset_session_view + observer mode (is_human flipped to false), scoreboard keeps no_ai_bonus on seat 0.
+        st.reset_session_view("看海运行中");
+        st.push(&json!({
+            "kind": "scoreboard",
+            "turn": 25,
+            "players": [
+                {"id": 0, "civ": "CIVILIZATION_INDONESIA", "is_human": false, "is_external_ai": false, "score": 80},
+                {"id": 1, "civ": "CIVILIZATION_CHINA", "is_human": false, "is_external_ai": true, "score": 210},
+            ]
+        }));
+        let snap2 = st.snapshot();
+        assert_eq!(snap2["players"][0]["no_ai_bonus"], json!(true));
+        assert_eq!(snap2["players"][0]["role_zh"], json!("原版 AI"));
+        assert_eq!(snap2["players"][1]["no_ai_bonus"], json!(false));
+        assert_eq!(snap2["players"][1]["role_zh"], json!("外部 AI"));
+
+        // Prince difficulty: all seats are fair -> no_ai_bonus = false everywhere.
+        st.update_control(json!({
+            "game": {
+                "status": "ingame_ready",
+                "turn": 1,
+                "game_id": "prince-obs-1",
+                "difficulty": "DIFFICULTY_PRINCE",
+                "origin_human_id": 0,
+                "players": [
+                    {"id": 0, "human": true, "alive": true},
+                    {"id": 1, "human": false, "alive": true},
+                ],
+            }
+        }));
+        st.push(&json!({
+            "kind": "scoreboard",
+            "turn": 10,
+            "players": [
+                {"id": 0, "is_human": false, "is_external_ai": true, "score": 90},
+                {"id": 1, "is_human": false, "is_external_ai": false, "score": 92},
+            ]
+        }));
+        let snap3 = st.snapshot();
+        assert_eq!(snap3["game"]["players"][0]["no_ai_bonus"], json!(false));
+        assert_eq!(snap3["players"][0]["no_ai_bonus"], json!(false));
+        assert_eq!(snap3["players"][1]["no_ai_bonus"], json!(false));
     }
 }

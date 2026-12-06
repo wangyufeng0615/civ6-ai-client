@@ -235,6 +235,15 @@ for id=0,61 do
    category=csCat,suzerain_bonus=suzBonus,
    envoys=influence:GetTokensReceived(pid),
    most_envoys=read('city_state.most_envoys',function()return influence:GetMostTokensReceived()end),
+   second_most_envoys=read('city_state.second_most_envoys',function()
+    local top1,top2=0,0
+    for _,mid in ipairs(PlayerManager.GetAliveMajorIDs()) do
+     local tok=influence:GetTokensReceived(mid) or 0
+     if tok>=top1 then top2=top1;top1=tok
+     elseif tok>top2 then top2=tok end
+    end
+    return top2
+   end),
    can_give_envoy=p:GetInfluence():CanGiveTokensToPlayer(id),
    can_levy=p:GetInfluence():CanLevyMilitary(id),levy_cost=p:GetInfluence():GetLevyMilitaryCost(id),
    suzerain=suzerain,levy_counter=levyCounter,

@@ -63,7 +63,32 @@ function CivAIGreatWorkSlots(p)
         data.work_object=work.GreatWorkObjectType
         data.created_turn=buildings:GetTurnFromIndex(index)
         data.creator=work.GreatPersonIndividualType
-        if work.EraType then data.era=work.EraType end
+        local eraType=work.EraType
+        if not eraType and Game and Game.GetGreatWorkDataFromIndex then
+         local okD,inst=pcall(Game.GetGreatWorkDataFromIndex,index)
+         if okD and type(inst)=='table' then
+          if type(inst.EraType)=='string' and inst.EraType~='' then
+           eraType=inst.EraType
+          elseif type(inst.Era)=='number' and GameInfo.Eras and GameInfo.Eras[inst.Era] then
+           eraType=GameInfo.Eras[inst.Era].EraType
+          end
+         end
+        end
+        if eraType then data.era=eraType end
+        if Game and Game.GetGreatWorkPlayer then
+         local okP,gwPlayer=pcall(Game.GetGreatWorkPlayer,index)
+         if okP and type(gwPlayer)=='number' and gwPlayer>=0 then
+          local cfg=PlayerConfigurations and PlayerConfigurations[gwPlayer] or nil
+          local civ=cfg and cfg.GetCivilizationTypeName and cfg:GetCivilizationTypeName() or nil
+          if type(civ)=='string' and civ~='' then
+           data.origin_civ=civ
+          elseif gwPlayer==63 then
+           data.origin_civ='CIVILIZATION_BARBARIAN'
+          else
+           data.origin_civ='PLAYER_'..tostring(gwPlayer)
+          end
+         end
+        end
        end
       end
       out[#out+1]=data
@@ -248,7 +273,7 @@ local emergencies = Game.GetEmergencyManager()
 local result = {favor=player:GetFavor(), costs=wc:GetVotesandFavorCost(actorID),
   leader=Locale.Lookup(PlayerConfigurations[actorID]:GetLeaderName()),
   agenda=CivAIArray(), discussions=CivAIArray(), review=wc:GetReview(actorID)}
-for _, category in pairs(proposals.Proposals) do
+for _, category in pairs(proposals and proposals.Proposals or {}) do
   for _, row in pairs(category.ProposalsOfType) do
     local blocker=row.VotingRestriction and GameInfo.VotingBlockers[row.VotingRestriction] or nil
     local met=row.Target==actorID or (type(row.Target)=='number' and row.Target>=0 and player:GetDiplomacy():HasMet(row.Target))
@@ -487,7 +512,39 @@ local okRs, rsVal = pcall(function() return GameConfiguration.GetValue("RULESET"
 local ruleset = (okRs and type(rsVal)=="string" and rsVal~="") and rsVal or nil
 local okAp, apVal = pcall(function() return AutoplayManager and AutoplayManager.IsActive() end)
 local autoplay_active = (okAp and apVal) and true or false
-local s={{game_id=Game:GetProperty("CIVAI_TEST_ID"),turn=Game.GetCurrentGameTurn(),human=Game.GetLocalPlayer(),autoplay_active=autoplay_active,is_multiplayer=is_mp,ruleset=ruleset,players=CivAIArray()}}
+local local_p = Game.GetLocalPlayer()
+local origin_human_id = nil
+if not autoplay_active and type(local_p)=="number" and local_p>=0 and local_p<62 then
+ origin_human_id = local_p
+else
+ local okRp, rpVal = pcall(function() return AutoplayManager and AutoplayManager.GetReturnAsPlayer and AutoplayManager.GetReturnAsPlayer() or nil end)
+ if okRp and type(rpVal)=="number" and rpVal>=0 and rpVal<62 then
+  origin_human_id = rpVal
+ elseif Players[0] and Players[0]:IsMajor() then
+  origin_human_id = 0
+ end
+end
+local okDiff, diffVal = pcall(function()
+ local cid = origin_human_id or 0
+ local cfg = PlayerConfigurations[cid] or PlayerConfigurations[0]
+ local hid = cfg and cfg.GetHandicapTypeID and cfg:GetHandicapTypeID() or nil
+ if hid ~= nil and GameInfo and GameInfo.Difficulties then
+  local row = GameInfo.Difficulties[hid]
+  if row and row.DifficultyType then return row.DifficultyType end
+  for r in GameInfo.Difficulties() do
+   if r.Hash == hid or r.Index == hid or r.DifficultyType == hid then return r.DifficultyType end
+  end
+ end
+ local gh = GameConfiguration and GameConfiguration.GetValue and GameConfiguration.GetValue("GAME_HANDICAP") or nil
+ if type(gh)=="string" and gh~="" then return gh end
+ if gh ~= nil and GameInfo and GameInfo.Difficulties then
+  local row = GameInfo.Difficulties[gh]
+  if row and row.DifficultyType then return row.DifficultyType end
+ end
+ return nil
+end)
+local difficulty = (okDiff and type(diffVal)=="string" and diffVal~="") and diffVal or nil
+local s={{game_id=Game:GetProperty("CIVAI_TEST_ID"),turn=Game.GetCurrentGameTurn(),human=local_p,autoplay_active=autoplay_active,origin_human_id=origin_human_id,difficulty=difficulty,is_multiplayer=is_mp,ruleset=ruleset,players=CivAIArray()}}
 for id=0,61 do local p=Players[id];if p and p:IsMajor() then
  local cfg=PlayerConfigurations[id]
  table.insert(s.players,{{id=id,human=p:IsHuman(),active=p:IsTurnActive(),alive=p:IsAlive(),score=p.GetScore and p:GetScore() or 0,civ=cfg and cfg:GetCivilizationTypeName() or nil,leader=cfg and cfg:GetLeaderTypeName() or nil}})
@@ -2319,7 +2376,7 @@ print("CIVAI_JSON|"..CivAIEncode(out))"#,
                 r#"{guard}
 local actorID={actor};local player=assert(Players[actorID])
 assert(player:IsAlive() and player:IsMajor() and not player:IsHuman() and not player:IsTurnActive(),"Expected living nonhuman Congress participant")
-assert(Game.GetCurrentGameTurn()=={turn} and ((AutoplayManager and AutoplayManager.IsActive()) or (Players[{human}] and Players[{human}]:IsTurnActive())),"Congress turn changed")
+assert(Game.GetCurrentGameTurn()=={turn},"Congress turn changed")
 local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
 "#
             );
@@ -2697,5 +2754,169 @@ mod tests {
             .calls
             .iter()
             .any(|(_, lua)| lua.contains("UIManager:DequeuePopup")));
+    }
+
+    #[test]
+    fn game_context_queries_difficulty_and_origin_human_readonly() {
+        struct ContextTuner {
+            st: BTreeMap<i32, String>,
+            captured_lua: String,
+        }
+        impl TunerExec for ContextTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                lua: &str,
+                _context: &str,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<Vec<String>, String> {
+                self.captured_lua = lua.to_string();
+                Ok(vec![
+                    r#"CIVAI_JSON|{"game_id":"g1","turn":1,"human":0,"autoplay_active":false,"origin_human_id":0,"difficulty":"DIFFICULTY_DEITY","is_multiplayer":false,"ruleset":"RULESET_EXPANSION_2","players":[{"id":0,"human":true,"alive":true},{"id":1,"human":false,"alive":true}]}"#.to_string(),
+                ])
+            }
+        }
+        let mut t = ContextTuner {
+            st: BTreeMap::new(),
+            captured_lua: String::new(),
+        };
+        let ctx = game_context(&mut t).unwrap();
+        assert_eq!(ctx["difficulty"], "DIFFICULTY_DEITY");
+        assert_eq!(ctx["origin_human_id"], 0);
+        assert!(t.captured_lua.contains("GetHandicapTypeID"));
+        assert!(t.captured_lua.contains("GameInfo.Difficulties"));
+        assert!(t.captured_lua.contains("origin_human_id=origin_human_id"));
+        assert!(t.captured_lua.contains("difficulty=difficulty"));
+        assert!(!t.captured_lua.contains("AttachModifierByID"));
+        assert!(!t.captured_lua.contains("InitUnit"));
+    }
+
+    #[test]
+    fn congress_observe_supports_observer_mode_and_nil_safe_proposals() {
+        struct ObserveTuner {
+            st: BTreeMap<i32, String>,
+            captured_lua: String,
+        }
+        impl TunerExec for ObserveTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                lua: &str,
+                _context: &str,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<Vec<String>, String> {
+                self.captured_lua = lua.to_string();
+                Ok(vec![
+                    r#"CIVAI_JSON|{"turn":51,"segment":-1255512453,"actor":1,"resolutions":[],"proposals":[]}"#.to_string(),
+                ])
+            }
+        }
+        let mut t = ObserveTuner {
+            st: BTreeMap::new(),
+            captured_lua: String::new(),
+        };
+        let params = json!({
+            "game_id": "CivAI_obs_wc",
+            "human": 1000,
+            "player": 1,
+            "turn": 51,
+            "segment": -1255512453
+        });
+        let out = run_named_query(&mut t, None, "congress_observe", &params).unwrap();
+        assert_eq!(out["turn"], 51);
+        assert!(t.captured_lua.contains("Game.GetCurrentGameTurn()==51"));
+        assert!(t.captured_lua.contains("wc:IsInSession() and Game.GetCurrentTurnSegment()==-1255512453"));
+        assert!(!t.captured_lua.contains("Players[1000]:IsTurnActive()"));
+        assert!(t.captured_lua.contains("proposals and proposals.Proposals or {}"));
+    }
+
+    #[test]
+    fn great_work_slots_lua_extracts_era_and_origin_civ() {
+        assert!(GREAT_WORK_SLOTS_LUA.contains("Game.GetGreatWorkPlayer"));
+        assert!(GREAT_WORK_SLOTS_LUA.contains("Game.GetGreatWorkDataFromIndex"));
+        assert!(GREAT_WORK_SLOTS_LUA.contains("data.era"));
+        assert!(GREAT_WORK_SLOTS_LUA.contains("data.origin_civ"));
+        assert!(GREAT_WORK_SLOTS_LUA.contains("GetCivilizationTypeName"));
+    }
+
+    #[test]
+    fn lua_snapshot_assets_use_verified_apis_and_preserve_fow_guard() {
+        let ingame = lua_text("ingame_snapshot.lua").unwrap();
+        for cmd in [
+            "UNITCOMMAND_PROJECT_PRODUCTION",
+            "UNITCOMMAND_WONDER_PRODUCTION",
+            "UNITCOMMAND_DISTRICT_PRODUCTION",
+            "UNITCOMMAND_BUILDING_PRODUCTION",
+            "UNITCOMMAND_CONDEMN_HERETIC",
+            "UNITCOMMAND_PLUNDER_TRADE_ROUTE",
+            "UNITCOMMAND_AIRLIFT",
+            "UNITCOMMAND_PARADROP",
+        ] {
+            assert!(ingame.contains(cmd), "ingame_snapshot.lua missing {cmd}");
+        }
+        for legacy in [
+            "UNITOPERATION_PROJECT_PRODUCTION",
+            "UNITOPERATION_WONDER_PRODUCTION",
+            "UNITOPERATION_DISTRICT_PRODUCTION",
+            "UNITOPERATION_BUILDING_PRODUCTION",
+            "UNITOPERATION_CONDEMN_HERETIC",
+            "UNITOPERATION_PLUNDER_TRADE_ROUTE",
+            "UNITOPERATION_AIRLIFT",
+            "UNITOPERATION_PARADROP",
+        ] {
+            assert!(
+                !ingame.contains(legacy),
+                "ingame_snapshot.lua must not probe legacy {legacy}"
+            );
+        }
+
+        let ext = lua_text("extended_snapshot.lua").unwrap();
+        assert!(ext.contains("GetPower"));
+        assert!(ext.contains("GetRequiredPower"));
+        assert!(ext.contains("GetFreePower"));
+        assert!(ext.contains("GetTemporaryPower"));
+        assert!(ext.contains("IsFullyPowered"));
+        assert!(ext.contains("IsFullyPoweredByActiveProject"));
+        assert!(ext.contains("power_required"));
+        assert!(ext.contains("power_generated"));
+        assert!(ext.contains("is_powered"));
+        assert!(
+            !ext.contains("GetGeneratedPower("),
+            "Civ 6 CityPower has no GetGeneratedPower() method"
+        );
+
+        let ps = lua_text("player_snapshot.lua").unwrap();
+        assert!(ps.contains("second_most_envoys"));
+        assert!(ps.contains("PlayerManager.GetAliveMajorIDs"));
+        assert!(ps.contains("GetTokensReceived"));
+
+        let snap = lua_text("snapshot.lua").unwrap();
+        assert!(snap.contains("GI.wonders"));
+        assert!(snap.contains("wondersReady"));
+        assert!(snap.contains("GetWonderType"));
+        assert!(snap.contains("IsWonderComplete"));
+        assert!(snap.contains("IsNationalPark"));
+        assert!(snap.contains("tile.national_park"));
+        let vis_guard = snap
+            .find("if tile.visible or tile.owner==pid then")
+            .expect("missing FOW visibility guard in snapshot.lua");
+        let vis_block = &snap[vis_guard..];
+        let next_vis = vis_block
+            .find("if tile.visible then")
+            .expect("missing visible-only block after visibility guard");
+        let guarded = &vis_block[..next_vis];
+        assert!(guarded.contains("tile.district"));
+        assert!(guarded.contains("tile.wonder"));
+        assert!(guarded.contains("tile.national_park"));
+        assert!(
+            !snap[..vis_guard].contains("tile.district")
+                && !snap[..vis_guard].contains("tile.wonder")
+                && !snap[..vis_guard].contains("tile.national_park"),
+            "district/wonder/national_park must not be emitted outside FOW guard"
+        );
     }
 }

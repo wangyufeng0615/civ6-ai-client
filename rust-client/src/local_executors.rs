@@ -2063,7 +2063,7 @@ print("CIVAI_JSON|"..CivAIEncode({{id=assert(DiplomacyManager.FindOpenSessionID(
                 r#"{}
 local actorID={actor};local player=assert(Players[actorID])
 assert(player:IsAlive() and player:IsMajor() and not player:IsHuman() and not player:IsTurnActive(),"Expected living nonhuman Congress participant")
-assert(Game.GetCurrentGameTurn()=={turn} and Players[{human}]:IsTurnActive(),"Congress turn changed")
+assert(Game.GetCurrentGameTurn()=={turn} and ((AutoplayManager and AutoplayManager.IsActive()) or (Players[{human}] and Players[{human}]:IsTurnActive())),"Congress turn changed")
 local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
 "#,
                 guard_lua(gid, human)?

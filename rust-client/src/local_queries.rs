@@ -805,10 +805,12 @@ pub fn human_side_status(t: &mut dyn TunerExec) -> Result<Value, String> {
 
     if session.is_none() {
         let open_lua = r#"local h=Game.GetLocalPlayer()
-for i=0,61 do
-  if i~=h then
-    local sid=DiplomacyManager.FindOpenSessionID(h,i)
-    if sid then print("CIVAI_OPEN_SESSION|"..tostring(sid).."|"..tostring(i).."|"..tostring(h)); break end
+if h>=0 and h<62 then
+  for i=0,61 do
+    if i~=h then
+      local sid=DiplomacyManager.FindOpenSessionID(h,i)
+      if sid then print("CIVAI_OPEN_SESSION|"..tostring(sid).."|"..tostring(i).."|"..tostring(h)); break end
+    end
   end
 end"#;
         if let Ok(lines) = t.execute(open_lua, "InGame") {
@@ -1878,6 +1880,9 @@ print("CIVAI_JSON|"..CivAIEncode({{turn_active=actor:IsTurnActive(),peers=out}})
         "human_deal_session" => {
             let actor = req_i64(params.get("actor"), "actor")?;
             let human = req_i64(params.get("human"), "human")?;
+            if !(0..62).contains(&human) {
+                return Ok(json!({"id": Value::Null, "pending": false}));
+            }
             let code = format!(
                 r#"{ser}print("CIVAI_JSON|"..CivAIEncode({{id=DiplomacyManager.FindOpenSessionID({actor},{human}),pending=DealManager.HasPendingDeal({actor},{human})}}))"#
             );
@@ -2314,7 +2319,7 @@ print("CIVAI_JSON|"..CivAIEncode(out))"#,
                 r#"{guard}
 local actorID={actor};local player=assert(Players[actorID])
 assert(player:IsAlive() and player:IsMajor() and not player:IsHuman() and not player:IsTurnActive(),"Expected living nonhuman Congress participant")
-assert(Game.GetCurrentGameTurn()=={turn} and Players[{human}]:IsTurnActive(),"Congress turn changed")
+assert(Game.GetCurrentGameTurn()=={turn} and ((AutoplayManager and AutoplayManager.IsActive()) or (Players[{human}] and Players[{human}]:IsTurnActive())),"Congress turn changed")
 local wc=assert(Game.GetWorldCongress());assert(wc:IsInSession() and Game.GetCurrentTurnSegment()=={segment},"Voting phase closed")
 "#
             );

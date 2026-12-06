@@ -749,7 +749,7 @@ impl NativeHooks {
             {
                 let mut t = Tuner::connect_default()?;
                 t.execute_gc(&format!(
-                    r#"assert(Game:GetProperty("CIVAI_TEST_ID"),"Marked session only");assert(Game.GetLocalPlayer()=={human},"Human changed");assert(Players[{human}]:IsHuman());assert(not GameConfiguration.IsAnyMultiplayer(),"Single player only")"#
+                    r#"assert(Game:GetProperty("CIVAI_TEST_ID"),"Marked session only");assert(Game.GetLocalPlayer()=={human},"Human changed");assert((AutoplayManager and AutoplayManager.IsActive()) or (Players[{human}] and Players[{human}]:IsHuman()),"Human or observer required");assert(not GameConfiguration.IsAnyMultiplayer(),"Single player only")"#
                 ))?;
                 for &p in &players {
                     if !(0..62).contains(&p) || p == human {

@@ -451,7 +451,7 @@ fn strip_json_print(src: &str, marker: &str) -> Result<String, String> {
 
 pub fn ui_turn_lua(turn: i64, human: i64) -> String {
     format!(
-        "(Game.GetCurrentGameTurn()=={turn} or (Game.GetCurrentGameTurn()=={} and not Players[{human}]:IsTurnActive()))",
+        "(Game.GetCurrentGameTurn()=={turn} or (Game.GetCurrentGameTurn()=={} and (not Players[{human}] or not Players[{human}]:IsTurnActive())))",
         turn - 1
     )
 }
@@ -485,7 +485,9 @@ local is_mp = GameConfiguration.IsAnyMultiplayer() and true or false
 assert(not is_mp, "Single player only")
 local okRs, rsVal = pcall(function() return GameConfiguration.GetValue("RULESET") end)
 local ruleset = (okRs and type(rsVal)=="string" and rsVal~="") and rsVal or nil
-local s={{game_id=Game:GetProperty("CIVAI_TEST_ID"),turn=Game.GetCurrentGameTurn(),human=Game.GetLocalPlayer(),is_multiplayer=is_mp,ruleset=ruleset,players=CivAIArray()}}
+local okAp, apVal = pcall(function() return AutoplayManager and AutoplayManager.IsActive() end)
+local autoplay_active = (okAp and apVal) and true or false
+local s={{game_id=Game:GetProperty("CIVAI_TEST_ID"),turn=Game.GetCurrentGameTurn(),human=Game.GetLocalPlayer(),autoplay_active=autoplay_active,is_multiplayer=is_mp,ruleset=ruleset,players=CivAIArray()}}
 for id=0,61 do local p=Players[id];if p and p:IsMajor() then
  local cfg=PlayerConfigurations[id]
  table.insert(s.players,{{id=id,human=p:IsHuman(),active=p:IsTurnActive(),alive=p:IsAlive(),score=p.GetScore and p:GetScore() or 0,civ=cfg and cfg:GetCivilizationTypeName() or nil,leader=cfg and cfg:GetLeaderTypeName() or nil}})
@@ -523,12 +525,12 @@ pub fn mark_session(
     ];
     if map_mode == "live" || map_mode == "terrain" {
         gc_lua.push(
-            r#"if not Game:GetProperty("CIVAI_HUMAN_PLOTS_REVEALED") then pv:RevealAllPlots(); Game:SetProperty("CIVAI_HUMAN_PLOTS_REVEALED", 1); print("CIVAI_DID_REVEAL=1") end"#.to_string(),
+            r#"if pv and not Game:GetProperty("CIVAI_HUMAN_PLOTS_REVEALED") then pv:RevealAllPlots(); Game:SetProperty("CIVAI_HUMAN_PLOTS_REVEALED", 1); print("CIVAI_DID_REVEAL=1") end"#.to_string(),
         );
     }
     if map_mode == "live" {
         gc_lua.push(
-            r#"if not Game:GetProperty("CIVAI_HUMAN_LIVE_VISION") then for i = 0, Map.GetPlotCount() - 1 do pv:ChangeVisibilityCount(i, 1) end; Game:SetProperty("CIVAI_HUMAN_LIVE_VISION", 1) end"#.to_string(),
+            r#"if pv and not Game:GetProperty("CIVAI_HUMAN_LIVE_VISION") then for i = 0, Map.GetPlotCount() - 1 do pv:ChangeVisibilityCount(i, 1) end; Game:SetProperty("CIVAI_HUMAN_LIVE_VISION", 1) end"#.to_string(),
         );
     }
     gc_lua.push(r#"print("FINAL_GID=" .. tostring(Game:GetProperty("CIVAI_TEST_ID")))"#.to_string());
@@ -569,6 +571,51 @@ end"#,
         )?;
     }
     Ok(json!({"game_id": final_gid}))
+}
+
+/// Enable or disable Civ 6's official built-in Autoplay Observer seat (`PlayerTypes.OBSERVER` = 1000).
+/// Locally initiated by the user selecting 看海模式; cleanly restores `return_player` when stopped.
+pub fn set_observer_mode(
+    t: &mut dyn TunerExec,
+    enable: bool,
+    return_player: i32,
+) -> Result<Value, String> {
+    let rp = if (0..62).contains(&return_player) {
+        return_player
+    } else {
+        0
+    };
+    let code = if enable {
+        format!(
+            r#"assert(not GameConfiguration.IsAnyMultiplayer(), "Single player only")
+assert(AutoplayManager, "AutoplayManager unavailable")
+if not AutoplayManager.IsActive() then
+ AutoplayManager.SetReturnAsPlayer({rp})
+ AutoplayManager.SetObserveAsPlayer(PlayerTypes.OBSERVER or 1000)
+ AutoplayManager.SetTurns(-1)
+ AutoplayManager.SetActive(true)
+end
+print("CIVAI_OBS|"..tostring(AutoplayManager.IsActive()).."|"..tostring(Game.GetLocalPlayer()))"#
+        )
+    } else {
+        r#"if AutoplayManager and AutoplayManager.IsActive() then
+ AutoplayManager.SetActive(false)
+end
+print("CIVAI_OBS|"..tostring((AutoplayManager and AutoplayManager.IsActive()) or false).."|"..tostring(Game.GetLocalPlayer()))"#
+            .to_string()
+    };
+    let lines = t.execute_gc(&code)?;
+    let (active, local_p) = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("CIVAI_OBS|"))
+        .map(|rest| {
+            let mut parts = rest.split('|');
+            let act = parts.next() == Some("true");
+            let lp = parts.next().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(-1);
+            (act, lp)
+        })
+        .unwrap_or((enable, if enable { 1000 } else { rp }));
+    Ok(json!({"active": active, "local_player": local_p, "return_player": rp}))
 }
 
 pub fn detect_game_victory(

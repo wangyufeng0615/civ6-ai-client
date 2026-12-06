@@ -560,6 +560,7 @@
                   <label class="opt">对局场景
                     <select id="sel-scenario">
                       <option value="standard" selected>标准对抗（默认）</option>
+                      <option value="observer">看海模式（纯观战，AI 混战）</option>
                       <option value="tower_defense_t25">塔防：第 25 回合总攻</option>
                       <option value="tower_defense_now">塔防：见面即战</option>
                     </select>
@@ -941,7 +942,9 @@
           const route = $('sel-route').value;
           const body = { players: Array.from(selectedIds), map_mode: $('inp-map').value, route };
           if (scenario !== 'standard') body.scenario = scenario;
-          else if (route !== 'free') body.victory_goals = Object.fromEntries(Array.from(selectedIds).map(id => [String(id), route]));
+          if ((scenario === 'standard' || scenario === 'observer') && route !== 'free') {
+            body.victory_goals = Object.fromEntries(Array.from(selectedIds).map(id => [String(id), route]));
+          }
           await postApi('/api/session/start', body);
         });
         viewPinned = null;
@@ -987,7 +990,8 @@
       hint.textContent = msg;
     }
     function pickPreset(mode) {
-      const players = ((latestState && latestState.game && latestState.game.players) || []).filter(p => !p.human && p.alive && p.id < 62);
+      const isObs = $('sel-scenario').value === 'observer';
+      const players = ((latestState && latestState.game && latestState.game.players) || []).filter(p => (isObs || !p.human) && p.alive && p.id < 62);
       selectedIds.clear();
       if (mode === 'all') players.forEach(p => selectedIds.add(p.id));
       else if (mode === 'top1' && players.length) selectedIds.add([...players].sort((a, b) => (b.score || 0) - (a.score || 0))[0].id);
@@ -996,14 +1000,15 @@
       renderCivGrid(latestState);
     }
     function civGridSignature(visible) {
-      return visible.map(p => `${p.id}:${p.score ?? 0}:${p.human ? 1 : 0}:${selectedIds.has(p.id) ? 1 : 0}:${p.civ_zh}`).join('|');
+      const scen = $('sel-scenario').value;
+      return scen + '::' + visible.map(p => `${p.id}:${p.score ?? 0}:${p.human ? 1 : 0}:${selectedIds.has(p.id) ? 1 : 0}:${p.civ_zh}`).join('|');
     }
     function applyScenarioAndRoute(scenario, route) {
       const selScen = $('sel-scenario');
       const selRoute = $('sel-route');
       const scen = scenario || 'standard';
       if (Array.from(selScen.options).some(o => o.value === scen)) selScen.value = scen;
-      $('route-wrap').hidden = scen !== 'standard';
+      $('route-wrap').hidden = (scen !== 'standard' && scen !== 'observer');
       const rt = route || 'free';
       if (Array.from(selRoute.options).some(o => o.value === rt)) selRoute.value = rt;
     }
@@ -1017,29 +1022,37 @@
       }
       const visible = (g.players || []).filter(p => p.id < 62 && p.alive);
       const aiList = visible.filter(p => !p.human);
-      const lobbySig = `${g.game_id || ''}:${aiList.map(p => p.id).join(',')}`;
+      const lobbySig = `${g.game_id || ''}:${visible.map(p => p.id).join(',')}`;
       if (lobbySig !== lastLobbySig) { lastLobbySig = lobbySig; hasInitializedSelection = false; selectedIds.clear(); }
-      const validAiSet = new Set(aiList.map(p => p.id));
-      for (const id of Array.from(selectedIds)) if (!validAiSet.has(id)) selectedIds.delete(id);
-      if (!hasInitializedSelection && aiList.length) {
+      if (!hasInitializedSelection && visible.length) {
         const mp = data && data.match_prefs;
-        const restored = mp && Array.isArray(mp.players) ? mp.players.map(Number).filter(id => validAiSet.has(id)) : [];
-        if (restored.length) { restored.forEach(id => selectedIds.add(id)); applyScenarioAndRoute(mp.scenario, mp.route); }
-        else { aiList.forEach(p => selectedIds.add(p.id)); applyScenarioAndRoute('standard', 'free'); }
+        const restoredScen = (mp && mp.scenario) || 'standard';
+        const allowAll = restoredScen === 'observer';
+        const basePool = allowAll ? visible : aiList;
+        const baseSet = new Set(basePool.map(p => p.id));
+        const restored = mp && Array.isArray(mp.players) ? mp.players.map(Number).filter(id => baseSet.has(id)) : [];
+        if (restored.length) { applyScenarioAndRoute(restoredScen, mp.route); restored.forEach(id => selectedIds.add(id)); }
+        else { applyScenarioAndRoute('standard', 'free'); aiList.forEach(p => selectedIds.add(p.id)); }
         hasInitializedSelection = true;
       }
+      const isObs = $('sel-scenario').value === 'observer';
+      const validSet = new Set((isObs ? visible : aiList).map(p => p.id));
+      for (const id of Array.from(selectedIds)) if (!validSet.has(id)) selectedIds.delete(id);
       updateStartControls();
       const nextSig = civGridSignature(visible);
       if (nextSig === sigCivGrid) return;
       sigCivGrid = nextSig;
       $('civ-grid').innerHTML = visible.map(p => {
-        const isH = !!p.human;
-        const isSel = !isH && selectedIds.has(p.id);
-        return `<label class="civ-row${isH ? ' human' : ''}${isSel ? ' sel' : ''}" data-civ-card="${p.id}">
-          <input type="checkbox" data-civ-id="${p.id}" ${isSel ? 'checked' : ''} ${isH ? 'disabled' : ''} />
+        const isLockedHuman = !isObs && !!p.human;
+        const isSel = !isLockedHuman && selectedIds.has(p.id);
+        const ctlLabel = isLockedHuman
+          ? '你自己'
+          : (p.human ? (isSel ? '原玩家位 · 外置 AI' : '原玩家位 · 原版 AI') : (isSel ? '外置 AI' : '原版 AI'));
+        return `<label class="civ-row${isLockedHuman ? ' human' : ''}${isSel ? ' sel' : ''}" data-civ-card="${p.id}">
+          <input type="checkbox" data-civ-id="${p.id}" ${isSel ? 'checked' : ''} ${isLockedHuman ? 'disabled' : ''} />
           <span class="c-name">${esc(p.civ_zh || ('文明 ' + p.id))}</span>
           <span class="c-leader">${esc(p.leader_zh || '')}</span>
-          <span class="c-ctl">${isH ? '你自己' : (isSel ? '外置 AI' : '原版 AI')}</span>
+          <span class="c-ctl">${ctlLabel}</span>
         </label>`;
       }).join('');
     }
@@ -1699,9 +1712,11 @@
     $('inp-server').addEventListener('input', () => { dirtyFields.server = true; });
     $('inp-map').addEventListener('change', () => { dirtyFields.map = true; });
     $('sel-scenario').addEventListener('change', evt => {
-      const isTd = evt.target.value !== 'standard';
+      const val = evt.target.value;
+      const isTd = val === 'tower_defense_t25' || val === 'tower_defense_now';
       $('route-wrap').hidden = isTd;
-      if (isTd) pickPreset('all');
+      if (isTd || val === 'observer') pickPreset('all');
+      else { sigCivGrid = ''; renderCivGrid(latestState); }
     });
     $('civ-grid').addEventListener('change', evt => {
       const cb = evt.target.closest('input[type="checkbox"][data-civ-id]');

@@ -547,7 +547,7 @@ fn run_ig_with_catchup(
                     return Err(err);
                 }
                 let core = t.execute_gc(&format!(
-                    r#"print("CIVAI_CORE|"..Game.GetCurrentGameTurn().."|"..tostring(Players[{actor}]:IsTurnActive()).."|"..tostring(Players[{human}]:IsTurnActive()))"#
+                    r#"print("CIVAI_CORE|"..Game.GetCurrentGameTurn().."|"..tostring(Players[{actor}]:IsTurnActive()).."|"..tostring((Players[{human}] and Players[{human}]:IsTurnActive()) or false))"#
                 ))?;
                 if core != vec![format!("CIVAI_CORE|{turn}|true|false")]
                     || attempt == UI_CATCH_UP_READS

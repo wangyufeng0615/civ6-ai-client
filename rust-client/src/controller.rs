@@ -83,6 +83,13 @@ pub trait ControllerEnv: Send + Sync {
     fn probe_tuner(&self) -> TunerProbeResult;
     fn open_url(&self, url: &str) -> Result<(), String>;
     fn save_settings_disk(&self, cfg: &ClientSettings) -> Result<(), String>;
+    fn set_observer_mode(&self, enable: bool, return_player: i32) -> Result<Value, String> {
+        Ok(json!({
+            "active": enable,
+            "local_player": if enable { 1000 } else { return_player },
+            "return_player": return_player,
+        }))
+    }
 }
 
 pub struct RealControllerEnv {
@@ -165,6 +172,11 @@ impl ControllerEnv for RealControllerEnv {
 
     fn save_settings_disk(&self, cfg: &ClientSettings) -> Result<(), String> {
         save_settings(cfg, self.settings_path.as_deref()).map(|_| ())
+    }
+
+    fn set_observer_mode(&self, enable: bool, return_player: i32) -> Result<Value, String> {
+        let mut t = Tuner::connect_default()?;
+        local_queries::set_observer_mode(&mut t, enable, return_player)
     }
 }
 
@@ -1381,6 +1393,12 @@ impl DesktopController {
         let scenario_norm = normalize_scenario(
             payload.get("scenario").and_then(|v| v.as_str()).unwrap_or("standard"),
         );
+        let is_observer = scenario_norm == "observer";
+        let return_human = game
+            .get("human")
+            .and_then(|v| v.as_i64())
+            .filter(|&h| (0..62).contains(&h))
+            .unwrap_or(0) as i32;
         let route_norm = extract_route_from_payload(payload, &scenario_norm);
 
         let map_mode = payload
@@ -1429,7 +1447,7 @@ impl DesktopController {
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty() && *s != "standard")
             {
-                if !matches!(sc_raw, "tower_defense_t25" | "tower_defense_now" | "tower_defense") {
+                if !matches!(sc_raw, "tower_defense_t25" | "tower_defense_now" | "tower_defense" | "observer") {
                     return Err(format!("Invalid scenario: {sc_raw:?}"));
                 }
                 qp.append_pair("scenario", sc_raw);
@@ -1499,7 +1517,22 @@ impl DesktopController {
             });
         let orig_players_spec = players_spec.clone();
 
-        self.spectator.reset_session_view("正在连接云端大脑...");
+        if is_observer {
+            self.env.set_observer_mode(true, return_human).map_err(|e| {
+                format!("开启看海观战模式失败（AutoplayManager）：{e}")
+            })?;
+            crate::diag::append_log(&format!(
+                "[observer] AutoplayManager activated (return_player={return_human}, players={players_spec})"
+            ));
+            // Give Civ 6 a brief tick to transition Player 0 into AI-controlled observer state.
+            thread::sleep(Duration::from_millis(350));
+        }
+
+        self.spectator.reset_session_view(if is_observer {
+            "正在开启看海模式并连接云端大脑..."
+        } else {
+            "正在连接云端大脑..."
+        });
         self.spectator.update_control(json!({
             "running": true,
             "selected_players": selected_val,
@@ -1723,6 +1756,13 @@ impl DesktopController {
                                     old_gid.as_deref(),
                                 ) {
                                     RestartWaitOutcome::Ready(new_selected) => {
+                                        if is_observer {
+                                            if let Err(oe) = this.env.set_observer_mode(true, return_human) {
+                                                crate::diag::append_log(&format!("[observer] re-enable after restart failed: {oe}"));
+                                            } else {
+                                                thread::sleep(Duration::from_millis(350));
+                                            }
+                                        }
                                         if let (Some(ref mut fb_s), Ok(cur_u)) = (&mut fallback_ws_url, Url::parse(&ws_url_str)) {
                                             if let Ok(mut fb_u) = Url::parse(fb_s) {
                                                 fb_u.set_query(cur_u.query());
@@ -1809,6 +1849,12 @@ impl DesktopController {
                 }
 
                 guard_bg.close();
+                if is_observer {
+                    let _ = this.env.set_observer_mode(false, return_human);
+                    crate::diag::append_log(&format!(
+                        "[observer] AutoplayManager deactivated; restored seat {return_human}"
+                    ));
+                }
                 active_bg.store(false, Ordering::SeqCst);
                 {
                     let mut g = this.inner.lock().unwrap();
@@ -1913,7 +1959,7 @@ pub fn lobby_fingerprint(players: &[Value]) -> String {
 }
 
 fn extract_route_from_payload(payload: &Value, scenario: &str) -> String {
-    if scenario != "standard" {
+    if scenario != "standard" && scenario != "observer" {
         return "auto".to_string();
     }
     if let Some(rt) = payload
@@ -1991,10 +2037,14 @@ fn rebuild_ws_url_for_players(
     orig_players_spec: &str,
     game_players: &[Value],
 ) -> (String, Value) {
+    let is_obs = Url::parse(ws_url_str)
+        .ok()
+        .map(|u| u.query_pairs().any(|(k, v)| k == "scenario" && v == "observer"))
+        .unwrap_or(false);
     let ai_ids: Vec<i64> = game_players
         .iter()
         .filter(|p| {
-            p.get("human").and_then(|v| v.as_bool()) == Some(false)
+            (is_obs || p.get("human").and_then(|v| v.as_bool()) == Some(false))
                 && p.get("alive").and_then(|v| v.as_bool()).unwrap_or(true)
         })
         .filter_map(|p| p.get("id").and_then(|v| v.as_i64()))
@@ -2823,5 +2873,32 @@ mod tests {
 
         // Drain server thread cleanly (ignore remaining accepts).
         drop(srv);
+    }
+
+    #[test]
+    fn observer_mode_normalization_restart_player0_and_nil_safe_turn_guard() {
+        assert_eq!(normalize_scenario("observer"), "observer");
+        assert_eq!(normalize_scenario("autoplay"), "observer");
+        assert_eq!(
+            extract_route_from_payload(&json!({"route": "auto"}), "observer"),
+            "auto"
+        );
+        // Nil-safe ui_turn_lua when human seat is PlayerTypes.OBSERVER (1000)
+        let turn_lua = crate::local_queries::ui_turn_lua(12, 1000);
+        assert!(turn_lua.contains("not Players[1000]"), "got: {turn_lua}");
+
+        // Restarting in observer mode preserves Player 0 in the controlled list
+        let players = vec![
+            json!({"id": 0, "human": true, "alive": true}),
+            json!({"id": 1, "human": false, "alive": true}),
+            json!({"id": 2, "human": false, "alive": true}),
+        ];
+        let (new_url, new_sel) = rebuild_ws_url_for_players(
+            "wss://example.org/v1/session?players=0,1,2&scenario=observer",
+            "0,1,2",
+            &players,
+        );
+        assert!(new_url.contains("players=0%2C1%2C2") || new_url.contains("players=0,1,2"));
+        assert_eq!(new_sel, json!([0, 1, 2]));
     }
 }

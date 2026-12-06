@@ -35,6 +35,7 @@ pub fn normalize_scenario(raw: &str) -> String {
         "tower_defense_t25" => "tower_defense_t25".to_string(),
         "tower_defense_now" => "tower_defense_now".to_string(),
         "tower_defense" => "tower_defense_t25".to_string(),
+        "observer" | "autoplay" | "watch" | "spectate" => "observer".to_string(),
         _ => "standard".to_string(),
     }
 }

@@ -35,7 +35,8 @@ if SERVER_REPO.is_dir():
     sys.path.insert(0, str(SERVER_REPO))
 sys.path.insert(0, str(CLIENT_REPO / "scripts"))
 
-from build_release import __version__ as CLIENT_VERSION, canonical_manifest_bytes  # noqa: E402
+from build_release import __version__ as CLIENT_VERSION, canonical_manifest_bytes, canonical_signed_bytes  # noqa: E402
+from build_probe_pack import PACK_KIND, collect_files  # noqa: E402
 
 
 def _pick_rust_exe() -> Path:
@@ -135,6 +136,19 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 ws_srv.start()
                 srv_port = ws_srv.bound_port
 
+                # A real signed probe pack published on the server, as build_probe_pack.py makes it.
+                pack_version = int(time.time())
+                probe_pack = {
+                    "kind": PACK_KIND,
+                    "pack_version": pack_version,
+                    "min_client_version": CLIENT_VERSION,
+                    "max_client_version": CLIENT_VERSION,
+                    "current_steam_build": "steam-26595377",
+                    "files": collect_files(),
+                }
+                probe_pack["signature"] = base64.b64encode(priv.sign(canonical_signed_bytes(probe_pack))).decode("ascii")
+                db.set_config("probe_pack", probe_pack)
+
                 # Point the client at the local test server before it starts (no token yet).
                 settings_file = td_path / "settings.json"
                 settings_file.write_text(
@@ -209,6 +223,19 @@ class RustClientRealServerE2ETests(unittest.TestCase):
                 self.assertEqual(state["map_mode"], "live")
                 self.assertEqual(state["update"]["latest_version"], CLIENT_VERSION)
                 self.assertFalse(state["update"]["available"])
+
+                #    The client fetched, verified (real release key) and cached the probe pack.
+                floor_file = td_path / "probe_pack.floor"
+                dl3 = time.monotonic() + 6.0
+                while not floor_file.is_file() and time.monotonic() < dl3:
+                    time.sleep(0.1)
+                self.assertTrue(floor_file.is_file(), "probe pack was not installed")
+                self.assertEqual(floor_file.read_text(encoding="utf-8").strip(), str(pack_version))
+                cached = (td_path / "probe_pack.bin").read_text(encoding="utf-8")
+                self.assertNotIn("CIVAI_PLAYER", cached, "cached probe pack must be DPAPI-sealed, not plaintext")
+                code_d, diag = _http_json(f"{client_base}/api/app/diagnostics", method="POST", body={}, headers=post_hdrs)
+                self.assertEqual(code_d, 200)
+                self.assertIn(f"探针包：v{pack_version}", json.dumps(diag, ensure_ascii=False))
 
                 # 3. Partial settings update keeps the stored token.
                 code, res = _http_json(

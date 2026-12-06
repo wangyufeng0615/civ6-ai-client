@@ -662,6 +662,62 @@ print("CIVAI_OBS|"..tostring((AutoplayManager and AutoplayManager.IsActive()) or
             .to_string()
     };
     let lines = t.execute_gc(&code)?;
+    // Guard against Firaxis's DiplomacyActionView.lua Observer Mode bug:
+    // clicking a leader portrait while Game.GetLocalPlayer()==-1 calls BulkHide(true,"Diplomacy")
+    // before SetupPlayers() fails, permanently hiding HUD/CityBanners/UnitFlags ("fake screenshot mode").
+    let ui_guard_lua = if enable {
+        r#"pcall(function()
+ local function recover_stuck_bulkhide()
+  local hud = ContextPtr:LookUpControl("/InGame/HUD")
+  local wvc = ContextPtr:LookUpControl("/InGame/WorldViewControls")
+  local diplo = ContextPtr:LookUpControl("/InGame/Diplomacy/DiplomacyActionView")
+  local endm = ContextPtr:LookUpControl("/InGame/EndGameMenu")
+  local nw = ContextPtr:LookUpControl("/InGame/NaturalWonderPopup")
+  local wb = ContextPtr:LookUpControl("/InGame/WonderBuiltPopup")
+  local suk = ExposedMembers and ExposedMembers.Suk_IsScreenshotMode
+  if ((hud and hud:IsHidden()) or (wvc and wvc:IsHidden()))
+     and (not diplo or diplo:IsHidden())
+     and (not endm or endm:IsHidden())
+     and (not nw or nw:IsHidden())
+     and (not wb or wb:IsHidden())
+     and not suk then
+   if LuaEvents and LuaEvents.DiplomacyActionView_ShowIngameUI then
+    LuaEvents.DiplomacyActionView_ShowIngameUI()
+   end
+  end
+ end
+ recover_stuck_bulkhide()
+ if not _G.__civai_obs_bulkhide_guard and Events and Events.UIIdle then
+  _G.__civai_obs_bulkhide_guard = true
+  Events.UIIdle.Add(function()
+   if AutoplayManager and AutoplayManager.IsActive and AutoplayManager.IsActive() then
+    pcall(recover_stuck_bulkhide)
+   end
+  end)
+ end
+end)"#
+    } else {
+        r#"pcall(function()
+ local hud = ContextPtr:LookUpControl("/InGame/HUD")
+ local wvc = ContextPtr:LookUpControl("/InGame/WorldViewControls")
+ local diplo = ContextPtr:LookUpControl("/InGame/Diplomacy/DiplomacyActionView")
+ local endm = ContextPtr:LookUpControl("/InGame/EndGameMenu")
+ local nw = ContextPtr:LookUpControl("/InGame/NaturalWonderPopup")
+ local wb = ContextPtr:LookUpControl("/InGame/WonderBuiltPopup")
+ local suk = ExposedMembers and ExposedMembers.Suk_IsScreenshotMode
+ if ((hud and hud:IsHidden()) or (wvc and wvc:IsHidden()))
+    and (not diplo or diplo:IsHidden())
+    and (not endm or endm:IsHidden())
+    and (not nw or nw:IsHidden())
+    and (not wb or wb:IsHidden())
+    and not suk then
+  if LuaEvents and LuaEvents.DiplomacyActionView_ShowIngameUI then
+   LuaEvents.DiplomacyActionView_ShowIngameUI()
+  end
+ end
+end)"#
+    };
+    let _ = t.execute(ui_guard_lua, "InGame");
     let (active, local_p) = lines
         .iter()
         .find_map(|l| l.strip_prefix("CIVAI_OBS|"))

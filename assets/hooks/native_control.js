@@ -358,7 +358,9 @@ function status(){return {armed,human,local:invalidated?null:localPlayer(),inval
 rpc.exports={
   arm(ids,humanId){
     if(armed)throw new Error('Already armed');
-    if(localPlayer()!==humanId||!isHuman(getPlayer(humanId)))throw new Error('Human/local mismatch');
+    const lp=localPlayer();
+    const isObserverSeat=(humanId===1000||humanId===-1);
+    if(lp!==humanId||(!isObserverSeat&&!isHuman(getPlayer(humanId))))throw new Error('Human/local mismatch (lp='+lp+',humanId='+humanId+')');
     if(!Array.isArray(ids)||!ids.length||ids.some(id=>!Number.isInteger(id)||id<0||id>=62||id===humanId||isHuman(getPlayer(id))))throw new Error('Refusing human or invalid target');
     human=humanId;world=base.add(0xb8aa68).readPointer();
     nativeFallbackTurns.clear();

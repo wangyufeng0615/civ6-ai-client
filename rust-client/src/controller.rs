@@ -1687,8 +1687,22 @@ impl DesktopController {
             crate::diag::append_log(&format!(
                 "[observer] AutoplayManager activated (return_player={return_human}, players={players_spec})"
             ));
-            // Give Civ 6 a brief tick to transition Player 0 into AI-controlled observer state.
+            // Wait for Civ 6 to actually transition the former human seat out of human control
+            // (especially after loading a late-game save, which can take >350ms before Autoplay flips human=-1).
+            let obs_deadline = Instant::now() + Duration::from_millis(2500);
             thread::sleep(Duration::from_millis(350));
+            while Instant::now() < obs_deadline {
+                if let Ok(polled) = self.poll_game_once(true) {
+                    let cur_human = polled.get("human").and_then(|v| v.as_i64());
+                    let flipped = matches!(cur_human, Some(h) if !(0..62).contains(&h))
+                        || cur_human.map(|h| !numeric_players.contains(&h)).unwrap_or(false)
+                        || polled.get("autoplay_active").and_then(|v| v.as_bool()) == Some(true);
+                    if flipped {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
         }
 
         self.spectator.reset_session_view(if is_observer {
@@ -1883,6 +1897,14 @@ impl DesktopController {
                                 let fast = matches!(&err, crate::ws_transport::WsError::Transport(m) if is_fast_server_reload(m));
                                 let wait_s = if fast && retry_idx == 0 { 1 } else { backoff_secs[retry_idx] };
                                 retry_idx += 1;
+                                crate::diag::append_log(&format!(
+                                    "[reconnect] {} attempt={}/{} wait={}s ({})",
+                                    if fast { "hot_handoff" } else { "connect_retry" },
+                                    retry_idx,
+                                    max_tries,
+                                    wait_s,
+                                    err
+                                ));
                                 this.spectator.push(&json!({
                                     "kind": "status",
                                     "status_zh": if ever_connected {
@@ -2097,6 +2119,14 @@ impl DesktopController {
                                 let fast = matches!(&err, crate::ws_transport::WsError::Transport(m) if is_fast_server_reload(m));
                                 let wait_s = if fast && retry_idx == 0 { 1 } else { backoff_secs[retry_idx] };
                                 retry_idx += 1;
+                                crate::diag::append_log(&format!(
+                                    "[reconnect] {} attempt={}/{} wait={}s ({})",
+                                    if fast { "hot_handoff" } else { "transport" },
+                                    retry_idx,
+                                    backoff_secs.len(),
+                                    wait_s,
+                                    err
+                                ));
                                 this.spectator.push(&json!({
                                     "kind": "status",
                                     "status_zh": if fast {

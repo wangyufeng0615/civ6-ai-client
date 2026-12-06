@@ -2035,6 +2035,17 @@ print("CIVAI_JSON|"..CivAIEncode({{turn_active=actor:IsTurnActive(),peers=out}})
                 r#"{guard}{ser}{GREAT_WORK_SLOTS_LUA}{GREAT_WORK_EXCHANGES_LUA}
 local out=CivAIArray()
 local actor={actor}
+local defaultLuxuryDuration=30
+do
+ local okSp,spMult=pcall(function()
+  local gs=GameConfiguration and GameConfiguration.GetGameSpeedType and GameConfiguration.GetGameSpeedType()
+  local spRow=gs and GameInfo and GameInfo.GameSpeeds and GameInfo.GameSpeeds[gs]
+  return spRow and spRow.CostMultiplier
+ end)
+ if okSp and type(spMult)=='number' and spMult>0 then
+  defaultLuxuryDuration=math.max(1,math.floor(30*spMult/100+0.5))
+ end
+end
 for _,other in ipairs({{{people}}}) do
  local slots=CivAIArray()
  local works={{[actor]={{}},[other]={{}}}}
@@ -2053,7 +2064,8 @@ for _,other in ipairs({{{people}}}) do
      if kind==DealItemTypes.RESOURCES then
       local row=GameInfo.Resources[entry.ForType]
       local use=row and GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[row.ResourceType] or nil
-      if row and row.ResourceClassType=='RESOURCECLASS_LUXURY' then duration=30
+      if row and row.ResourceClassType=='RESOURCECLASS_LUXURY' then
+       duration=(type(entry.Duration)=='number' and entry.Duration>0) and math.floor(entry.Duration) or defaultLuxuryDuration
       elseif row and row.ResourceClassType=='RESOURCECLASS_STRATEGIC' and use and use.Accumulate then
        duration=0
        local capMax=math.floor(entry.MaxAmount)
@@ -2918,5 +2930,50 @@ mod tests {
                 && !snap[..vis_guard].contains("tile.national_park"),
             "district/wonder/national_park must not be emitted outside FOW guard"
         );
+    }
+
+    #[test]
+    fn available_trade_terms_uses_engine_luxury_duration_with_game_speed_fallback() {
+        struct CaptureTuner {
+            st: BTreeMap<i32, String>,
+            captured_lua: String,
+        }
+        impl TunerExec for CaptureTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                lua: &str,
+                _context: &str,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<Vec<String>, String> {
+                self.captured_lua = lua.to_string();
+                Ok(vec![
+                    r#"CIVAI_JSON|[{"target":0,"slots":[{"type":-1069574269,"subtype":0,"from":1,"duration":45,"value_type":5,"minimum":null,"maximum":1,"name":"RESOURCE_SILK"}],"work_exchanges":[],"can_demand":false}]"#.to_string(),
+                ])
+            }
+        }
+        let mut t = CaptureTuner {
+            st: BTreeMap::new(),
+            captured_lua: String::new(),
+        };
+        let params = json!({
+            "game_id": "CivAI_epic_lux",
+            "human": 0,
+            "actor": 1,
+            "targets": [0]
+        });
+        let res = run_named_query(&mut t, None, "available_trade_terms", &params).unwrap();
+        assert_eq!(res[0]["slots"][0]["duration"], 45);
+        assert!(
+            !t.captured_lua.contains("RESOURCECLASS_LUXURY' then duration=30"),
+            "luxury duration must not be hardcoded to 30 turns"
+        );
+        assert!(t.captured_lua.contains("entry.Duration>0"));
+        assert!(t.captured_lua.contains("GameConfiguration.GetGameSpeedType"));
+        assert!(t.captured_lua.contains("GameInfo.GameSpeeds"));
+        assert!(t.captured_lua.contains("CostMultiplier"));
+        assert!(t.captured_lua.contains("30*spMult/100+0.5"));
     }
 }

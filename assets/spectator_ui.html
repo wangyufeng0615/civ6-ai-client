@@ -755,6 +755,7 @@
     const planArrivedAt = new Map();
 
     let dismissedFatalError = '';
+    let showingFatalBanner = false;
     let seenBalancePopupSeq = 0;
     let seenBalanceRecoveredSeq = 0;
     let toastTimer = null;
@@ -819,8 +820,9 @@
     }
 
     // Feedback
-    function showErr(msg) {
+    function showErr(msg, isFatal = false) {
       const el = $('err-banner');
+      showingFatalBanner = !!msg && !!isFatal;
       if (!msg) { el.classList.remove('show'); el.innerHTML = ''; return; }
       el.innerHTML = `<span class="banner-body">${esc(msg)}</span>` +
         `<button class="btn" data-action="copy-diagnostics" type="button">复制诊断信息</button>` +
@@ -1707,7 +1709,12 @@
       if (ann) { annEl.innerHTML = `<span class="banner-body">${esc(ann)}</span>`; annEl.classList.add('show'); }
       else annEl.classList.remove('show');
 
-      if (data.fatal_error && data.fatal_error !== dismissedFatalError) showErr('托管已中止：' + data.fatal_error);
+      if (data.fatal_error && data.fatal_error !== dismissedFatalError) {
+        showErr('托管已中止：' + data.fatal_error, true);
+      } else if (!data.fatal_error) {
+        dismissedFatalError = '';
+        if (showingFatalBanner || data.running) showErr('');
+      }
       renderBalanceBanner(data);
 
       const vb = $('victory-banner');

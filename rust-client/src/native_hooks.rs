@@ -322,6 +322,7 @@ struct ScriptEventState {
     rpc_results: Mutex<HashMap<String, Result<Value, String>>>,
     rpc_cv: Condvar,
     errors: Mutex<Vec<String>>,
+    deal_race: Mutex<Option<String>>,
     invalidated: Mutex<Option<String>>,
     closing: AtomicBool,
 }
@@ -332,24 +333,15 @@ impl ScriptEventState {
             rpc_results: Mutex::new(HashMap::new()),
             rpc_cv: Condvar::new(),
             errors: Mutex::new(Vec::new()),
+            deal_race: Mutex::new(None),
             invalidated: Mutex::new(None),
             closing: AtomicBool::new(false),
         }
     }
 }
 
-unsafe extern "C" fn on_script_message(
-    _script: *mut c_void,
-    message: *const c_char,
-    _data: *mut c_void,
-    user_data: *mut c_void,
-) {
-    if message.is_null() || user_data.is_null() {
-        return;
-    }
-    let state = &*(user_data as *const ScriptEventState);
-    let raw = CStr::from_ptr(message).to_string_lossy();
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+fn handle_script_message_json(state: &ScriptEventState, raw: &str) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return;
     };
     let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -357,7 +349,7 @@ unsafe extern "C" fn on_script_message(
         let desc = val
             .get("description")
             .and_then(|v| v.as_str())
-            .unwrap_or(&raw)
+            .unwrap_or(raw)
             .to_string();
         if let Ok(mut errs) = state.errors.lock() {
             errs.push(desc);
@@ -396,8 +388,20 @@ unsafe extern "C" fn on_script_message(
             if let Some(ev) = payload.get("event").and_then(|v| v.as_str()) {
                 if ev == "external_deal_fault" {
                     if let Ok(mut errs) = state.errors.lock() {
-                        errs.push(raw.into_owned());
+                        errs.push(raw.to_string());
                     }
+                } else if ev == "external_deal_race_cancelled" {
+                    let reason = payload
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("external_deal_race_cancelled")
+                        .to_string();
+                    if let Ok(mut dr) = state.deal_race.lock() {
+                        *dr = Some(reason.clone());
+                    }
+                    crate::diag::append_log(&format!(
+                        "[deal_race] non-fatal deal UI race cancelled: {reason}"
+                    ));
                 } else if ev == "readonly_av_caught" {
                     let rva = payload.get("rva").and_then(|v| v.as_str()).unwrap_or("?");
                     let op = payload.get("op").and_then(|v| v.as_str()).unwrap_or("?");
@@ -419,6 +423,20 @@ unsafe extern "C" fn on_script_message(
             }
         }
     }
+}
+
+unsafe extern "C" fn on_script_message(
+    _script: *mut c_void,
+    message: *const c_char,
+    _data: *mut c_void,
+    user_data: *mut c_void,
+) {
+    if message.is_null() || user_data.is_null() {
+        return;
+    }
+    let state = &*(user_data as *const ScriptEventState);
+    let raw = CStr::from_ptr(message).to_string_lossy();
+    handle_script_message_json(state, &raw);
 }
 
 unsafe extern "C" fn on_session_detached(
@@ -1269,9 +1287,17 @@ impl NativeHooksApi for NativeHooks {
                 json!(turn),
             ],
         )?;
+        if let Ok(mut dr) = self.state.deal_race.lock() {
+            *dr = None;
+        }
         let res = (|| {
             let out = t.execute_gc(r#"print("EXTERNAL_QUOTE_PUMP_RETURNED|"..Game.GetCurrentGameTurn())"#)?;
             let st = self.status()?;
+            if let Ok(mut dr) = self.state.deal_race.lock() {
+                if let Some(reason) = dr.take() {
+                    return Err(format!("DealRaceCancelled: {reason}"));
+                }
+            }
             if !st.get("grant").map(|v| v.is_null()).unwrap_or(true) {
                 return Err("Quote authorization was not consumed".to_string());
             }
@@ -1303,11 +1329,19 @@ impl NativeHooksApi for NativeHooks {
                 json!(item_count),
             ],
         )?;
+        if let Ok(mut dr) = self.state.deal_race.lock() {
+            *dr = None;
+        }
         let res = (|| {
             let out = t.execute_gc(
                 r#"print("EXTERNAL_HUMAN_DRAFT_PUMP_RETURNED|"..Game.GetCurrentGameTurn())"#,
             )?;
             let st = self.status()?;
+            if let Ok(mut dr) = self.state.deal_race.lock() {
+                if let Some(reason) = dr.take() {
+                    return Err(format!("DealRaceCancelled: {reason}"));
+                }
+            }
             if !st.get("grant").map(|v| v.is_null()).unwrap_or(true) {
                 return Err("Human draft authorization was not consumed".to_string());
             }
@@ -1698,5 +1732,86 @@ mod tests {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn deal_race_cancelled_is_nonfatal_while_deal_fault_remains_fatal() {
+        let st = ScriptEventState::new();
+        let race_msg = json!({
+            "type": "send",
+            "payload": {
+                "event": "external_deal_race_cancelled",
+                "reason": "Stale human deal session or draft",
+                "from": 1,
+                "to": 0,
+                "turn": 42
+            }
+        })
+        .to_string();
+        handle_script_message_json(&st, &race_msg);
+        assert!(
+            st.errors.lock().unwrap().is_empty(),
+            "external_deal_race_cancelled must never poison fatal state.errors"
+        );
+        assert_eq!(
+            st.deal_race.lock().unwrap().as_deref(),
+            Some("Stale human deal session or draft")
+        );
+
+        let fault_msg = json!({
+            "type": "send",
+            "payload": {
+                "event": "external_deal_fault",
+                "reason": "Human acceptance terms differ from the model offer"
+            }
+        })
+        .to_string();
+        handle_script_message_json(&st, &fault_msg);
+        let errs = st.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("external_deal_fault"));
+        assert!(errs[0].contains("Human acceptance terms differ from the model offer"));
+    }
+
+    #[test]
+    fn native_deals_js_remaps_all_builds_and_enforces_human_deal_unfreeze_and_safety() {
+        let deals_js = read_asset_text("hooks/native_deals.js").unwrap();
+        // 1. Sessionless Quick Deals guard: never return PENDING(9), sync EQUALIZE_FAILED(10) / REJECTED(2)
+        assert!(deals_js.contains("from===human&&[6,7].includes(action)&&session.isNull()"));
+        assert!(deals_js.contains("const reply=action===6?10:2;"));
+        assert!(deals_js.contains("reason:'SESSIONLESS_QUOTE'"));
+        // 2. Single-sided bare INSPECT(7) <1ms sync REJECTED(2)
+        assert!(deals_js.contains("function isOneSidedBareInspect(action,from,to,deal)"));
+        assert!(deals_js.contains("fromItems===0||toItems===0"));
+        assert!(deals_js.contains("reason:'ONE_SIDED_BARE_INSPECT'"));
+        assert!(deals_js.contains("typeof c.sync_reject_result==='number'"));
+        // 3. Relative age_ms reporting & INSPECT(7) counteroffer parent action
+        assert!(deals_js.contains("age_ms:Math.max(0,now-req.received_ms)"));
+        assert!(deals_js.contains("![3,4,6,7].includes(parent.action)"));
+        // 4. Non-fatal UI race separation & strict fail-closed economic safety on action === 1
+        assert!(deals_js.contains("external_deal_race_cancelled"));
+        assert!(deals_js.contains("dealFault('Human acceptance terms differ from the model offer');return 9;"));
+        assert!(deals_js.contains("!nativeDealsEqual(quoted,deal)"));
+        assert!(!deals_js.contains("throw new Error('Stale human deal session or draft')"));
+        assert!(!deals_js.contains("throw new Error('Stale or invalid external quote pump')"));
+        assert!(!deals_js.contains("throw new Error('Quote session/working terms changed')"));
+
+        // Verify remapping across all verified Steam builds (no unmapped RVAs introduced)
+        for build in STEAM_BUILDS {
+            let prof = resolve_build_profile(build).unwrap();
+            let mut combined = String::new();
+            for name in [
+                "hooks/native_control.js",
+                "hooks/native_diplomacy.js",
+                "hooks/native_deals.js",
+                "hooks/native_congress.js",
+            ] {
+                combined.push_str(read_asset_text(name).unwrap());
+                combined.push('\n');
+            }
+            let remapped = remap_source(&combined, &prof).unwrap();
+            assert!(remapped.contains("isOneSidedBareInspect"));
+            assert!(remapped.contains("external_deal_race_cancelled"));
+        }
     }
 }

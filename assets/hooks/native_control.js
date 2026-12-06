@@ -355,7 +355,14 @@ function installReadonlyAirbag(){
   });
   roAirbagInstalled=true;
 }
-function status(){return {armed,human,local:invalidated?null:localPlayer(),invalidated,players:Object.fromEntries(players),grant,grants_left:grants.length,stats,coverage:{turn_ai_roots:true,completion_research_and_civic:true,completion_policy_selection:true,automatic_great_person_recruitment:holdGreatPersonAwards,automatic_religion_selection:holdReligionChoices,diplomatic_responses:'audit_only',readonly_crash_airbag:roAirbagInstalled},module:mod.name,base:String(base)};}
+function readAiProcessingCount(){
+  if(!armed||invalidated||!world||world.isNull())return null;
+  try{
+    const tm=world.add(0x250).readPointer();
+    return (tm&&!tm.isNull())?tm.add(0x108).readS32():null;
+  }catch(_){return null;}
+}
+function status(){return {armed,human,local:invalidated?null:localPlayer(),invalidated,ai_processing_count:readAiProcessingCount(),players:Object.fromEntries(players),grant,grants_left:grants.length,stats,coverage:{turn_ai_roots:true,completion_research_and_civic:true,completion_policy_selection:true,automatic_great_person_recruitment:holdGreatPersonAwards,automatic_religion_selection:holdReligionChoices,diplomatic_responses:'audit_only',readonly_crash_airbag:roAirbagInstalled},module:mod.name,base:String(base)};}
 rpc.exports={
   arm(ids,humanId){
     if(armed)throw new Error('Already armed');
@@ -365,9 +372,20 @@ rpc.exports={
     if(!Array.isArray(ids)||!ids.length||ids.some(id=>!Number.isInteger(id)||id<0||id>=62||id===humanId||isHuman(getPlayer(id))))throw new Error('Refusing human or invalid target');
     human=humanId;world=base.add(0xb8aa68).readPointer();
     nativeFallbackTurns.clear();
+    players.clear();
     for(const id of ids){
       const active=getPlayer(id).add(0x288).readU8()!==0;
-      players.set(id,{generation:0,released:!active,activated:active,activated_generation:0,do_turn_generation:0,done_generation:0,native_pass:false});
+      // If a controlled AI is already mid-turn when arm() attaches, vanilla activate()
+      // has already incremented world->turn_mgr's active AI processing counter (+0x108).
+      // Suppressing do_turn()/deactivate() on that in-flight turn leaks the counter at >=1
+      // and deadlocks CivilizationVI.exe in kRecieveMessage_AIProcessing (queuing GameUpdate).
+      // Pass through this one in-progress turn via native_pass so vanilla deactivate() decrements
+      // the counter back to 0; on deactivation (0x5de40) native_pass clears for the next turn.
+      players.set(id,{generation:0,released:true,activated:active,activated_generation:0,do_turn_generation:0,done_generation:0,native_pass:active});
+      if(active){
+        stats.pre_active_native_pass=(stats.pre_active_native_pass||0)+1;
+        send({event:'arm_pre_active_native_pass',player:id});
+      }
     }
     armed=true;
     installReadonlyAirbag();

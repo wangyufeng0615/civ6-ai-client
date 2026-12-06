@@ -5,10 +5,33 @@ const dealQuoteSending=new Map(),dealQuoteOffers=new Map();
 const humanDraftSending=new Map();
 const nativeDraftsInSend=new Map();
 let dealEpoch=null,dealSerial=0,dealExecutionSerial=0,dealDraftEnabled=false;
-stats.deals={held:0,requests:[],responses:[],executions:[],unsupported:[],cancellations:[],quote_sends:[],quote_responses:[],quote_commits:[],drafts:[],native_drafts:[],human_drafts:[]};
+stats.deals={held:0,sync_rejected:0,requests:[],responses:[],executions:[],unsupported:[],cancellations:[],race_cancellations:[],quote_sends:[],quote_responses:[],quote_commits:[],drafts:[],native_drafts:[],human_drafts:[]};
 function dealKey(from,to){return from+':'+to;}
 function tradeEvent(event,data){send({event,...data});}
 function dealFault(reason){stats.deals.fault=reason;tradeEvent('external_deal_fault',{reason});}
+function dealRaceCancelled(reason,data){
+  const row={reason,turn:dealTurn(),...(data||{})};
+  stats.deals.last_race_cancellation=row;
+  stats.deals.race_cancellations.push(row);
+  if(stats.deals.race_cancellations.length>32)stats.deals.race_cancellations.shift();
+  tradeEvent('external_deal_race_cancelled',row);
+}
+function clearStaleHumanDealState(reverseKey,staleTicket,reason){
+  if(!staleTicket)return;
+  const cur=dealWaits.get(reverseKey);
+  if(cur&&cur.ticket===staleTicket){dealWaits.delete(reverseKey);cancelDealTicket(cur,reason);}
+  const curOffer=dealQuoteOffers.get(reverseKey);
+  if(curOffer&&curOffer.proposal&&curOffer.proposal.ticket===staleTicket){
+    dealQuoteOffers.delete(reverseKey);cancelDealTicket(curOffer.proposal,reason);
+  }
+}
+function isOneSidedBareInspect(action,from,to,deal){
+  if(from!==human||action!==7)return false;
+  if(deal.isNull())return true;
+  const fromItems=nativeCountItemsFrom(deal,from,to,anyDealItem,-1);
+  const toItems=nativeCountItemsFrom(deal,to,from,anyDealItem,-1);
+  return fromItems===0||toItems===0;
+}
 const findPairDealSession=new NativeFunction(base.add(0x185410),'pointer',['int','int']);
 check(0x58aa10,'48895c24084889742410');check(0x57f100,'4c8bdc41564883ec50');
 check(0x18b420,'48895c24084889742410574883ec70');
@@ -46,6 +69,7 @@ function clearDealSession(id,reason){
   const processing=new Set(Array.from(dealReceiveContexts.values()).filter(c=>c.proposal).map(c=>c.proposal.ticket));
   for(const [key,p] of dealWaits)if(p.session_id===id){dealWaits.delete(key);if(!processing.has(p.ticket))cancelDealTicket(p,reason);}
   for(const [key,o] of dealQuoteOffers)if(o.proposal.session_id===id){dealQuoteOffers.delete(key);cancelDealTicket(o.proposal,reason);}
+  for(const [key,q] of dealQuoteSending)if(q.proposal.session_id===id){dealQuoteSending.delete(key);}
 }
 dealHumanCloseListener=function(id){
   clearDealSession(id,'CLOSED_WITHOUT_RESPONSE');
@@ -70,18 +94,31 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
     }
     const returning=nativeDraftsInSend.get(dealKey(to,from));
     if(controlled(to)&&[3,4,5,6,7].includes(action)){
-      const offer=dealQuoteOffers.get(dealKey(from,to));
-      if(offer){dealQuoteOffers.delete(dealKey(from,to));cancelDealTicket(offer.proposal,'REPLACED_BY_NEW_PROPOSAL');}
-      const previous=dealWaits.get(dealKey(from,to));
-      if(previous)cancelDealTicket(previous,'REPLACED_BY_NEW_PROPOSAL');
+      const key=dealKey(from,to);
+      const offer=dealQuoteOffers.get(key);
+      if(offer){dealQuoteOffers.delete(key);cancelDealTicket(offer.proposal,'REPLACED_BY_NEW_PROPOSAL');}
+      const previous=dealWaits.get(key);
+      if(previous){dealWaits.delete(key);cancelDealTicket(previous,'REPLACED_BY_NEW_PROPOSAL');}
+      const inflightQuote=dealQuoteSending.get(dealKey(to,from));
+      if(inflightQuote&&previous&&inflightQuote.proposal.ticket===previous.ticket){dealQuoteSending.delete(dealKey(to,from));}
       const session=findPairDealSession(from,to);
-      const request={from,to,action,ticket:dealEpoch+':'+String(++dealSerial),session_id:session.isNull()?null:session.add(8).readS32(),turn:dealTurn(),received_ms:Date.now()};
-      dealWaits.set(dealKey(from,to),request);stats.deals.requests.push(request);
-      if(stats.deals.requests.length>32)stats.deals.requests.shift();
-      if(![3,4,5,6,7].includes(action)){stats.deals.unsupported.push(request);if(stats.deals.unsupported.length>64)stats.deals.unsupported.shift();}
-      tradeEvent('external_deal_pending',{request});
-      if(returning&&action===3&&returning.received){
-        context.nativeDraftCounter={ticket:request.ticket,itemCount:nativeDealItemCount(deal)};
+      if(from===human&&[6,7].includes(action)&&session.isNull()){
+        const reply=action===6?10:2;
+        context.sync_reject_result=reply;
+        stats.deals.sync_rejected=(stats.deals.sync_rejected||0)+1;
+        tradeEvent('external_deal_sync_rejected',{from,to,action,result:reply,reason:'SESSIONLESS_QUOTE'});
+      }else if(isOneSidedBareInspect(action,from,to,deal)){
+        context.sync_reject_result=2;
+        stats.deals.sync_rejected=(stats.deals.sync_rejected||0)+1;
+        tradeEvent('external_deal_sync_rejected',{from,to,action,result:2,reason:'ONE_SIDED_BARE_INSPECT'});
+      }else{
+        const request={from,to,action,ticket:dealEpoch+':'+String(++dealSerial),session_id:session.isNull()?null:session.add(8).readS32(),turn:dealTurn(),received_ms:Date.now()};
+        dealWaits.set(key,request);stats.deals.requests.push(request);
+        if(stats.deals.requests.length>32)stats.deals.requests.shift();
+        tradeEvent('external_deal_pending',{request:{...request,age_ms:0}});
+        if(returning&&action===3&&returning.received){
+          context.nativeDraftCounter={ticket:request.ticket,itemCount:nativeDealItemCount(deal)};
+        }
       }
     }
     if(returning&&returning.received&&[1,2,8,12].includes(action)){
@@ -98,10 +135,13 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
       context.external_response=true;
     }
     if(action===1&&from===human&&controlled(to)){
-      const offer=dealQuoteOffers.get(dealKey(from,to));
+      const key=dealKey(from,to);
+      const offer=dealQuoteOffers.get(key);
       const session=findPairDealSession(from,to);
       if(!offer||offer.turn!==dealTurn()||session.isNull()||session.add(8).readS32()!==offer.proposal.session_id){
-        dealFault('Human deal acceptance has no current model offer');return 9;
+        if(offer){dealQuoteOffers.delete(key);cancelDealTicket(offer.proposal,'EXPIRED_OR_STALE_OFFER');}
+        dealRaceCancelled('Human deal acceptance has no current model offer',{from,to,action});
+        return 2;
       }
       const quoted=getNativeWorkingDeal(0,to,from);
       if(quoted.isNull()||deal.isNull()||!nativeDealsEqual(quoted,deal)){
@@ -109,7 +149,7 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
       }
       context.human_quote_accept=true;context.proposal=offer.proposal;
       context.balances_before=dealBalances(to,from);context.executions=0;
-      dealQuoteOffers.delete(dealKey(from,to));
+      dealQuoteOffers.delete(key);
     }
     if([1,2,8,12].includes(action)){
       const proposal=dealWaits.get(dealKey(to,from));
@@ -127,6 +167,8 @@ const receiveDealReplacement=new NativeCallback(function(action,from,to,deal,fla
       if(action===8){
         const abandoned=dealWaits.get(dealKey(from,to));
         if(abandoned){dealWaits.delete(dealKey(from,to));cancelDealTicket(abandoned,'CLOSED_WITHOUT_RESPONSE');}
+        const abandonedOffer=dealQuoteOffers.get(dealKey(from,to));
+        if(abandonedOffer){dealQuoteOffers.delete(dealKey(from,to));cancelDealTicket(abandonedOffer.proposal,'CLOSED_WITHOUT_RESPONSE');}
       }
     }
     const result=receiveDealOriginal(action,from,to,deal,flag);
@@ -160,7 +202,13 @@ Interceptor.replace(base.add(0x58b920),receiveDealReplacement);callbacks.push(re
 const evaluateDealOriginal=new NativeFunction(base.add(0x434ed0),'int',['pointer','int','pointer','bool']);
 const evaluateDealReplacement=new NativeCallback(function(ai,action,deal,flag){
   const id=ai.add(0x98).readPointer().add(0xd8).readS32();
-  if(controlled(id)){stats.deals.held++;return 9;} // Normal PENDING protocol value.
+  if(controlled(id)){
+    const c=dealReceiveContexts.get(Process.getCurrentThreadId());
+    if(c&&c.to===id&&typeof c.sync_reject_result==='number'){
+      return c.sync_reject_result;
+    }
+    stats.deals.held++;return 9; // Normal PENDING protocol value.
+  }
   return evaluateDealOriginal(ai,action,deal,flag);
 },'int',['pointer','int','pointer','bool']);
 Interceptor.replace(base.add(0x434ed0),evaluateDealReplacement);callbacks.push(evaluateDealReplacement);
@@ -230,8 +278,11 @@ function sendHumanDealDraft(g){
   if(!humanDealDraftEnabled||!controlled(from)||to!==human||localPlayer()!==human||g.turn!==dealTurn()||
       session.isNull()||session.add(8).readS32()!==g.session||nativeDealItemCount(outgoing)!==g.item_count||
       (parent?.ticket??null)!==g.parent_ticket||dealQuoteOffers.has(reverse)||
-      (parent&&(parent.session_id!==g.session||parent.turn!==g.turn||![3,4,6].includes(parent.action)))){
-    throw new Error('Stale human deal session or draft');
+      (parent&&(parent.session_id!==g.session||parent.turn!==g.turn||![3,4,6,7].includes(parent.action)))){
+    grant=null;
+    clearStaleHumanDealState(reverse,g.parent_ticket,'RACE_CANCELLED');
+    dealRaceCancelled('Stale human deal session or draft',{from,to,session:g.session,parent_ticket:g.parent_ticket});
+    return;
   }
   const proposal={from,to,action:g.operation,ticket:dealEpoch+':'+String(++dealSerial),session_id:g.session,turn:g.turn};
   const draft={player:from,target:to,proposal,turn:g.turn,responding:parent?.action??0,ui_seen:false};
@@ -245,7 +296,16 @@ function sendHumanDealDraft(g){
   try{
     if(giftCounter)outgoing.add(dealGiftOffset).writeU8(1);
     const result=sendDealOriginal(g.operation,from,to,draft.responding,ptr(0));
-    if(result!==1){dealFault('Engine refused to send the human deal draft');return;}
+    if(result!==1){
+      const afterFail=dealBalances(from,to);
+      if(balances.a_gold!==afterFail.a_gold||balances.b_gold!==afterFail.b_gold||execution!==dealExecutionSerial){
+        dealFault('Engine refused to send the human deal draft after modifying deal economy');return;
+      }
+      grant=null;
+      clearStaleHumanDealState(reverse,g.parent_ticket,'RACE_CANCELLED');
+      dealRaceCancelled('Engine refused to send the human deal draft',{from,to,session:g.session,parent_ticket:g.parent_ticket,send_result:result});
+      return;
+    }
     let opened=false,processed=false;
     for(;;){
       const s=findDiplomacySession(g.session);
@@ -253,27 +313,49 @@ function sendHumanDealDraft(g){
       const next=s.add(0x40).readPointer().add(0x10).readPointer();
       const row=statementData(next);
       if((row.type_hash!==HUMAN_DEAL_DIALOG&&row.type_hash!==HUMAN_DEMAND_DIALOG)||row.from!==from||row.to!==to||row.session_id!==g.session){
-        dealFault('Unexpected message in the human deal session');return;
+        const afterMsg=dealBalances(from,to);
+        if(balances.a_gold!==afterMsg.a_gold||balances.b_gold!==afterMsg.b_gold||execution!==dealExecutionSerial){
+          dealFault('Unexpected message in the human deal session modified deal economy');return;
+        }
+        grant=null;
+        clearStaleHumanDealState(reverse,g.parent_ticket,'RACE_CANCELLED');
+        dealRaceCancelled('Unexpected message in the human deal session',{from,to,session:g.session,parent_ticket:g.parent_ticket});
+        return;
       }
       const action=next.add(0x80).readS32();
       const opening=!parent&&action===0&&row.response_hash===INITIAL&&next.add(0x84).readS32()===0&&!opened&&!processed;
       const offering=action===g.operation&&next.add(0x84).readS32()===draft.responding&&!processed;
       if(!opening&&!offering){
-        dealFault('Unexpected trade action in the human deal session');return;
+        const afterAct=dealBalances(from,to);
+        if(balances.a_gold!==afterAct.a_gold||balances.b_gold!==afterAct.b_gold||execution!==dealExecutionSerial){
+          dealFault('Unexpected trade action in the human deal session modified deal economy');return;
+        }
+        grant=null;
+        clearStaleHumanDealState(reverse,g.parent_ticket,'RACE_CANCELLED');
+        dealRaceCancelled('Unexpected trade action in the human deal session',{from,to,session:g.session,parent_ticket:g.parent_ticket});
+        return;
       }
       if(action===0)opened=true;else processed=true;
       processDiplomacyQueue(s);
     }
     const incoming=getNativeWorkingDeal(1,to,from),current=getNativeWorkingDeal(0,from,to);
     const after=dealBalances(from,to);
+    if(balances.a_gold!==after.a_gold||balances.b_gold!==after.b_gold||execution!==dealExecutionSerial){
+      dealFault('Human deal draft unexpectedly executed or changed gold');return;
+    }
     if(!draft.ui_seen||incoming.isNull()||current.isNull()||nativeDealItemCount(incoming)!==g.item_count||
         (giftCounter&&incoming.add(dealGiftOffset).readU8()!==1)||
-        !nativeDealsEqual(incoming,current)||balances.a_gold!==after.a_gold||balances.b_gold!==after.b_gold||
-        execution!==dealExecutionSerial||findDiplomacySession(g.session).isNull()){
-      dealFault('Human deal draft lacks exact, non-executing UI delivery');return;
+        !nativeDealsEqual(incoming,current)||findDiplomacySession(g.session).isNull()){
+      clearStaleHumanDealState(reverse,g.parent_ticket,'RACE_CANCELLED');
+      dealRaceCancelled('Human deal draft raced with UI close or table edit',{from,to,session:g.session,parent_ticket:g.parent_ticket});
+      return;
     }
     if(parent){
-      if(dealWaits.get(reverse)?.ticket!==parent.ticket){dealFault('Human counteroffer parent changed during delivery');return;}
+      if(dealWaits.get(reverse)?.ticket!==parent.ticket){
+        dealQuoteOffers.delete(reverse);
+        dealRaceCancelled('Human counteroffer parent changed during delivery',{from,to,session:g.session,parent_ticket:g.parent_ticket});
+        return;
+      }
       dealWaits.delete(reverse);cancelDealTicket(parent,'COUNTEROFFERED');
     }
     dealQuoteOffers.set(reverse,draft);
@@ -288,10 +370,21 @@ function sendHumanDealDraft(g){
 dealCorePump=function(){
   const g=grant;
   if(g.kind==='human_deal_draft'){sendHumanDealDraft(g);return;}
-  const p=dealWaits.get(dealKey(g.entity,g.player));
-  if(!controlled(g.player)||g.kind!=='deal_quote_response'||!p||p.ticket!==g.ticket||![6,7].includes(p.action)||p.from!==human||p.session_id===null||g.turn!==dealTurn())throw new Error('Stale or invalid external quote pump');
+  const reverse=dealKey(g.entity,g.player);
+  const p=dealWaits.get(reverse);
+  if(!controlled(g.player)||g.kind!=='deal_quote_response'||!p||p.ticket!==g.ticket||![6,7].includes(p.action)||p.from!==human||p.session_id===null||g.turn!==dealTurn()){
+    grant=null;
+    clearStaleHumanDealState(reverse,g.ticket,'RACE_CANCELLED');
+    dealRaceCancelled('Stale or invalid external quote pump',{from:g.player,to:g.entity,ticket:g.ticket});
+    return;
+  }
   const session=findPairDealSession(p.from,p.to),incoming=getNativeWorkingDeal(1,g.player,g.entity),outgoing=getNativeWorkingDeal(0,g.player,g.entity);
-  if(session.isNull()||session.add(8).readS32()!==p.session_id||incoming.isNull()||outgoing.isNull()||!nativeDealsEqual(incoming,outgoing))throw new Error('Quote session/working terms changed');
+  if(session.isNull()||session.add(8).readS32()!==p.session_id||incoming.isNull()||outgoing.isNull()||!nativeDealsEqual(incoming,outgoing)){
+    grant=null;
+    clearStaleHumanDealState(reverse,p.ticket,'RACE_CANCELLED');
+    dealRaceCancelled('Quote session/working terms changed',{from:g.player,to:g.entity,ticket:p.ticket});
+    return;
+  }
   const q={player:g.player,target:g.entity,proposal:{...p},operation:g.operation,turn:g.turn,before:dealBalances(g.player,g.entity),execution_serial:dealExecutionSerial,ui_seen:false,send_completed:false,finished:false};
   dealQuoteSending.set(dealKey(g.player,g.entity),q);
   q.send_result=sendDealOriginal(g.operation,g.player,g.entity,p.action,ptr(0));
@@ -299,8 +392,23 @@ dealCorePump=function(){
   q.send_completed=true;
   stats.deals.quote_sends.push({ticket:p.ticket,from:g.player,to:g.entity,operation:g.operation,responding_to_deal_action:p.action,turn:g.turn,before:q.before,after:q.after,result:q.send_result,no_effect:q.no_effect});
   if(stats.deals.quote_sends.length>32)stats.deals.quote_sends.shift();
-  if(q.send_result!==1||!q.no_effect){dealQuoteOffers.delete(dealKey(g.entity,g.player));dealFault(q.send_result!==1?'Quote send was rejected by transport':'Quote send unexpectedly transferred gold');return;}
+  if(!q.no_effect){
+    dealQuoteOffers.delete(reverse);dealQuoteSending.delete(dealKey(g.player,g.entity));
+    dealFault('Quote send unexpectedly transferred gold');return;
+  }
+  if(q.send_result!==1){
+    dealQuoteOffers.delete(reverse);dealQuoteSending.delete(dealKey(g.player,g.entity));
+    clearStaleHumanDealState(reverse,p.ticket,'RACE_CANCELLED');
+    dealRaceCancelled('Quote send was rejected by transport',{from:g.player,to:g.entity,ticket:p.ticket,send_result:q.send_result});
+    return;
+  }
   finishDealQuote(q);
+  if(!q.finished){
+    dealQuoteSending.delete(dealKey(g.player,g.entity));
+    dealQuoteOffers.delete(reverse);
+    clearStaleHumanDealState(reverse,p.ticket,'RACE_CANCELLED');
+    dealRaceCancelled('Quote delivery raced with UI close or new proposal',{from:g.player,to:g.entity,ticket:p.ticket});
+  }
 };
 const sendDealReplacement=new NativeCallback(function(action,from,to,responding,parameters){
   if(!controlled(from))return sendDealOriginal(action,from,to,responding,parameters);
@@ -388,7 +496,10 @@ rpc.exports.configuredeals=(epoch,allowDrafts=false)=>{
   if(allowDrafts)check(0x57f115,'4c8b41184c2b4110488b4218482b421049c1f80348c1f803');
   dealEpoch=epoch;dealDraftEnabled=allowDrafts;humanDealDraftEnabled=allowDrafts;
 };
-rpc.exports.pendingdeals=()=>Array.from(dealWaits.values());
+rpc.exports.pendingdeals=()=>{
+  const now=Date.now();
+  return Array.from(dealWaits.values()).map(req=>({...req,age_ms:Math.max(0,now-req.received_ms)}));
+};
 rpc.exports.offereddealquotes=()=>Array.from(dealQuoteOffers.values());
 rpc.exports.authorizedealquote=(player,target,action,ticket,turn)=>{
   const p=dealWaits.get(dealKey(target,player));

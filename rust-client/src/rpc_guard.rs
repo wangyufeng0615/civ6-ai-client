@@ -72,6 +72,7 @@ pub type HooksFactory = Box<
         + Send
         + Sync,
 >;
+pub type PidFinder = Box<dyn Fn() -> Result<Vec<u32>, String> + Send + Sync>;
 
 fn guard_err(msg: impl Into<String>) -> (String, String) {
     ("RPCGuardError".to_string(), msg.into())
@@ -171,8 +172,19 @@ fn attach_snapshot_bundles(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArmedHooksConfig {
+    pid: u32,
+    players: Vec<i32>,
+    human: i32,
+    diplomacy: bool,
+    deals: bool,
+    world_congress: bool,
+}
+
 struct RpcInner {
     hooks: Option<Box<dyn NativeHooksApi>>,
+    hooks_cfg: Option<ArmedHooksConfig>,
     tuner: Option<Box<dyn TunerExec>>,
     human_player: Option<i32>,
 }
@@ -183,6 +195,7 @@ pub struct ClientRPCHandler {
     pub allow_test_human: bool,
     tuner_factory: TunerFactory,
     hooks_factory: HooksFactory,
+    pid_finder: PidFinder,
     inner: Mutex<RpcInner>,
 }
 
@@ -220,16 +233,26 @@ impl ClientRPCHandler {
             allow_test_human,
             tuner_factory,
             hooks_factory,
+            pid_finder: Box::new(civ6_locator::find_civ6_pids),
             inner: Mutex::new(RpcInner {
                 hooks: None,
+                hooks_cfg: None,
                 tuner: None,
                 human_player: None,
             }),
         }
     }
 
+    #[cfg(test)]
+    pub fn with_pid_finder_for_test(mut self, finder: PidFinder) -> Self {
+        self.pid_finder = finder;
+        self
+    }
+
     pub fn set_hooks_for_test(&self, hooks: Box<dyn NativeHooksApi>) {
-        self.inner.lock().unwrap().hooks = Some(hooks);
+        let mut st = self.inner.lock().unwrap();
+        st.hooks = Some(hooks);
+        st.hooks_cfg = None;
     }
 
     fn ensure_tuner<'a>(&self, st: &'a mut RpcInner) -> Result<&'a mut dyn TunerExec, (String, String)> {
@@ -412,7 +435,11 @@ impl ClientRPCHandler {
                     hooks.clear_grant().map_err(rt_err)?;
                     Ok(json!({"ok": true}))
                 }
-                "disarm" => hooks.disarm_only().map_err(rt_err),
+                "disarm" => {
+                    let res = hooks.disarm_only().map_err(rt_err);
+                    st.hooks_cfg = None;
+                    res
+                }
                 "diplomacy_types_by_hash" => {
                     let mut m = Map::new();
                     for (k, v) in hooks.diplomacy_types_by_hash() {
@@ -539,12 +566,7 @@ impl ClientRPCHandler {
                 {
                     return Err(guard_err("Invalid AI target list for native.arm"));
                 }
-                if let Some(mut old) = st.hooks.take() {
-                    old.close();
-                }
-                // Release cached FireTuner socket so NativeHooks::arm can connect cleanly (Civ 6 single-client rule)
-                st.tuner = None;
-                let pids = civ6_locator::find_civ6_pids().map_err(rt_err)?;
+                let pids = (self.pid_finder)().map_err(rt_err)?;
                 let pid = *pids
                     .first()
                     .ok_or_else(|| rt_err("CivilizationVI.exe process not found"))?;
@@ -554,6 +576,57 @@ impl ClientRPCHandler {
                     .get("world_congress")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let mut norm_players = players.clone();
+                norm_players.sort_unstable();
+                norm_players.dedup();
+                let want_cfg = ArmedHooksConfig {
+                    pid,
+                    players: norm_players,
+                    human,
+                    diplomacy: dip,
+                    deals,
+                    world_congress: wc,
+                };
+                if st.hooks_cfg.as_ref() == Some(&want_cfg) {
+                    if let Some(ref mut existing) = st.hooks {
+                        let can_reuse = existing.check().is_ok()
+                            && existing
+                                .status()
+                                .ok()
+                                .map(|s| {
+                                    s.get("armed").and_then(|v| v.as_bool()) == Some(true)
+                                        && s.get("invalidated").map(|v| v.is_null()).unwrap_or(true)
+                                        && s.get("human").and_then(|v| v.as_i64()) == Some(human as i64)
+                                        && s.get("local").and_then(|v| v.as_i64()) == Some(human as i64)
+                                })
+                                .unwrap_or(false);
+                        if can_reuse {
+                            let _ = existing.clear_grant();
+                            crate::diag::append_log(&format!(
+                                "[native.arm] reusing live armed hooks (zero-gap reconnect, pid={pid}, players={players:?})"
+                            ));
+                            let mut dip_map = Map::new();
+                            for (k, v) in existing.diplomacy_types_by_hash() {
+                                dip_map.insert(k.to_string(), Value::String(v.clone()));
+                            }
+                            return Ok(json!({
+                                "armed": true,
+                                "reused": true,
+                                "pid": pid,
+                                "players": players,
+                                "human": human,
+                                "native_build": self.native_build,
+                                "diplomacy_types_by_hash": Value::Object(dip_map),
+                            }));
+                        }
+                    }
+                }
+                st.hooks_cfg = None;
+                if let Some(mut old) = st.hooks.take() {
+                    old.close();
+                }
+                // Release cached FireTuner socket so NativeHooks::arm can connect cleanly (Civ 6 single-client rule)
+                st.tuner = None;
                 let h = (self.hooks_factory)(
                     pid,
                     players.clone(),
@@ -569,8 +642,10 @@ impl ClientRPCHandler {
                     dip_map.insert(k.to_string(), Value::String(v.clone()));
                 }
                 st.hooks = Some(h);
+                st.hooks_cfg = Some(want_cfg);
                 Ok(json!({
                     "armed": true,
+                    "reused": false,
                     "pid": pid,
                     "players": players,
                     "human": human,
@@ -822,6 +897,7 @@ impl ClientRPCHandler {
     pub fn close(&self) {
         let mut st = self.inner.lock().unwrap();
         let hooks = st.hooks.take();
+        st.hooks_cfg = None;
         st.tuner = None;
         st.human_player = None;
         if let Some(mut h) = hooks {
@@ -1112,5 +1188,169 @@ mod tests {
         let sb = guard.handle("game.scoreboard", &json!({"controlled_players": [1]})).unwrap();
         assert_eq!(sb[0]["id"], json!(1));
         assert_eq!(connects.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn native_arm_reuses_live_hooks_without_teardown_and_rearms_when_needed() {
+        use std::sync::atomic::AtomicBool;
+
+        struct ReusableHooks {
+            human: i32,
+            armed: Arc<AtomicBool>,
+            invalidated: Arc<AtomicBool>,
+            cleared_grants: Arc<AtomicUsize>,
+            closed: Arc<AtomicUsize>,
+            dip_hashes: HashMap<u32, String>,
+        }
+        impl NativeHooksApi for ReusableHooks {
+            fn world_congress(&self) -> bool { true }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.dip_hashes }
+            fn check(&self) -> Result<(), String> {
+                if self.invalidated.load(Ordering::SeqCst) {
+                    Err("NativeContextChanged: teardown".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn status(&mut self) -> Result<Value, String> {
+                Ok(json!({
+                    "armed": self.armed.load(Ordering::SeqCst),
+                    "human": self.human,
+                    "local": self.human,
+                    "invalidated": if self.invalidated.load(Ordering::SeqCst) { json!("teardown") } else { Value::Null },
+                }))
+            }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> {
+                self.cleared_grants.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(Value::Null) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+            fn disarm_only(&mut self) -> Result<Value, String> {
+                self.armed.store(false, Ordering::SeqCst);
+                Ok(json!({"armed": false}))
+            }
+            fn close(&mut self) {
+                self.closed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let arm_calls = Arc::new(AtomicUsize::new(0));
+        let closed_calls = Arc::new(AtomicUsize::new(0));
+        let cleared_grants = Arc::new(AtomicUsize::new(0));
+        let armed_flag = Arc::new(AtomicBool::new(true));
+        let invalidated_flag = Arc::new(AtomicBool::new(false));
+
+        let arm_calls_c = Arc::clone(&arm_calls);
+        let closed_c = Arc::clone(&closed_calls);
+        let cleared_c = Arc::clone(&cleared_grants);
+        let armed_c = Arc::clone(&armed_flag);
+        let inv_c = Arc::clone(&invalidated_flag);
+
+        let ctx = json!({
+            "game_id": "CivAI_obs_1",
+            "turn": 143,
+            "human": -1,
+            "is_multiplayer": false,
+            "players": [
+                {"id": 0, "human": false, "active": false, "alive": true},
+                {"id": 1, "human": false, "active": false, "alive": true},
+                {"id": 2, "human": false, "active": true, "alive": true},
+            ],
+        });
+
+        let guard = ClientRPCHandler::with_factories(
+            None,
+            current_steam_build(),
+            false,
+            Box::new(move || {
+                Ok(Box::new(MockTuner {
+                    ctx: ctx.clone(),
+                    states: BTreeMap::new(),
+                }))
+            }),
+            Box::new(move |_pid, _players, human, _dip, _deals, _wc, _build| {
+                arm_calls_c.fetch_add(1, Ordering::SeqCst);
+                armed_c.store(true, Ordering::SeqCst);
+                inv_c.store(false, Ordering::SeqCst);
+                let mut dh = HashMap::new();
+                dh.insert(42, "DIPLOACTION_OPEN_BORDERS".to_string());
+                Ok(Box::new(ReusableHooks {
+                    human,
+                    armed: Arc::clone(&armed_c),
+                    invalidated: Arc::clone(&inv_c),
+                    cleared_grants: Arc::clone(&cleared_c),
+                    closed: Arc::clone(&closed_c),
+                    dip_hashes: dh,
+                }))
+            }),
+        )
+        .with_pid_finder_for_test(Box::new(|| Ok(vec![49864])));
+
+        // 1. First native.arm attaches fresh hooks.
+        let r1 = guard
+            .handle("native.arm", &json!({"players": [0, 1, 2], "diplomacy": true, "deals": true, "world_congress": true}))
+            .unwrap();
+        assert_eq!(r1["armed"], json!(true));
+        assert_eq!(r1["reused"], json!(false));
+        assert_eq!(arm_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(closed_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Reconnect native.arm with same config (even different player order) reuses in place:
+        //    ZERO old.close(), ZERO re-arm gap, clears stale grants.
+        let r2 = guard
+            .handle("native.arm", &json!({"players": [2, 0, 1], "diplomacy": true, "deals": true, "world_congress": true}))
+            .unwrap();
+        assert_eq!(r2["armed"], json!(true));
+        assert_eq!(r2["reused"], json!(true));
+        assert_eq!(r2["diplomacy_types_by_hash"]["42"], json!("DIPLOACTION_OPEN_BORDERS"));
+        assert_eq!(arm_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(closed_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cleared_grants.load(Ordering::SeqCst), 1);
+
+        // 3. Changing controlled player set tears down and re-arms cleanly.
+        let r3 = guard
+            .handle("native.arm", &json!({"players": [0, 1], "diplomacy": true, "deals": true, "world_congress": true}))
+            .unwrap();
+        assert_eq!(r3["reused"], json!(false));
+        assert_eq!(arm_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(closed_calls.load(Ordering::SeqCst), 1);
+
+        // 4. After explicit disarm, next native.arm does NOT reuse; it re-arms cleanly.
+        guard.handle("native.op", &json!({"op": "disarm"})).unwrap();
+        let r4 = guard
+            .handle("native.arm", &json!({"players": [0, 1], "diplomacy": true, "deals": true, "world_congress": true}))
+            .unwrap();
+        assert_eq!(r4["reused"], json!(false));
+        assert_eq!(arm_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(closed_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn native_control_script_passes_pre_active_ai_turns_to_prevent_counter_leak() {
+        let js = include_str!("../../assets/hooks/native_control.js");
+        assert!(
+            js.contains("native_pass:active") && js.contains("arm_pre_active_native_pass"),
+            "native_control.js must let already-active AI turns finish natively to avoid leaking turn_mgr+0x108"
+        );
+        assert!(
+            js.contains("ai_processing_count:readAiProcessingCount()"),
+            "native_control.js status() should expose read-only ai_processing_count telemetry"
+        );
     }
 }

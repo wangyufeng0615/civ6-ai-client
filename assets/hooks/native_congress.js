@@ -238,3 +238,12 @@ rpc.exports.finishcongressrequest = function () {
   }
   congressTransfer = null;
 };
+
+const congressBaseStatus = rpc.exports.status;
+if (typeof congressBaseStatus === 'function') {
+  rpc.exports.status = function () {
+    const s = congressBaseStatus();
+    if (s && s.coverage) s.coverage.world_congress = true;
+    return s;
+  };
+}

@@ -96,7 +96,9 @@ pub fn friendly_error(raw: &str) -> String {
     let low = raw.to_ascii_lowercase();
     let any = |keys: &[&str]| keys.iter().any(|k| low.contains(k));
 
-    let hint: Option<&str> = if any(&["token quota exhausted", "quota exhausted"]) {
+    let hint: Option<&str> = if any(&["invalid ai target list for native.arm"]) {
+        Some("游戏刚切入看海观战模式，原人类席位还没切换完毕。等一秒再点一次开始托管即可。")
+    } else if any(&["token quota exhausted", "quota exhausted"]) {
         Some("邀请码的额度已经用完了。请在内测群里联系管理员续额度。")
     } else if any(&[
         "upstreambalanceerror",

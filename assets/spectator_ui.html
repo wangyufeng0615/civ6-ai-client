@@ -1508,10 +1508,14 @@
       const turn = d.turn;
       const link = linkState(d)[0];
       let quick, deep;
+      const qt = d.quick_thinking && d.quick_thinking[String(pid)];
       if (!d.running) {
         quick = ['idle', '已停止'];
       } else if (link === 'warn' || link === 'err') {
         quick = ['pause', '等待云端恢复'];
+      } else if (qt) {
+        const qAt = qt.since_ms || nowMs();
+        quick = ['run', secs(qAt) >= 1 ? `思考中 ${fmtDur(secs(qAt))}` : '思考中'];
       } else if (turn != null && evs.some(e => e.turn === turn && e.end_turn)) {
         quick = ['done', '本回合已完成'];
       } else {
@@ -1519,9 +1523,9 @@
         if (at && nowMs() - at < 2500 && lastEv.turn === turn) {
           quick = ['flash', `执行了 ${Number(lastEv.actions_executed ?? (lastEv.steps || []).length)} 步`];
         } else if ((turn == null || turn <= 1) && !evs.length) {
-          quick = ['run', '首回合选址中'];
+          quick = ['idle', '等待开局'];
         } else {
-          quick = ['run', at && secs(at) >= 1 ? `思考中 ${fmtDur(secs(at))}` : '思考中'];
+          quick = ['idle', '等待轮到回合'];
         }
       }
       const dt = d.deep_thinking && d.deep_thinking[String(pid)];

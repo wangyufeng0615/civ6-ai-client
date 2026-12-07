@@ -187,6 +187,7 @@ impl SpectatorState {
             "events": [],
             "plans": [],
             "deep_thinking": {},
+            "quick_thinking": {},
             "s1_stats": {"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}},
             "victory": null,
             "budget_fallback": null,
@@ -387,6 +388,7 @@ impl SpectatorState {
         g.state.insert("events".into(), json!([]));
         g.state.insert("plans".into(), json!([]));
         g.state.insert("deep_thinking".into(), json!({}));
+        g.state.insert("quick_thinking".into(), json!({}));
         g.state.insert(
             "s1_stats".into(),
             json!({"waves": 0, "actions": 0, "total_latency_ms": 0, "categories": {}}),
@@ -723,23 +725,44 @@ impl SpectatorState {
                         }),
                     );
                 }
+                if event.get("end_turn").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    if let Some(pid) = event.get("player_id").and_then(|v| v.as_i64()) {
+                        if let Some(obj) = g.state.get_mut("quick_thinking").and_then(|v| v.as_object_mut()) {
+                            obj.remove(&pid.to_string());
+                        }
+                    }
+                }
                 g.bump_rev();
                 return json!({"ok": true, "translated": {"summary_zh": summary_zh, "steps_zh": steps_zh}});
             }
             "thinking" => {
-                // Deep-thinking (System 2) lifecycle marker; plan_update for the same player clears it.
+                // System 1 (quick_start/quick_end) & System 2 (deep_start/deep_end) lifecycle markers.
                 if let Some(pid) = event.get("player_id").and_then(|v| v.as_i64()) {
                     let phase = event.get("phase").and_then(|v| v.as_str()).unwrap_or("");
                     let turn = event.get("turn").cloned().unwrap_or(Value::Null);
-                    let map = g
-                        .state
-                        .entry("deep_thinking".to_string())
-                        .or_insert_with(|| json!({}));
-                    if let Some(obj) = map.as_object_mut() {
-                        if phase == "deep_start" {
-                            obj.insert(pid.to_string(), json!({"turn": turn, "since_ms": now_ms()}));
-                        } else if phase == "deep_end" {
-                            obj.remove(&pid.to_string());
+                    if phase == "deep_start" || phase == "deep_end" {
+                        let map = g
+                            .state
+                            .entry("deep_thinking".to_string())
+                            .or_insert_with(|| json!({}));
+                        if let Some(obj) = map.as_object_mut() {
+                            if phase == "deep_start" {
+                                obj.insert(pid.to_string(), json!({"turn": turn, "since_ms": now_ms()}));
+                            } else {
+                                obj.remove(&pid.to_string());
+                            }
+                        }
+                    } else if phase == "quick_start" || phase == "quick_end" {
+                        let map = g
+                            .state
+                            .entry("quick_thinking".to_string())
+                            .or_insert_with(|| json!({}));
+                        if let Some(obj) = map.as_object_mut() {
+                            if phase == "quick_start" {
+                                obj.insert(pid.to_string(), json!({"turn": turn, "since_ms": now_ms()}));
+                            } else {
+                                obj.remove(&pid.to_string());
+                            }
                         }
                     }
                 }
@@ -1506,6 +1529,13 @@ mod tests {
 
         st.push(&json!({"kind": "thinking", "player_id": 1, "turn": 97, "phase": "deep_start"}));
         assert!(st.snapshot()["deep_thinking"]["1"]["since_ms"].as_u64().unwrap() > 0);
+        st.push(&json!({"kind": "thinking", "player_id": 1, "turn": 97, "phase": "deep_end"}));
+        assert!(st.snapshot()["deep_thinking"].get("1").is_none());
+        st.push(&json!({"kind": "thinking", "player_id": 2, "turn": 97, "phase": "quick_start"}));
+        assert!(st.snapshot()["quick_thinking"]["2"]["since_ms"].as_u64().unwrap() > 0);
+        st.push(&json!({"kind": "thinking", "player_id": 2, "turn": 97, "phase": "quick_end"}));
+        assert!(st.snapshot()["quick_thinking"].get("2").is_none());
+        st.push(&json!({"kind": "thinking", "player_id": 1, "turn": 97, "phase": "deep_start"}));
         st.push(&json!({"kind": "plan_update", "player_id": 1, "turn": 97, "civ": "CIVILIZATION_AUSTRALIA", "headline_zh": "x"}));
         assert!(st.snapshot()["deep_thinking"].get("1").is_none());
 

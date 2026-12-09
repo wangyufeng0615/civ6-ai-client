@@ -4,6 +4,7 @@ local p=Players[pid]
 local arr=CivAIArray
 local sameContext=Game.GetLocalPlayer()==pid
 local out={units=arr(),cities=arr(),trade_routes=arr(),visible_city_defenses=arr(),civic_progress_options=arr(),civic_progress={},unit_operation_parameters=arr(),unit_command_parameters=arr(),unit_operation_move_modifiers={},warnings=arr(),legality_context=sameContext and 'target_player' or 'different_local_player'}
+pcall(function() local ms=MapConfiguration and MapConfiguration.GetScript and MapConfiguration.GetScript(); if type(ms)=='string' and ms~='' then out.map_script=ms end end)
 local visibility=PlayersVisibility[pid]
 local function L(s) return type(s)=='string' and s~='' and Locale.Lookup(s) or '' end
 local function districtDefense(d)

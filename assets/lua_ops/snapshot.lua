@@ -42,6 +42,16 @@ local out={
     return p:GetReligion():HasLaunchedInquisition()
   end)},
   game_seed=GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED'), game_id=Game:GetProperty('CIVAI_TEST_ID'),
+  game_speed=read('game_speed',function() local gs=GameConfiguration.GetGameSpeedType(); local r=gs and GameInfo.GameSpeeds[gs]; return r and r.GameSpeedType end),
+  speed_cost_multiplier=read('speed_cost_multiplier',function() local gs=GameConfiguration.GetGameSpeedType(); local r=gs and GameInfo.GameSpeeds[gs]; return r and r.CostMultiplier end),
+  enabled_game_modes=read('enabled_game_modes',function()
+    local modes=arr()
+    for _,k in ipairs({'GAMEMODE_SECRETSOCIETIES','GAMEMODE_MONOPOLIES','GAMEMODE_HEROES','GAMEMODE_BARBARIAN_CLANS','GAMEMODE_TREE_RANDOMIZER','GAMEMODE_DRAMATICAGES','GAMEMODE_APOCALYPSE','GAMEMODE_TOWERDEFENSE'}) do
+      local v=GameConfiguration.GetValue(k)
+      if v==1 or v==true then modes[#modes+1]=k end
+    end
+    return modes
+  end),
   map_width=read('map_width',function()local w,_=Map.GetGridSize();return w end),
   map_height=read('map_height',function()local _,h=Map.GetGridSize();return h end),
   leader=cfg:GetLeaderTypeName(), civilization=cfg:GetCivilizationTypeName(),

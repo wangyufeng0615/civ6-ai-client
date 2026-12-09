@@ -1469,6 +1469,9 @@ pub fn snapshot_observe(
         .ok_or_else(|| "GC snapshot not object".to_string())?;
     merge_items_by_id(st, "units", &extra);
     merge_items_by_id(st, "cities", &extra);
+    if let Some(ms) = extra.get("map_script").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        st.insert("map_script".into(), Value::String(ms.to_string()));
+    }
 
     if let Some(defs) = extra.get("visible_city_defenses").and_then(|v| v.as_array()) {
         let mut def_by_xy: HashMap<(i64, i64), &Map<String, Value>> = HashMap::new();
@@ -2963,6 +2966,10 @@ mod tests {
         assert!(ps.contains("GetTokensReceived"));
 
         let snap = lua_text("snapshot.lua").unwrap();
+        assert!(snap.contains("game_speed=read("));
+        assert!(snap.contains("speed_cost_multiplier=read("));
+        assert!(snap.contains("enabled_game_modes=read("));
+        assert!(ingame.contains("MapConfiguration.GetScript"));
         assert!(snap.contains("GI.wonders"));
         assert!(snap.contains("wondersReady"));
         assert!(snap.contains("GetWonderType"));

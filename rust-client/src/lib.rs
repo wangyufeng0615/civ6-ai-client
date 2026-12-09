@@ -1,4 +1,4 @@
-pub const VERSION: &str = "0.0.37";
+pub const VERSION: &str = "0.0.38";
 pub const APP_NAME_ZH: &str = "h2o的文明6外接AI（客户端）";
 pub const DEFAULT_SERVER_URL: &str = "https://civ6.wangyufeng.org";
 

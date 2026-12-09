@@ -8,7 +8,9 @@
 //! - Trigger test human auto-advance unless explicitly opted in locally
 
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::civ6_locator;
 use crate::local_executors;
@@ -33,6 +35,7 @@ pub const ALLOWED_RPC_METHODS: &[&str] = &[
     "diplo.execute",
     "memory.get",
     "memory.cas_set",
+    "turn.finish",
     "spectator.push",
     "test.human_op",
 ];
@@ -151,6 +154,7 @@ fn attach_snapshot_bundles(
     snap: &mut Value,
     t: &mut dyn TunerExec,
     hooks: Option<&mut dyn NativeHooksApi>,
+    enrich_spec: Option<&Value>,
 ) -> Result<(), String> {
     let Some(obj) = snap.as_object_mut() else {
         return Ok(());
@@ -164,12 +168,291 @@ fn attach_snapshot_bundles(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if let Some(human) = obj.get("human_player_id").and_then(|v| v.as_i64()) {
-        if let Some(mb) = collect_journal_memory_bundle(t, &gid, human) {
-            obj.insert("_memory_bundle".into(), mb);
+    let human_opt = obj.get("human_player_id").and_then(|v| v.as_i64());
+    let actor_opt = obj.get("player_id").and_then(|v| v.as_i64());
+    if let Some(human) = human_opt {
+        let mut mb_map = match collect_journal_memory_bundle(t, &gid, human) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        if let Some(spec) = enrich_spec.and_then(|v| v.as_object()) {
+            if spec
+                .get("include_player_memory")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                if let Some(actor) = actor_opt {
+                    if !gid.is_empty() && actor != human {
+                        let pkey = format!("CIVAI_MEMORY_V1_PLAYER_{actor}");
+                        if let Ok(v) = local_queries::memory_get(t, &gid, human, &pkey) {
+                            mb_map.insert(pkey, v);
+                        }
+                    }
+                }
+            }
+        }
+        if !mb_map.is_empty() {
+            obj.insert("_memory_bundle".into(), Value::Object(mb_map));
+        }
+    }
+    if let (Some(spec), Some(actor), Some(human)) = (
+        enrich_spec.and_then(|v| v.as_object()),
+        actor_opt,
+        human_opt,
+    ) {
+        if !gid.is_empty() && actor != human {
+            let known_players: Vec<(i64, bool, bool)> = obj
+                .get("known_players")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|kp| {
+                            let id = kp.get("id").and_then(|v| v.as_i64())?;
+                            let at_war = kp.get("at_war").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let can_peace = kp
+                                .get("can_make_peace")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            Some((id, at_war, can_peace))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !known_players.is_empty() {
+                let mut ebundle = Map::new();
+                let ctrl_set: HashSet<i64> = spec
+                    .get("controlled_players")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                    .unwrap_or_default();
+                let native_peer_del = spec
+                    .get("native_peer_delegations")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                // 1. diplomacy_details
+                if let Some(req_types) = spec.get("request_types").filter(|v| v.is_object()) {
+                    let rivals: Vec<i64> = known_players
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .filter(|id| ctrl_set.contains(id) || *id == human)
+                        .collect();
+                    let rival_set: HashSet<i64> = rivals.iter().copied().collect();
+                    let native_rivals: Vec<i64> = if native_peer_del {
+                        known_players
+                            .iter()
+                            .map(|(id, _, _)| *id)
+                            .filter(|id| !rival_set.contains(id) && (0..62).contains(id))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !rivals.is_empty() || !native_rivals.is_empty() {
+                        let dparams = json!({
+                            "actor": actor,
+                            "human": human,
+                            "rivals": rivals,
+                            "native_rivals": native_rivals,
+                            "request_types": req_types,
+                        });
+                        if let Ok(dres) =
+                            local_queries::run_named_query(t, None, "diplomacy_details", &dparams)
+                        {
+                            ebundle.insert(
+                                "diplomacy_details".into(),
+                                json!({"params": dparams, "result": dres}),
+                            );
+                        }
+                    }
+                }
+
+                // 2. enacted_contracts
+                let known_ids: Vec<i64> = known_players.iter().map(|(id, _, _)| *id).collect();
+                let ec_params = json!({
+                    "game_id": gid,
+                    "human": human,
+                    "actor": actor,
+                    "known_ids": known_ids,
+                });
+                if let Ok(ec_res) =
+                    local_queries::run_named_query(t, None, "enacted_contracts", &ec_params)
+                {
+                    ebundle.insert(
+                        "enacted_contracts".into(),
+                        json!({"params": ec_params, "result": ec_res}),
+                    );
+                }
+
+                // 3. trade_peers (+ optional available_trade_terms on active turns)
+                let peer_ids: Vec<i64> = known_players
+                    .iter()
+                    .map(|(id, _, _)| *id)
+                    .filter(|id| *id != actor && *id < 62)
+                    .collect();
+                let mut trade_peers_val: Option<Value> = None;
+                if !peer_ids.is_empty() {
+                    let tp_params = json!({
+                        "game_id": gid,
+                        "human": human,
+                        "actor": actor,
+                        "peers": peer_ids,
+                    });
+                    if let Ok(tp_res) =
+                        local_queries::run_named_query(t, None, "trade_peers", &tp_params)
+                    {
+                        trade_peers_val = Some(tp_res.clone());
+                        ebundle.insert(
+                            "trade_peers".into(),
+                            json!({"params": tp_params, "result": tp_res}),
+                        );
+                    }
+                }
+
+                // 4. human_deal_session
+                if known_players.iter().any(|(id, _, _)| *id == human) {
+                    let hs_params = json!({"actor": actor, "human": human});
+                    if let Ok(hs_res) =
+                        local_queries::run_named_query(t, None, "human_deal_session", &hs_params)
+                    {
+                        ebundle.insert(
+                            "human_deal_session".into(),
+                            json!({"params": hs_params, "result": hs_res}),
+                        );
+                    }
+                }
+
+                // 5. available_trade_terms (active turn, peaceful or can_make_peace peers)
+                let inc_terms = spec
+                    .get("include_trade_terms")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if inc_terms {
+                    if let Some(ref tp) = trade_peers_val {
+                        let turn_active = tp
+                            .get("turn_active")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if turn_active {
+                            let war_map: std::collections::HashMap<i64, (bool, bool)> =
+                                known_players
+                                    .iter()
+                                    .map(|(id, w, cp)| (*id, (*w, *cp)))
+                                    .collect();
+                            let targets: Vec<i64> = tp
+                                .get("peers")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|p| p.get("player").and_then(|v| v.as_i64()))
+                                        .filter(|pid| {
+                                            war_map
+                                                .get(pid)
+                                                .map(|(w, cp)| !*w || *cp)
+                                                .unwrap_or(false)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !targets.is_empty() {
+                                let at_params = json!({
+                                    "game_id": gid,
+                                    "human": human,
+                                    "actor": actor,
+                                    "targets": targets,
+                                });
+                                if let Ok(at_res) = local_queries::run_named_query(
+                                    t,
+                                    None,
+                                    "available_trade_terms",
+                                    &at_params,
+                                ) {
+                                    ebundle.insert(
+                                        "available_trade_terms".into(),
+                                        json!({"params": at_params, "result": at_res}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !ebundle.is_empty() {
+                    obj.insert("_enrichment_bundle".into(), Value::Object(ebundle));
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn translate_scoreboard_rows(spectator: Option<&SpectatorState>, rows: &mut Value) {
+    if let (Some(spec), Some(arr)) = (spectator, rows.as_array_mut()) {
+        for row in arr {
+            if let Some(obj) = row.as_object_mut() {
+                if !obj.contains_key("civ_zh") {
+                    let cz = spec.tr(obj.get("civ").and_then(|v| v.as_str()));
+                    let id_s = obj.get("id").map(|v| v.to_string()).unwrap_or_default();
+                    obj.insert(
+                        "civ_zh".into(),
+                        json!(if cz.is_empty() { format!("文明 {id_s}") } else { cz }),
+                    );
+                }
+                if !obj.contains_key("leader_zh") {
+                    let lz = spec.tr(obj.get("leader").and_then(|v| v.as_str()));
+                    obj.insert("leader_zh".into(), json!(lz));
+                }
+            }
+        }
+    }
+}
+
+fn attach_turn_rollover_extras(
+    ctx: &mut Value,
+    args: &Value,
+    t: &mut dyn TunerExec,
+    spectator: Option<&SpectatorState>,
+) {
+    let cur_turn = ctx.get("turn").and_then(|v| v.as_i64()).unwrap_or(0);
+    let human = match ctx.get("human").and_then(|v| v.as_i64()) {
+        Some(h) => h as i32,
+        None => return,
+    };
+    let ctrl: Vec<i32> = args
+        .get("controlled_players")
+        .or_else(|| args.get("wait_next_players"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_i64().map(|n| n as i32))
+                .filter(|&p| p != human)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(sb_gt) = args
+        .get("include_scoreboard_if_turn_gt")
+        .and_then(|v| v.as_i64())
+    {
+        if cur_turn > sb_gt {
+            if let Ok(mut rows) = local_queries::scoreboard_stats(t, &ctrl, human) {
+                translate_scoreboard_rows(spectator, &mut rows);
+                if let Some(obj) = ctx.as_object_mut() {
+                    obj.insert("_scoreboard".into(), rows);
+                }
+            }
+        }
+    }
+    if let Some(v_gt) = args
+        .get("include_victory_if_turn_gt")
+        .and_then(|v| v.as_i64())
+    {
+        if cur_turn > v_gt {
+            if let Ok(v) = local_queries::detect_game_victory(t, &ctrl, human) {
+                if let Some(obj) = ctx.as_object_mut() {
+                    obj.insert("_victory_status".into(), v);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +745,12 @@ impl ClientRPCHandler {
                         }
                     }
                 }
+                if args.get("include_scoreboard_if_turn_gt").is_some()
+                    || args.get("include_victory_if_turn_gt").is_some()
+                {
+                    let t = self.ensure_tuner(st)?;
+                    attach_turn_rollover_extras(&mut ctx, args, t, self.spectator.as_ref());
+                }
                 Ok(ctx)
             }
 
@@ -522,24 +811,7 @@ impl ClientRPCHandler {
                     .unwrap_or_default();
                 let t = self.ensure_tuner(st)?;
                 let mut rows = local_queries::scoreboard_stats(t, &ctrl, human).map_err(classify_err)?;
-                if let (Some(ref spec), Some(arr)) = (&self.spectator, rows.as_array_mut()) {
-                    for row in arr {
-                        if let Some(obj) = row.as_object_mut() {
-                            if !obj.contains_key("civ_zh") {
-                                let cz = spec.tr(obj.get("civ").and_then(|v| v.as_str()));
-                                let id_s = obj.get("id").map(|v| v.to_string()).unwrap_or_default();
-                                obj.insert(
-                                    "civ_zh".into(),
-                                    json!(if cz.is_empty() { format!("文明 {id_s}") } else { cz }),
-                                );
-                            }
-                            if !obj.contains_key("leader_zh") {
-                                let lz = spec.tr(obj.get("leader").and_then(|v| v.as_str()));
-                                obj.insert("leader_zh".into(), json!(lz));
-                            }
-                        }
-                    }
-                }
+                translate_scoreboard_rows(self.spectator.as_ref(), &mut rows);
                 Ok(rows)
             }
 
@@ -664,6 +936,7 @@ impl ClientRPCHandler {
                 if st.tuner.is_none() {
                     st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
                 }
+                let enrich_spec = args.get("enrich_spec").filter(|v| v.is_object());
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 let mut snap = {
@@ -680,11 +953,18 @@ impl ClientRPCHandler {
                     }
                     res.map_err(classify_err)?
                 };
+                if let Some(b) = hooks.as_mut() {
+                    let _ = b.set_readonly_guard(true);
+                }
                 let h2: Option<&mut dyn NativeHooksApi> = match hooks {
                     Some(b) => Some(&mut **b),
                     None => None,
                 };
-                attach_snapshot_bundles(&mut snap, t, h2).map_err(rt_err)?;
+                let bundle_res = attach_snapshot_bundles(&mut snap, t, h2, enrich_spec);
+                if let Some(b) = hooks.as_mut() {
+                    let _ = b.set_readonly_guard(false);
+                }
+                bundle_res.map_err(rt_err)?;
                 Ok(snap)
             }
 
@@ -750,6 +1030,139 @@ impl ClientRPCHandler {
                     .map_err(classify_err)
             }
 
+            "turn.finish" => {
+                if st.hooks.is_none() {
+                    return Err(rt_err("Native hooks must be armed before turn.finish"));
+                }
+                let player = req_i32(args.get("player"), "player").map_err(val_err)?;
+                let generation = req_i64(args.get("generation"), "generation").map_err(val_err)?;
+                let pre_ctx = self.assert_single_player_and_nonhuman(st, Some(player))?;
+                let human = pre_ctx["human"].as_i64().unwrap();
+                let pre_turn = pre_ctx.get("turn").and_then(|v| v.as_i64()).unwrap_or(0);
+                let mut stored_val: Value = Value::Null;
+                if let Some(mw) = args.get("memory_write").and_then(|v| v.as_object()) {
+                    let gid = req_str(mw.get("game_id"), "memory_write.game_id").map_err(val_err)?;
+                    let key = req_str(mw.get("key"), "memory_write.key").map_err(val_err)?;
+                    if !key.starts_with("CIVAI_MEMORY_V1_PLAYER_") {
+                        return Err(guard_err(format!("Forbidden save property in turn.finish: {key:?}")));
+                    }
+                    let nhp = mw
+                        .get("nonhuman_player")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(player as i64);
+                    if nhp != player as i64 || nhp == human {
+                        return Err(guard_err("Invalid nonhuman_player in turn.finish memory_write"));
+                    }
+                    let prev = mw.get("previous").and_then(|v| v.as_str());
+                    let val = mw
+                        .get("value")
+                        .ok_or_else(|| val_err("Missing memory_write.value"))?;
+                    let t = self.ensure_tuner(st)?;
+                    stored_val =
+                        local_queries::memory_cas_set(t, gid, human, key, prev, val, Some(nhp))
+                            .map_err(classify_err)?;
+                }
+                if let Some(ref mut h) = st.hooks {
+                    h.release(player, generation).map_err(rt_err)?;
+                }
+                let wait_ms = args
+                    .get("wait_next_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(1500);
+                let wait_players: HashSet<i64> = args
+                    .get("wait_next_players")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+                    .unwrap_or_default();
+                let mut next_ctx = Value::Null;
+                if wait_ms > 0 {
+                    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                    loop {
+                        std::thread::sleep(Duration::from_millis(25));
+                        if let Some(ref h) = st.hooks {
+                            h.check().map_err(rt_err)?;
+                        }
+                        if st.tuner.is_none() {
+                            st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
+                        }
+                        let RpcInner { tuner, hooks, .. } = st;
+                        let t = tuner.as_mut().unwrap().as_mut();
+                        let Ok(mut c) = local_queries::game_context(t) else {
+                            break;
+                        };
+                        let nb_opt = match hooks.as_mut() {
+                            Some(h) => collect_native_bundle(h.as_mut()).ok(),
+                            None => None,
+                        };
+                        let c_turn = c.get("turn").and_then(|v| v.as_i64()).unwrap_or(pre_turn);
+                        let human_act = c
+                            .get("players")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|p| {
+                                    p.get("human").and_then(|v| v.as_bool()) == Some(true)
+                                        && p.get("active").and_then(|v| v.as_bool()) == Some(true)
+                                })
+                            })
+                            .unwrap_or(false);
+                        let next_ai_ready = c
+                            .get("players")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter().any(|p| {
+                                    let pid = p.get("id").and_then(|v| v.as_i64()).unwrap_or(-1);
+                                    if pid == player as i64
+                                        || p.get("active").and_then(|v| v.as_bool()) != Some(true)
+                                        || (!wait_players.is_empty() && !wait_players.contains(&pid))
+                                    {
+                                        return false;
+                                    }
+                                    if let Some(ref nb) = nb_opt {
+                                        let lease = nb
+                                            .get("status")
+                                            .and_then(|s| s.get("players"))
+                                            .and_then(|pm| pm.get(&pid.to_string()));
+                                        if let Some(l) = lease {
+                                            let rel = l
+                                                .get("released")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            let lg = l
+                                                .get("generation")
+                                                .and_then(|v| v.as_i64())
+                                                .unwrap_or(0);
+                                            let ag = l
+                                                .get("activated_generation")
+                                                .and_then(|v| v.as_i64())
+                                                .unwrap_or(0);
+                                            return !rel && lg > 0 && ag == lg;
+                                        }
+                                    }
+                                    true
+                                })
+                            })
+                            .unwrap_or(false);
+                        if let Some(nb) = nb_opt {
+                            if let Some(obj) = c.as_object_mut() {
+                                obj.insert("_native_bundle".into(), nb);
+                            }
+                        }
+                        if next_ai_ready || human_act || c_turn > pre_turn || Instant::now() >= deadline {
+                            attach_turn_rollover_extras(&mut c, args, t, self.spectator.as_ref());
+                            next_ctx = c;
+                            break;
+                        }
+                    }
+                }
+                Ok(json!({
+                    "ok": true,
+                    "stored": stored_val,
+                    "released": true,
+                    "next_context": next_ctx,
+                }))
+            }
+
             "action.preflight" => {
                 let meta = args
                     .get("state_meta")
@@ -798,12 +1211,23 @@ impl ClientRPCHandler {
                     .get("want_full_snapshot")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let do_preflight = args
+                    .get("preflight")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if st.tuner.is_none() {
                     st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
                 }
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 let h = hooks.as_mut().unwrap().as_mut();
+                if do_preflight {
+                    let pf = local_executors::inspect_request(t, action, meta)
+                        .map_err(classify_err)?;
+                    if pf.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        return Ok(json!({"blocked": true, "preflight": pf}));
+                    }
+                }
                 let mut res = local_executors::dispatch_single_action(
                     t, h, action, action_id, meta, watch_gp, settle_polls, want_full,
                 )
@@ -814,7 +1238,7 @@ impl ClientRPCHandler {
                         .and_then(|v| v.as_array_mut())
                         .and_then(|arr| arr.last_mut())
                     {
-                        attach_snapshot_bundles(last, t, Some(h)).map_err(rt_err)?;
+                        attach_snapshot_bundles(last, t, Some(h), None).map_err(rt_err)?;
                     }
                 }
                 Ok(res)
@@ -843,7 +1267,7 @@ impl ClientRPCHandler {
                     local_executors::dispatch_wave_batch(t, h, items, meta).map_err(classify_err)?;
                 if let Some(final_snap) = res.get_mut("final_snapshot") {
                     if final_snap.is_object() {
-                        attach_snapshot_bundles(final_snap, t, Some(h)).map_err(rt_err)?;
+                        attach_snapshot_bundles(final_snap, t, Some(h), None).map_err(rt_err)?;
                     }
                 }
                 Ok(res)
@@ -1375,5 +1799,160 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn turn_finish_enforces_firewall_and_coalesces_release_and_next_context() {
+        struct FinishHooks {
+            releases: Arc<Mutex<Vec<(i32, i64)>>>,
+            dip_hashes: HashMap<u32, String>,
+        }
+        impl NativeHooksApi for FinishHooks {
+            fn world_congress(&self) -> bool { false }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.dip_hashes }
+            fn check(&self) -> Result<(), String> { Ok(()) }
+            fn status(&mut self) -> Result<Value, String> {
+                Ok(json!({
+                    "armed": true,
+                    "human": 0,
+                    "local": 0,
+                    "grant": null,
+                    "players": {
+                        "1": {"armed": true, "generation": 5, "activated_generation": 5, "released": true},
+                        "2": {"armed": true, "generation": 6, "activated_generation": 6, "released": false},
+                    }
+                }))
+            }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(Value::Null) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, player: i32, generation: i64) -> Result<(), String> {
+                self.releases.lock().unwrap().push((player, generation));
+                Ok(())
+            }
+            fn disarm_only(&mut self) -> Result<Value, String> { Ok(json!({"armed": false})) }
+            fn close(&mut self) {}
+        }
+
+        struct FinishTuner {
+            states: BTreeMap<i32, String>,
+            ctx_calls: Arc<AtomicUsize>,
+        }
+        impl TunerExec for FinishTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.states }
+            fn execute_with_timeout(&mut self, code: &str, _: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                if code.contains("is_multiplayer") {
+                    let n = self.ctx_calls.fetch_add(1, Ordering::SeqCst);
+                    let active_p2 = n >= 1;
+                    return Ok(vec![format!(
+                        "CIVAI_JSON|{}",
+                        json!({
+                            "game_id": "CivAI_fin_test",
+                            "turn": 12,
+                            "human": 0,
+                            "is_multiplayer": false,
+                            "players": [
+                                {"id": 0, "human": true, "active": false, "alive": true},
+                                {"id": 1, "human": false, "active": !active_p2, "alive": true},
+                                {"id": 2, "human": false, "active": active_p2, "alive": true},
+                            ]
+                        })
+                    )]);
+                }
+                if code.contains("CIVAI_MEMORY_V1_PLAYER_1") && code.contains("SetProperty") {
+                    return Ok(vec![r#"CIVAI_JSON|{"stored":"{\"ok\":1}"}"#.into()]);
+                }
+                if code.contains("victory_progress") {
+                    return Ok(vec![r#"CIVAI_JSON|[{"id":1,"civ":"CIVILIZATION_AUSTRALIA","leader":"科廷","score":99}]"#.into()]);
+                }
+                Ok(vec![])
+            }
+        }
+
+        let releases = Arc::new(Mutex::new(Vec::new()));
+        let ctx_calls = Arc::new(AtomicUsize::new(0));
+        let mut zm = HashMap::new();
+        zm.insert("CIVILIZATION_AUSTRALIA".into(), "澳大利亚".into());
+        let spec = SpectatorState::new(Some(zm), false);
+        let c_clone = ctx_calls.clone();
+        let guard = ClientRPCHandler::with_factories(
+            Some(spec),
+            current_steam_build(),
+            false,
+            Box::new(move || Ok(Box::new(FinishTuner { states: BTreeMap::new(), ctx_calls: c_clone.clone() }))),
+            Box::new(|_, _, _, _, _, _, _| Err("not expected".into())),
+        );
+        guard.set_hooks_for_test(Box::new(FinishHooks {
+            releases: releases.clone(),
+            dip_hashes: HashMap::new(),
+        }));
+
+        // 1. Firewall rejects human player seat and forbidden property keys.
+        let err_h = guard.handle("turn.finish", &json!({"player": 0, "generation": 1})).unwrap_err();
+        assert_eq!(err_h.0, "RPCGuardError");
+        let err_k = guard
+            .handle(
+                "turn.finish",
+                &json!({
+                    "player": 1,
+                    "generation": 5,
+                    "memory_write": {
+                        "game_id": "CivAI_fin_test",
+                        "key": "CIVAI_TEST_ID",
+                        "previous": null,
+                        "value": "evil",
+                        "nonhuman_player": 1
+                    }
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err_k.0, "RPCGuardError");
+        assert!(releases.lock().unwrap().is_empty());
+
+        // 2. Happy path: releases p1 and returns next_context with p2 active + _native_bundle.
+        let res = guard
+            .handle(
+                "turn.finish",
+                &json!({
+                    "player": 1,
+                    "generation": 5,
+                    "wait_next_players": [1, 2],
+                    "wait_next_ms": 200
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["released"], json!(true));
+        assert_eq!(*releases.lock().unwrap(), vec![(1, 5)]);
+        assert!(res["next_context"]["_native_bundle"]["status"]["armed"].as_bool() == Some(true));
+
+        // 3. game.context rollover piggybacks _scoreboard ONLY when turn > threshold.
+        let ctx_same = guard
+            .handle(
+                "game.context",
+                &json!({"include_native": true, "controlled_players": [1, 2], "include_scoreboard_if_turn_gt": 12}),
+            )
+            .unwrap();
+        assert!(ctx_same.get("_scoreboard").is_none());
+        let ctx_adv = guard
+            .handle(
+                "game.context",
+                &json!({"include_native": true, "controlled_players": [1, 2], "include_scoreboard_if_turn_gt": 11}),
+            )
+            .unwrap();
+        assert_eq!(ctx_adv["_scoreboard"][0]["civ_zh"], json!("澳大利亚"));
     }
 }

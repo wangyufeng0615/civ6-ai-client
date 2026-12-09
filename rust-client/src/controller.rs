@@ -1752,7 +1752,7 @@ impl DesktopController {
             .name("civ6-ws-session".into())
             .spawn(move || {
                 let headers = vec![("Authorization".to_string(), auth_hdr)];
-                let backoff_secs: [u64; 6] = [2, 3, 5, 8, 12, 15];
+                let backoff_secs: [u64; 8] = [2, 3, 5, 8, 12, 15, 20, 25];
                 let balance_backoff_secs: [u64; 6] = [15, 20, 30, 30, 45, 60];
                 const MAX_BALANCE_RETRIES: usize = 120;
                 let mut ever_connected = false;
@@ -2378,6 +2378,8 @@ fn is_game_context_reset(msg: &str) -> bool {
         || low.contains("missing lua state")
         || low.contains("firetuner connect")
         || low.contains("firetuner closed")
+        || low.contains("firetuner socket")
+        || low.contains("os error 10054")
         || low.contains("127.0.0.2:4318")
 }
 
@@ -2942,6 +2944,9 @@ mod tests {
             "RemoteRPCError: RuntimeError: FireTuner connect 127.0.0.2:4318 failed: 由于目标计算机积极拒绝，无法连接。 (os error 10061)"
         ));
         assert!(is_game_context_reset("RemoteRPCError: RuntimeError: FireTuner closed"));
+        assert!(is_game_context_reset(
+            "RemoteRPCError: RuntimeError: FireTuner socket error: 远程主机强迫关闭了一个现有的连接。 (os error 10054)"
+        ));
         assert!(!is_game_context_reset("Invalid bearer token"));
 
         let base = "wss://115.190.208.220/v1/session?players=2%2C3%2C1%2C4&map_mode=fog&client_version=0.0.15";

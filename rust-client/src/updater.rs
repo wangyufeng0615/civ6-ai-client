@@ -543,13 +543,32 @@ pub fn download_verified_update_with_progress(
         .ok_or_else(|| "Manifest missing size".to_string())?;
     let primary_url = validate_download_url(raw_url, server_url)?;
 
-    // Prefer the high-bandwidth primary release host first; only fall back to the WS relay mirror
-    // when the primary host fails (avoids getting trapped on a low-bandwidth relay pipe).
+    // Prefer the high-bandwidth primary release host first, then any Ed25519-signed `mirrors`,
+    // and finally the WS relay mirror (derived from `/v1/releases/...` whether `url` is relative or absolute).
     let mut candidates: Vec<String> = vec![primary_url.clone()];
-    if raw_url.starts_with("/v1/releases/") {
+    if let Some(mirrors) = manifest.get("mirrors").and_then(|v| v.as_array()) {
+        for m_val in mirrors {
+            if let Some(m_raw) = m_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(m_url) = validate_download_url(m_raw, server_url) {
+                    if !candidates.contains(&m_url) {
+                        candidates.push(m_url);
+                    }
+                }
+            }
+        }
+    }
+    let release_rel_path: Option<String> = if raw_url.starts_with("/v1/releases/") {
+        Some(raw_url.to_string())
+    } else {
+        Url::parse(&primary_url)
+            .ok()
+            .map(|u| u.path().to_string())
+            .filter(|p| p.starts_with("/v1/releases/") && p.len() > "/v1/releases/".len())
+    };
+    if let Some(ref rel_path) = release_rel_path {
         if let Some(m) = mirror_base_url.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(m_url) = validate_download_url(raw_url, m) {
-                if m_url != primary_url {
+            if let Ok(m_url) = validate_download_url(rel_path, m) {
+                if !candidates.contains(&m_url) {
                     candidates.push(m_url);
                 }
             }
@@ -943,6 +962,86 @@ mod tests {
         assert_eq!(fs::read(&staged).unwrap(), payload);
         primary_t.join().unwrap();
         mirror_t.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_falls_back_from_absolute_primary_to_signed_mirror_and_relay() {
+        use std::net::TcpListener;
+
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let sk = SigningKey::from_bytes(&secret);
+        let pub_b64 = B64.encode(sk.verifying_key().to_bytes());
+        let payload = b"ABS-URL-MIRROR-FALLBACK-OK".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+
+        let primary_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_port = primary_l.local_addr().unwrap().port();
+        let primary_t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = primary_l.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+            }
+        });
+
+        let signed_m_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let signed_m_port = signed_m_l.local_addr().unwrap().port();
+        let signed_m_t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = signed_m_l.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+            }
+        });
+
+        let relay_l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_l.local_addr().unwrap().port();
+        let payload_r = payload.clone();
+        let relay_t = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = relay_l.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_r.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&payload_r);
+            }
+        });
+
+        // Primary is an absolute URL pointing at /v1/releases/...; signed `mirrors` fails 404;
+        // fallback must still extract `/v1/releases/app-0.3.3.exe` onto `mirror_base_url`.
+        let mf = sign_manifest(
+            serde_json::json!({
+                "version": "0.3.3",
+                "min_required_version": "0.2.0",
+                "url": format!("http://127.0.0.1:{primary_port}/v1/releases/app-0.3.3.exe"),
+                "mirrors": [format!("http://127.0.0.1:{signed_m_port}/v1/releases/app-0.3.3.exe")],
+                "sha256": sha,
+                "size": payload.len(),
+                "release_notes_zh": "abs url fallback",
+            }),
+            &sk,
+        );
+
+        let dir = std::env::temp_dir().join(format!("civ6_upd_abs_fb_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("app.exe");
+        let staged = download_verified_update_with_mirror(
+            &mf,
+            &dest,
+            &format!("http://127.0.0.1:{primary_port}"),
+            Some(&format!("http://127.0.0.1:{relay_port}")),
+            &pub_b64,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+        primary_t.join().unwrap();
+        signed_m_t.join().unwrap();
+        relay_t.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -29,7 +29,7 @@ const MAX_WS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const WS_COMPRESS_HEADER: &str = "X-CivAI-WS-Compress";
 const DEFAULT_WS_HEARTBEAT_IDLE: Duration = Duration::from_secs(25);
 const DEFAULT_WS_HEARTBEAT_GRACE: Duration = Duration::from_secs(20);
-const WS_READ_POLL_SLICE: Duration = Duration::from_millis(500);
+const WS_READ_POLL_SLICE: Duration = Duration::from_millis(35);
 
 use windows_sys::Win32::Networking::WinSock::{SIO_KEEPALIVE_VALS, SOCKET};
 
@@ -93,6 +93,7 @@ fn enable_win32_tcp_keepalive(stream: &TcpStream) {
 pub struct WebSocketCloseHandle {
     closed: Arc<AtomicBool>,
     retry_now: Arc<AtomicBool>,
+    human_turn_ended: Arc<AtomicBool>,
     raw_tcp: Mutex<Option<TcpStream>>,
 }
 
@@ -116,6 +117,14 @@ impl WebSocketCloseHandle {
 
     pub fn take_retry_now(&self) -> bool {
         self.retry_now.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn notify_human_turn_ended(&self) {
+        self.human_turn_ended.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_human_turn_ended(&self) -> bool {
+        self.human_turn_ended.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -268,6 +277,7 @@ impl WebSocketClient {
             close_handle: Arc::new(WebSocketCloseHandle {
                 closed: Arc::new(AtomicBool::new(false)),
                 retry_now: Arc::new(AtomicBool::new(false)),
+                human_turn_ended: Arc::new(AtomicBool::new(false)),
                 raw_tcp: Mutex::new(tcp_for_close),
             }),
             supports_gzip,
@@ -329,6 +339,9 @@ impl WebSocketClient {
             }
             if self.close_handle.take_retry_now() {
                 let _ = self.send_json(&json!({"kind": "client_control", "action": "retry_now"}));
+            }
+            if self.close_handle.take_human_turn_ended() {
+                let _ = self.send_json(&json!({"kind": "client_control", "action": "human_turn_ended"}));
             }
             match self.ws.read() {
                 Ok(Message::Text(txt)) => {
@@ -397,6 +410,9 @@ impl WebSocketClient {
                     }
                     if self.close_handle.take_retry_now() {
                         let _ = self.send_json(&json!({"kind": "client_control", "action": "retry_now"}));
+                    }
+                    if self.close_handle.take_human_turn_ended() {
+                        let _ = self.send_json(&json!({"kind": "client_control", "action": "human_turn_ended"}));
                     }
                     if let Some(sent) = self.awaiting_pong_since {
                         if sent.elapsed() >= self.heartbeat_grace {

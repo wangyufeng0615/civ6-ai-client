@@ -1,9 +1,31 @@
 -- Read-only normal player operation catalogue. No choices or recommendations.
 local pid=CIVAI_PLAYER
+local snapMode=CIVAI_SNAP_MODE or 'full_w1'
 local p=assert(Players[pid])
 local arr=CivAIArray
 local function lookup(text) if type(text)=='string' and text~='' then return Locale.Lookup(text) end return '' end
 local out={player_operations=arr(),player_operation_parameters=arr(),player_operation_constants={},religion={belief_options=arr()},governors={types=arr()},city_states=arr(),warnings=arr()}
+local gidKey=tostring(Game:GetProperty('CIVAI_TEST_ID') or '')..':'..tostring(GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED') or '')
+CIVAI_PS_META=CIVAI_PS_META or {}
+if CIVAI_PS_META._gid~=gidKey then CIVAI_PS_META={_gid=gidKey,traits={},names={},csMeta={}} end
+local psMeta=CIVAI_PS_META
+local PSC=CIVAI_PS_STATIC_CACHE
+if not PSC or not PSC.v1 then
+  PSC={v1=true,ops=arr(),opParams=arr(),opConsts={},gpDist={}}
+  for key,value in pairs(PlayerOperations) do
+   if type(value)=='number' then
+    if key:find('PARAM_')==1 then PSC.opParams[#PSC.opParams+1]=key
+    elseif key:find('VALUE_')==1 then PSC.opConsts[key]=value
+    elseif key~='EXECUTE_SCRIPT' and key~='START_OBSERVER_MODE' then
+     PSC.ops[#PSC.ops+1]={type=key,hash=value}
+    end
+   end
+  end
+  for row in GameInfo.GreatPersonClasses() do
+   if row.UnitType and row.DistrictType then PSC.gpDist[row.UnitType]=row.DistrictType end
+  end
+  CIVAI_PS_STATIC_CACHE=PSC
+end
 out.great_people={available=arr(),recruited=arr()}
 if CIVAI_ESPIONAGE then
  for _,message in ipairs(CIVAI_ESPIONAGE.warnings) do out.warnings[#out.warnings+1]=message end
@@ -18,17 +40,9 @@ local function read(label,fn)
  if ok then return result end
  out.warnings[#out.warnings+1]=label..': '..tostring(result)
 end
-for key,value in pairs(PlayerOperations) do
- if type(value)=='number' then
-  if key:find('PARAM_')==1 then out.player_operation_parameters[#out.player_operation_parameters+1]=key
-  elseif key:find('VALUE_')==1 then out.player_operation_constants[key]=value
-  elseif key~='EXECUTE_SCRIPT' and key~='START_OBSERVER_MODE' then
-   -- Catalogue operation names/hashes without probing UI.CanStartPlayerOperation with empty params:
-   -- DLC modes (Barbarian Clans, Monopolies, etc.) and parameterized ops can dereference null in C++ when params={}.
-   out.player_operations[#out.player_operations+1]={type=key,hash=value}
-  end
- end
-end
+out.player_operation_parameters=PSC.opParams
+out.player_operation_constants=PSC.opConsts
+out.player_operations=PSC.ops
 read('religion',function()
  local r=p:GetReligion()
  out.religion.faith=r:GetFaithBalance();out.religion.faith_per_turn=r:GetFaithYield()
@@ -208,31 +222,40 @@ for id=0,61 do
    end
    return nil
   end)
-  local csCat=read('city_state.category',function()
-   local leader=PlayerConfigurations[id]:GetLeaderTypeName()
-   local li=leader and GameInfo.Leaders[leader]
-   local inh=li and li.InheritFrom or leader
-   if type(inh)=='string' and inh:find('LEADER_MINOR_CIV_')==1 then
-    return inh:sub(18)
-   end
-   return nil
-  end)
-  local suzBonus=read('city_state.suzerain_bonus',function()
-   local leader=PlayerConfigurations[id]:GetLeaderTypeName()
-   if not leader then return nil end
-   local parts={}
-   for lt in GameInfo.LeaderTraits() do
-    if lt.LeaderType==leader then
-     local tr=GameInfo.Traits[lt.TraitType]
-     if tr and tr.Description and tr.Description~='' then parts[#parts+1]=lookup(tr.Description) end
+  local cm=psMeta.csMeta[id]
+  if not cm then
+   local csCat=read('city_state.category',function()
+    local leader=PlayerConfigurations[id]:GetLeaderTypeName()
+    local li=leader and GameInfo.Leaders[leader]
+    local inh=li and li.InheritFrom or leader
+    if type(inh)=='string' and inh:find('LEADER_MINOR_CIV_')==1 then
+     return inh:sub(18)
     end
-   end
-   return #parts>0 and table.concat(parts,' ') or nil
-  end)
+    return nil
+   end)
+   local suzBonus=read('city_state.suzerain_bonus',function()
+    local leader=PlayerConfigurations[id]:GetLeaderTypeName()
+    if not leader then return nil end
+    local parts={}
+    for lt in GameInfo.LeaderTraits() do
+     if lt.LeaderType==leader then
+      local tr=GameInfo.Traits[lt.TraitType]
+      if tr and tr.Description and tr.Description~='' then parts[#parts+1]=lookup(tr.Description) end
+     end
+    end
+    return #parts>0 and table.concat(parts,' ') or nil
+   end)
+   cm={
+    cat=csCat,bonus=suzBonus,
+    name=read('city_state.name',function()return lookup(PlayerConfigurations[id]:GetCivilizationShortDescription())end),
+    civ=read('city_state.civ',function()return PlayerConfigurations[id]:GetCivilizationTypeName()end),
+   }
+   psMeta.csMeta[id]=cm
+  end
   out.city_states[#out.city_states+1]={id=id,
-   name=read('city_state.name',function()return lookup(PlayerConfigurations[id]:GetCivilizationShortDescription())end),
-   civilization=read('city_state.civ',function()return PlayerConfigurations[id]:GetCivilizationTypeName()end),
-   category=csCat,suzerain_bonus=suzBonus,
+   name=cm.name,
+   civilization=cm.civ,
+   category=cm.cat,suzerain_bonus=cm.bonus,
    envoys=influence:GetTokensReceived(pid),
    most_envoys=read('city_state.most_envoys',function()return influence:GetMostTokensReceived()end),
    second_most_envoys=read('city_state.second_most_envoys',function()
@@ -323,12 +346,7 @@ read('wmds',function()
   if #list>0 then out.wmds=list end
  end
 end)
-read('great_person_districts',function()
- out.great_person_districts={}
- for row in GameInfo.GreatPersonClasses() do
-  if row.UnitType and row.DistrictType then out.great_person_districts[row.UnitType]=row.DistrictType end
- end
-end)
+out.great_person_districts=PSC.gpDist
 read('eras',function()
  -- Era dedications, as the normal DedicationPopup reads them. No ranking.
  local e=Game.GetEras()
@@ -386,6 +404,7 @@ local function standing(id)
  return s
 end
 local function playerTraits(id)
+ if psMeta.traits[id] then return psMeta.traits[id] end
  local list=arr()
  local cfg=PlayerConfigurations[id]
  if not cfg then return list end
@@ -434,9 +453,11 @@ local function playerTraits(id)
  pcall(collectUnique,GameInfo.Districts,'DISTRICT','DistrictType')
  pcall(collectUnique,GameInfo.Buildings,'BUILDING','BuildingType')
  pcall(collectUnique,GameInfo.Improvements,'IMPROVEMENT','ImprovementType')
+ psMeta.traits[id]=list
  return list
 end
 local function localizedCivLeader(id)
+ if psMeta.names[id] then return psMeta.names[id][1],psMeta.names[id][2] end
  local cfg=PlayerConfigurations[id]
  if not cfg then return nil,nil end
  local cn=cfg.GetCivilizationShortDescription and lookup(cfg:GetCivilizationShortDescription()) or ''
@@ -451,7 +472,9 @@ local function localizedCivLeader(id)
   local lrow=lt and GameInfo.Leaders and GameInfo.Leaders[lt]
   ln=lrow and lrow.Name and lookup(lrow.Name) or ''
  end
- return (cn~='' and cn or nil),(ln~='' and ln or nil)
+ local cVal,lVal=(cn~='' and cn or nil),(ln~='' and ln or nil)
+ psMeta.names[id]={cVal,lVal}
+ return cVal,lVal
 end
 out.traits=read('traits',function()return playerTraits(pid)end)
 read('self_names',function()
@@ -669,7 +692,9 @@ read('emergencies',function()
  if #list>0 then out.active_emergencies=list end
 end)
 -- Barbarian Clans Mode (when enabled): legal HIRE / BRIBE / RANSOM / INCITE operations on revealed camps.
+-- Skip 5,000-plot scan on fast_wave / offturn_spec (handled on full_w1).
 read('barbarian_clans',function()
+ if snapMode~='full_w1' then return end
  if not (p:IsTurnActive() and Game.GetBarbarianManager and PlayerOperations and PlayerOperations.HIRE_CLAN) then return end
  local bm=Game.GetBarbarianManager()
  if not bm or not bm.GetTribeIndexAtLocation then return end

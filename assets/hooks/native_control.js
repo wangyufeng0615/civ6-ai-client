@@ -298,7 +298,18 @@ callbacks.push(automationReplacement);Interceptor.replace(automationAddress,auto
 Interceptor.attach(base.add(0x5de40),{
   onEnter(args){
     const id=args[0].add(0xd8).readS32();
-    if(!armed||!players.has(id))return;
+    if(!armed)return;
+    if(id===human){
+      const active=(args[1].toInt32()&255)!==0;
+      const prior=args[0].add(0x288).readU8()!==0;
+      if(!active&&prior){
+        if(!worldPtrAddr.readPointer().equals(world)){invalidate('Game instance replaced');return;}
+        stats.human_turn_ends=(stats.human_turn_ends||0)+1;
+        send({event:'human_turn_ended',player:id,ts:Date.now()});
+      }
+      return;
+    }
+    if(!players.has(id))return;
     if(!worldPtrAddr.readPointer().equals(world)){invalidate('Game instance replaced');return;}
     const active=(args[1].toInt32()&255)!==0;
     const prior=args[0].add(0x288).readU8()!==0;

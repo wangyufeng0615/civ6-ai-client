@@ -1,5 +1,6 @@
 -- Read the target civilization without changing the human's local-player context.
 local pid=CIVAI_PLAYER
+local snapMode=CIVAI_SNAP_MODE or 'full_w1'
 local p=Players[pid]
 local arr=CivAIArray
 local sameContext=Game.GetLocalPlayer()==pid
@@ -7,6 +8,80 @@ local out={units=arr(),cities=arr(),trade_routes=arr(),visible_city_defenses=arr
 pcall(function() local ms=MapConfiguration and MapConfiguration.GetScript and MapConfiguration.GetScript(); if type(ms)=='string' and ms~='' then out.map_script=ms end end)
 local visibility=PlayersVisibility[pid]
 local function L(s) return type(s)=='string' and s~='' and Locale.Lookup(s) or '' end
+local gidKey=tostring(Game:GetProperty('CIVAI_TEST_ID') or '')..':'..tostring(GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED') or '')
+local curTurn=Game.GetCurrentGameTurn()
+local IG=CIVAI_IG_STATIC_CACHE
+if not IG or not IG.v2 then
+  IG={v2=true,activities={},unitOpParams=arr(),unitCmdParams=arr(),moveMods={},worksByCreator={},noArgOps={},noArgCmds={},heroNoArgCmds={},techIdx={},civicIdx={},unitRows={},prodCats={},adjYields={}}
+  for name,id in pairs(ActivityTypes) do IG.activities[id]=name end
+  for k,v in pairs(UnitOperationMoveModifiers) do if type(v)=='number' then IG.moveMods[k]=v end end
+  for k,v in pairs(UnitOperationTypes) do if tostring(k):find('PARAM_')==1 then IG.unitOpParams[#IG.unitOpParams+1]=k end end
+  for k,v in pairs(UnitCommandTypes) do if tostring(k):find('PARAM_')==1 then IG.unitCmdParams[#IG.unitCmdParams+1]=k end end
+  for work in GameInfo.GreatWorks() do
+    if work.GreatPersonIndividualType then
+      local author=work.GreatPersonIndividualType
+      if not IG.worksByCreator[author] then IG.worksByCreator[author]=arr() end
+      table.insert(IG.worksByCreator[author],work.GreatWorkType)
+    end
+  end
+  for r in GameInfo.Technologies() do IG.techIdx[r.TechnologyType]=r.Index end
+  for r in GameInfo.Civics() do IG.civicIdx[r.CivicType]=r.Index end
+  for r in GameInfo.Units() do IG.unitRows[r.Index]=r end
+  local probeNoArgOp={
+    UNITOPERATION_FOUND_CITY=true,UNITOPERATION_SLEEP=true,UNITOPERATION_SKIP_TURN=true,
+    UNITOPERATION_FORTIFY=true,UNITOPERATION_HEAL=true,UNITOPERATION_ALERT=true,UNITOPERATION_REST_REPAIR=true,
+    UNITOPERATION_HARVEST_RESOURCE=true,UNITOPERATION_REMOVE_FEATURE=true,
+    UNITOPERATION_PILLAGE=true,UNITOPERATION_REPAIR=true,UNITOPERATION_PILLAGE_ROUTE=true,UNITOPERATION_REPAIR_ROUTE=true,
+    UNITOPERATION_REMOVE_IMPROVEMENT=true,UNITOPERATION_CLEAR_CONTAMINATION=true,
+    UNITOPERATION_CONVERT_BARBARIANS=true,UNITOPERATION_EXCAVATE=true,
+    UNITOPERATION_TOURISM_BOMB=true,
+    UNITOPERATION_SPREAD_RELIGION=true,UNITOPERATION_REMOVE_HERESY=true,UNITOPERATION_RELIGIOUS_HEAL=true,
+    UNITOPERATION_FOUND_RELIGION=true,UNITOPERATION_EVANGELIZE_BELIEF=true,UNITOPERATION_LAUNCH_INQUISITION=true,
+  }
+  for row in GameInfo.UnitOperations() do
+    if probeNoArgOp[row.OperationType] then
+      IG.noArgOps[#IG.noArgOps+1]={type=row.OperationType,hash=row.Hash}
+    end
+  end
+  local probeNoArgCmd={
+    UNITCOMMAND_UPGRADE=true,UNITCOMMAND_DELETE=true,UNITCOMMAND_CANCEL=true,UNITCOMMAND_WAKE=true,
+    UNITCOMMAND_ENTER_FORMATION=true,UNITCOMMAND_EXIT_FORMATION=true,UNITCOMMAND_ACTIVATE_GREAT_PERSON=true,
+    UNITCOMMAND_PROJECT_PRODUCTION=true,UNITCOMMAND_WONDER_PRODUCTION=true,
+    UNITCOMMAND_DISTRICT_PRODUCTION=true,UNITCOMMAND_BUILDING_PRODUCTION=true,
+    UNITCOMMAND_CONDEMN_HERETIC=true,UNITCOMMAND_PLUNDER_TRADE_ROUTE=true,
+  }
+  local heroSet={
+    UNITCOMMAND_GRANT_ENVOY=true,UNITCOMMAND_FORCE_LEVY_MILITARY=true,
+    UNITCOMMAND_COMPLETE_DISTRICT=true,UNITCOMMAND_DESTROY_DEVELOPMENT=true,
+    UNITCOMMAND_RESOURCE_INSPIRE=true,UNITCOMMAND_AREA_DAMAGE_HEAL=true,
+    UNITCOMMAND_CREATE_RANDOM_RESOURCE=true,
+  }
+  for row in GameInfo.UnitCommands() do
+    if probeNoArgCmd[row.CommandType] then
+      IG.noArgCmds[#IG.noArgCmds+1]={type=row.CommandType,hash=row.Hash}
+    elseif heroSet[row.CommandType] then
+      IG.heroNoArgCmds[#IG.heroNoArgCmds+1]={type=row.CommandType,hash=row.Hash}
+    end
+  end
+  for _,ay in ipairs({{'YIELD_FOOD','F'},{'YIELD_PRODUCTION','P'},{'YIELD_GOLD','G'},{'YIELD_SCIENCE','SCI'},{'YIELD_CULTURE','CUL'},{'YIELD_FAITH','FAI'}}) do
+    local yr=GameInfo.Yields[ay[1]]
+    if yr then IG.adjYields[#IG.adjYields+1]={ay[1],ay[2],yr.Index} end
+  end
+  for _,cat in ipairs({{table='Units',kind='UNIT',field='UnitType',param='PARAM_UNIT_TYPE'},{table='Buildings',kind='BUILDING',field='BuildingType',param='PARAM_BUILDING_TYPE'},{table='Districts',kind='DISTRICT',field='DistrictType',param='PARAM_DISTRICT_TYPE'},{table='Projects',kind='PROJECT',field='ProjectType',param='PARAM_PROJECT_TYPE'}}) do
+    local rows={}
+    for row in GameInfo[cat.table]() do
+      rows[#rows+1]={
+        Hash=row.Hash,Index=row.Index,Item=row[cat.field],Cost=row.Cost,Maintenance=row.Maintenance,
+        Combat=row.Combat,RangedCombat=row.RangedCombat,BaseMoves=row.BaseMoves,
+        IsWonder=row.IsWonder,Desc=(cat.kind=='BUILDING' and row.IsWonder and row.Description) and L(row.Description) or nil,
+        PrereqTechIdx=row.PrereqTech and IG.techIdx[row.PrereqTech] or nil,
+        PrereqCivicIdx=row.PrereqCivic and IG.civicIdx[row.PrereqCivic] or nil,
+      }
+    end
+    IG.prodCats[#IG.prodCats+1]={kind=cat.kind,param=cat.param,rows=rows}
+  end
+  CIVAI_IG_STATIC_CACHE=IG
+end
 local function districtDefense(d)
   if not d then return nil end
   local ok,res=pcall(function()
@@ -47,8 +122,7 @@ pcall(function()
     end
   end
 end)
-local activities={}
-for name,id in pairs(ActivityTypes) do activities[id]=name end
+local activities=IG.activities
 local function coordinates(plot)
   return {index=plot:GetIndex(),x=plot:GetX(),y=plot:GetY()}
 end
@@ -100,27 +174,21 @@ local function tradeOptions(u)
   end
   return options
 end
-for k,v in pairs(UnitOperationMoveModifiers) do if type(v)=='number' then out.unit_operation_move_modifiers[k]=v end end
+out.unit_operation_move_modifiers=IG.moveMods
+out.unit_operation_parameters=IG.unitOpParams
+out.unit_command_parameters=IG.unitCmdParams
+local pCulture=p:GetCulture()
 for row in GameInfo.Civics() do
-  if p:GetCulture():CanProgress(row.Index) then
+  if pCulture:CanProgress(row.Index) then
    out.civic_progress_options[#out.civic_progress_options+1]=row.CivicType
-   out.civic_progress[row.CivicType]={progress=p:GetCulture():GetCulturalProgress(row.Index),turns=p:GetCulture():GetTurnsToProgressCivic(row.Index)}
+   out.civic_progress[row.CivicType]={progress=pCulture:GetCulturalProgress(row.Index),turns=pCulture:GetTurnsToProgressCivic(row.Index)}
   end
 end
-for k,v in pairs(UnitOperationTypes)do if tostring(k):find('PARAM_')==1 then out.unit_operation_parameters[#out.unit_operation_parameters+1]=k end end
-for k,v in pairs(UnitCommandTypes)do if tostring(k):find('PARAM_')==1 then out.unit_command_parameters[#out.unit_command_parameters+1]=k end end
 local claimed={}
 for _,entry in ipairs(Game.GetGreatPeople():GetPastTimeline()) do
   if entry.Claimant==pid then claimed[entry.Individual]=entry end
 end
-local worksByCreator={}
-for work in GameInfo.GreatWorks() do
-  if work.GreatPersonIndividualType then
-    local author=work.GreatPersonIndividualType
-    if not worksByCreator[author] then worksByCreator[author]=arr() end
-    table.insert(worksByCreator[author],work.GreatWorkType)
-  end
-end
+local worksByCreator=IG.worksByCreator
 local function religionCityTarget(u, operation, ownOnly)
   local x,y=u:GetX(),u:GetY()
   local candidates=arr()
@@ -248,6 +316,8 @@ for _,u in p:GetUnits():Members()do
   item.fortify_turns=u:GetFortifyTurns()
   pcall(function() item.military_formation=u:GetMilitaryFormation() end)
   pcall(function() item.formation_unit_count=u:GetFormationUnitCount() end)
+  pcall(function() item.max_moves=u:GetMaxMoves() end)
+  pcall(function() item.is_embarked=u:IsEmbarked() end)
   pcall(function() item.is_embarked=u:IsEmbarked() end)
   -- Stock UI movement ring and attack ring (SelectedUnit.lua): exact engine reachable plots for this turn.
   if p:IsTurnActive() and u:GetMovesRemaining()>0 then
@@ -478,85 +548,133 @@ for _,u in p:GetUnits():Members()do
     end
     if #previews>0 then item.melee_attack_previews=previews end
   end
-  -- Strict whitelist of no-parameter unit operations actually used by the AI brain.
-  -- Never probe arbitrary DLC/mod operations with empty params={} (prevents C++ null-derefs).
-  local probeNoArgOp={
-    UNITOPERATION_FOUND_CITY=true,UNITOPERATION_SLEEP=true,UNITOPERATION_SKIP_TURN=true,
-    UNITOPERATION_FORTIFY=true,UNITOPERATION_HEAL=true,UNITOPERATION_ALERT=true,UNITOPERATION_REST_REPAIR=true,
-    UNITOPERATION_HARVEST_RESOURCE=true,UNITOPERATION_REMOVE_FEATURE=true,
-    UNITOPERATION_PILLAGE=true,UNITOPERATION_REPAIR=true,UNITOPERATION_PILLAGE_ROUTE=true,UNITOPERATION_REPAIR_ROUTE=true,
-    UNITOPERATION_REMOVE_IMPROVEMENT=true,UNITOPERATION_CLEAR_CONTAMINATION=true,
-    UNITOPERATION_CONVERT_BARBARIANS=true,UNITOPERATION_EXCAVATE=true,
-    UNITOPERATION_TOURISM_BOMB=true,
-    UNITOPERATION_SPREAD_RELIGION=true,UNITOPERATION_REMOVE_HERESY=true,UNITOPERATION_RELIGIOUS_HEAL=true,
-    UNITOPERATION_FOUND_RELIGION=true,UNITOPERATION_EVANGELIZE_BELIEF=true,UNITOPERATION_LAUNCH_INQUISITION=true,
-  }
-  for row in GameInfo.UnitOperations()do
-    -- Automatic exploration delegates future choices to the native AI.
-    if row.OperationType~='UNITOPERATION_AUTOMATE_EXPLORE' and row.OperationType~='UNITOPERATION_EXECUTE_SCRIPT' then
-    local entry={type=row.OperationType,description=L(row.Description)}
-    if p:IsTurnActive() and probeNoArgOp[row.OperationType] then
-      local ok,can=pcall(UnitManager.CanStartOperation,u,row.Hash,nil,{},true)
-      if ok then entry.legal_without_parameters=can==true end
-    elseif p:IsTurnActive() then
-      entry.legal_without_parameters=false
-    end
-    local targetField=religionTargetFields[row.OperationType]
-    if targetField and entry.legal_without_parameters
-       and item.spread_charges and item.spread_charges>0 and item.religion>=0 then
-      local targetOk,target=pcall(religionCityTarget,u,row.Hash,targetField=='purge_target')
-      if targetOk then item[targetField]=target
-      else out.warnings[#out.warnings+1]=targetField..' unavailable for '..u:GetID()..': '..tostring(target) end
-    end
-    if row.OperationType=='UNITOPERATION_RELIGIOUS_HEAL' and entry.legal_without_parameters
-       and (item.religious_heal_charges or 0)>0 then
-      item.religious_heal_targets=religiousHealTargets(u)
-    end
-    item.operations[#item.operations+1]=entry
-    end
-  end
-  -- Strict whitelist of no-parameter unit commands actually used by the AI brain.
-  -- Never probe cosmetic/DLC commands like UNITCOMMAND_PET_THE_DOG (2K Scout Cat DLC
-  -- dereferences nullptr pResults when bReturnResults=false, crashing GameCore with 0x0 AV!).
-  local probeNoArgCmd={
-    UNITCOMMAND_UPGRADE=true,UNITCOMMAND_DELETE=true,UNITCOMMAND_CANCEL=true,UNITCOMMAND_WAKE=true,
-    UNITCOMMAND_ENTER_FORMATION=true,UNITCOMMAND_EXIT_FORMATION=true,UNITCOMMAND_ACTIVATE_GREAT_PERSON=true,
-    UNITCOMMAND_PROJECT_PRODUCTION=true,UNITCOMMAND_WONDER_PRODUCTION=true,
-    UNITCOMMAND_DISTRICT_PRODUCTION=true,UNITCOMMAND_BUILDING_PRODUCTION=true,
-    UNITCOMMAND_CONDEMN_HERETIC=true,UNITCOMMAND_PLUNDER_TRADE_ROUTE=true,
-  }
-  local _uRowCmd=GameInfo.Units[u:GetType()]
-  local isHeroUnit=_uRowCmd and type(_uRowCmd.UnitType)=='string' and _uRowCmd.UnitType:find('UNIT_HERO_')==1
-  local heroNoArgCmd=isHeroUnit and {
-    UNITCOMMAND_GRANT_ENVOY=true,UNITCOMMAND_FORCE_LEVY_MILITARY=true,
-    UNITCOMMAND_COMPLETE_DISTRICT=true,UNITCOMMAND_DESTROY_DEVELOPMENT=true,
-    UNITCOMMAND_RESOURCE_INSPIRE=true,UNITCOMMAND_AREA_DAMAGE_HEAL=true,
-    UNITCOMMAND_CREATE_RANDOM_RESOURCE=true,
-  } or nil
-  for row in GameInfo.UnitCommands()do
-    -- Arbitrary script dispatch has no bounded normal-play action catalogue.
-    if row.CommandType~='UNITCOMMAND_EXECUTE_SCRIPT' and row.CommandType~='UNITCOMMAND_AUTOMATE' then
-      local entry={type=row.CommandType,description=L(row.Description)}
-      local ok,can,cmdResults=false,false,nil
-      if p:IsTurnActive() and (probeNoArgCmd[row.CommandType] or (heroNoArgCmd and heroNoArgCmd[row.CommandType])) then
-        ok,can,cmdResults=pcall(UnitManager.CanStartCommand,u,row.Hash,{},true)
-        if ok then entry.legal_without_parameters=can==true end
-      elseif p:IsTurnActive() then
-        entry.legal_without_parameters=false
+  -- Fast-path unit operations/commands: only probe whitelisted no-arg ops/cmds (skipping 24 move-gated
+  -- ops for 0-MP/0-attack units), and emit ONLY legal no-arg entries plus active parameterized markers.
+  local turnAct=p:IsTurnActive()
+  local uMovesRem=u:GetMovesRemaining()
+  local uAtkRem=u:GetAttacksRemaining()
+  local uHasMP=(uMovesRem and uMovesRem>0) or (uAtkRem and uAtkRem>0)
+  local _uRowCmd=IG.unitRows[u:GetType()] or GameInfo.Units[u:GetType()]
+  local uTypeName=_uRowCmd and _uRowCmd.UnitType or ''
+  local isSpyUnit=(uTypeName=='UNIT_SPY')
+  if turnAct then
+    if uHasMP then
+      item.operations[#item.operations+1]={type='UNITOPERATION_MOVE_TO',legal_without_parameters=false}
+      if item.ranged_attack_targets and #item.ranged_attack_targets>0 then
+        item.operations[#item.operations+1]={type='UNITOPERATION_RANGE_ATTACK',legal_without_parameters=false}
       end
-      if row.CommandType=='UNITCOMMAND_UPGRADE' and p:IsTurnActive() and ok and can==true then
-        -- Normal UnitPanel result already includes the actual replacement unit type.
-        local target=type(cmdResults)=='table' and GameInfo.Units[cmdResults[UnitCommandResults.UNIT_TYPE]]
-        local cost=u:GetUpgradeCost()
-        if target and type(cost)=='number' then item.upgrade_option={unit_type=target.UnitType,gold_cost=cost}
-        else out.warnings[#out.warnings+1]='upgrade_option unavailable for '..u:GetID() end
+      if item.build_improvement_options and #item.build_improvement_options>0 then
+        item.operations[#item.operations+1]={type='UNITOPERATION_BUILD_IMPROVEMENT',legal_without_parameters=false}
       end
-      item.commands[#item.commands+1]=entry
+      if item.trade_route_options and #item.trade_route_options>0 then
+        item.operations[#item.operations+1]={type='UNITOPERATION_MAKE_TRADE_ROUTE',legal_without_parameters=false}
+      end
+      if item.wmd_strike_targets and #item.wmd_strike_targets>0 then
+        item.operations[#item.operations+1]={type='UNITOPERATION_WMD_STRIKE',legal_without_parameters=false}
+      end
+      if item.special_operation_targets then
+        for spOp,_ in pairs(item.special_operation_targets) do
+          item.operations[#item.operations+1]={type=spOp,legal_without_parameters=false}
+        end
+      end
+      for _,opDef in ipairs(IG.noArgOps) do
+        local ok,can=pcall(UnitManager.CanStartOperation,u,opDef.hash,nil,{},true)
+        if ok and can==true then
+          local entry={type=opDef.type,legal_without_parameters=true}
+          local targetField=religionTargetFields[opDef.type]
+          if targetField and item.spread_charges and item.spread_charges>0 and item.religion>=0 then
+            local targetOk,target=pcall(religionCityTarget,u,opDef.hash,targetField=='purge_target')
+            if targetOk then item[targetField]=target
+            else out.warnings[#out.warnings+1]=targetField..' unavailable for '..u:GetID()..': '..tostring(target) end
+          end
+          if opDef.type=='UNITOPERATION_RELIGIOUS_HEAL' and (item.religious_heal_charges or 0)>0 then
+            item.religious_heal_targets=religiousHealTargets(u)
+          end
+          item.operations[#item.operations+1]=entry
+        end
+      end
+    end
+    if isSpyUnit then
+      for row in GameInfo.UnitOperations() do
+        if type(row.OperationType)=='string' and row.OperationType:find('UNITOPERATION_SPY_')==1 then
+          item.operations[#item.operations+1]={type=row.OperationType,legal_without_parameters=false}
+        end
+      end
+    end
+    -- Always include parameterized command markers when targets exist or promotion is available.
+    item.commands[#item.commands+1]={type='UNITCOMMAND_PROMOTE',legal_without_parameters=false}
+    if item.form_corps_targets and #item.form_corps_targets>0 then
+      item.commands[#item.commands+1]={type='UNITCOMMAND_FORM_CORPS',legal_without_parameters=false}
+    end
+    if item.form_army_targets and #item.form_army_targets>0 then
+      item.commands[#item.commands+1]={type='UNITCOMMAND_FORM_ARMY',legal_without_parameters=false}
+    end
+    if item.special_command_targets then
+      for spCmd,_ in pairs(item.special_command_targets) do
+        item.commands[#item.commands+1]={type=spCmd,legal_without_parameters=false}
+      end
+    end
+    local zeroMpCmds={UNITCOMMAND_WAKE=true,UNITCOMMAND_CANCEL=true,UNITCOMMAND_UPGRADE=true,UNITCOMMAND_DELETE=true,UNITCOMMAND_ACTIVATE_GREAT_PERSON=true,UNITCOMMAND_EXIT_FORMATION=true}
+    for _,cmdDef in ipairs(IG.noArgCmds) do
+      if uHasMP or zeroMpCmds[cmdDef.type] then
+        local ok,can,cmdResults=pcall(UnitManager.CanStartCommand,u,cmdDef.hash,{},true)
+        if ok and can==true then
+          item.commands[#item.commands+1]={type=cmdDef.type,legal_without_parameters=true}
+          if cmdDef.type=='UNITCOMMAND_UPGRADE' then
+            local target=type(cmdResults)=='table' and GameInfo.Units[cmdResults[UnitCommandResults.UNIT_TYPE]]
+            local cost=u:GetUpgradeCost()
+            if target and type(cost)=='number' then item.upgrade_option={unit_type=target.UnitType,gold_cost=cost}
+            else out.warnings[#out.warnings+1]='upgrade_option unavailable for '..u:GetID() end
+          end
+        end
+      end
+    end
+    if uHasMP and type(uTypeName)=='string' and uTypeName:find('UNIT_HERO_')==1 then
+      for _,cmdDef in ipairs(IG.heroNoArgCmds) do
+        local ok,can=pcall(UnitManager.CanStartCommand,u,cmdDef.hash,{},true)
+        if ok and can==true then
+          item.commands[#item.commands+1]={type=cmdDef.type,legal_without_parameters=true}
+        end
+      end
     end
   end
   out.units[#out.units+1]=item
 end
 if out.perf.clock then out.perf.t1=os.clock() end
+local pTechs=p:GetTechs()
+local hasTechIg={}
+local function igHasTech(idx)
+  local v=hasTechIg[idx]
+  if v==nil then v=pTechs:HasTech(idx); hasTechIg[idx]=v end
+  return v
+end
+local hasCivicIg={}
+local function igHasCivic(idx)
+  local v=hasCivicIg[idx]
+  if v==nil then v=pCulture:HasCivic(idx); hasCivicIg[idx]=v end
+  return v
+end
+local eligProdCats={}
+for _,cat in ipairs(IG.prodCats) do
+  local list={}
+  for _,r in ipairs(cat.rows) do
+    local okT=(not r.PrereqTechIdx) or igHasTech(r.PrereqTechIdx)
+    local okC=(not r.PrereqCivicIdx) or igHasCivic(r.PrereqCivicIdx)
+    if okT and okC then list[#list+1]=r end
+  end
+  eligProdCats[#eligProdCats+1]={kind=cat.kind,param=cat.param,rows=list}
+end
+local hasCorpsUnlock=(IG.civicIdx['CIVIC_NATIONALISM']~=nil and igHasCivic(IG.civicIdx['CIVIC_NATIONALISM'])) or (IG.civicIdx['CIVIC_MERCENARIES']~=nil and igHasCivic(IG.civicIdx['CIVIC_MERCENARIES']))
+local hasArmyUnlock=(IG.civicIdx['CIVIC_MOBILIZATION']~=nil and igHasCivic(IG.civicIdx['CIVIC_MOBILIZATION']))
+-- Always allow formation probe if civ has unique corps/army ability (e.g. Zulu Impi/Ikanda -> Mercenaries, Spain -> Mercantilism, Macedon, etc.)
+local checkFormations=(type(MilitaryFormationTypes)=='table' and CityOperationTypes.MILITARY_FORMATION_TYPE~=nil and (hasCorpsUnlock or hasArmyUnlock or pCulture:HasCivic(IG.civicIdx['CIVIC_MERCANTILISM'] or -1)))
+CIVAI_IG_CITY_PROD_CACHE=CIVAI_IG_CITY_PROD_CACHE or {}
+if CIVAI_IG_CITY_PROD_CACHE._gid~=gidKey or CIVAI_IG_CITY_PROD_CACHE._turn~=curTurn then
+  CIVAI_IG_CITY_PROD_CACHE={_gid=gidKey,_turn=curTurn}
+end
+local cityProdCache=CIVAI_IG_CITY_PROD_CACHE
+local adjYields=IG.adjYields
+local pTurnActive=p:IsTurnActive()
 for _,c in p:GetCities():Members()do
   local item={id=c:GetID(),production_options=arr()}
   item.defense=districtDefense(cityCenterDistrict(c))
@@ -617,14 +735,22 @@ for _,c in p:GetCities():Members()do
     out.trade_routes[#out.trade_routes+1]={unit_id=route.TraderUnitID,origin_city=c:GetID(),
       destination_owner=route.DestinationCityPlayer,destination_city=route.DestinationCityID}
   end
-  local adjYields={{'YIELD_FOOD','F'},{'YIELD_PRODUCTION','P'},{'YIELD_GOLD','G'},{'YIELD_SCIENCE','SCI'},{'YIELD_CULTURE','CUL'},{'YIELD_FAITH','FAI'}}
-  for _,ay in ipairs(adjYields) do local yr=GameInfo.Yields[ay[1]]; ay[3]=yr and yr.Index or nil end
-  for _,category in ipairs({{table='Units',kind='UNIT',field='UnitType',param='PARAM_UNIT_TYPE'},{table='Buildings',kind='BUILDING',field='BuildingType',param='PARAM_BUILDING_TYPE'},{table='Districts',kind='DISTRICT',field='DistrictType',param='PARAM_DISTRICT_TYPE'},{table='Projects',kind='PROJECT',field='ProjectType',param='PARAM_PROJECT_TYPE'}})do
-    for row in GameInfo[category.table]()do
+  local ownedPlotsN=0
+  pcall(function() local pp=Map.GetCityPlots():GetPurchasedPlots(c); if type(pp)=='table' then ownedPlotsN=#pp end end)
+  local distN=0
+  pcall(function() for _ in c:GetDistricts():Members() do distN=distN+1 end end)
+  local curPItem=(hasQueue and #rows>0) and tostring(rows[1].item or '') or ''
+  local cpSig=pid..':'..c:GetID()..':'..(pTurnActive and '1' or '0')..':'..curPItem..':'..(hasQueue and #rows or 0)..':'..c:GetPopulation()..':'..ownedPlotsN..':'..distN
+  local cachedProd=cityProdCache[cpSig]
+  if cachedProd and snapMode=='fast_wave' and hasQueue and #rows>0 then
+    item.production_options=cachedProd
+  else
+  for _,category in ipairs(eligProdCats)do
+    for _,row in ipairs(category.rows)do
       if queue:CanProduce(row.Hash,true)then
         local params={};params[CityOperationTypes[category.param]]=row.Hash
         local ok,can=pcall(CityManager.CanStartOperation,c,CityOperationTypes.BUILD,params,true)
-        local entry={item=row[category.field],item_type=category.kind,cost=row.Cost,legal_without_coordinates=ok and can==true}
+        local entry={item=row.Item,item_type=category.kind,cost=row.Cost,legal_without_coordinates=ok and can==true}
         if type(row.Maintenance)=='number' and row.Maintenance>0 then entry.maintenance=row.Maintenance end
         if category.kind=='UNIT' then
           if type(row.Combat)=='number' and row.Combat>0 then entry.combat=row.Combat end
@@ -632,7 +758,7 @@ for _,c in p:GetCities():Members()do
           if type(row.BaseMoves)=='number' and row.BaseMoves>0 then entry.moves=row.BaseMoves end
         elseif category.kind=='BUILDING' and row.IsWonder then
           entry.is_wonder=true
-          if row.Description then entry.desc=L(row.Description) end
+          if row.Desc then entry.desc=row.Desc end
         end
         local okTrn,trn=pcall(queue.GetTurnsLeft,queue,row.Hash)
         if okTrn and type(trn)=='number' and trn>=0 then entry.turns=trn end
@@ -643,7 +769,7 @@ for _,c in p:GetCities():Members()do
         end
         if category.kind=='DISTRICT' or (category.kind=='BUILDING' and row.IsWonder) then
           entry.placement_required=not queue:HasBeenPlaced(row.Hash)
-          if entry.placement_required and p:IsTurnActive() then
+          if entry.placement_required and pTurnActive then
             local success,results=pcall(CityManager.GetOperationTargets,c,CityOperationTypes.BUILD,params)
             if success and type(results)=='table' then
               entry.placement_targets=arr()
@@ -659,10 +785,8 @@ for _,c in p:GetCities():Members()do
                     if category.kind=='DISTRICT' and plot.GetAdjacencyYield then
                       local adj={}
                       for _,ay in ipairs(adjYields) do
-                        if ay[3]~=nil then
-                          local okA,av=pcall(plot.GetAdjacencyYield,plot,pid,c:GetID(),row.Index,ay[3])
-                          if okA and type(av)=='number' and av~=0 then adj[ay[2]]=av end
-                        end
+                        local okA,av=pcall(plot.GetAdjacencyYield,plot,pid,c:GetID(),row.Index,ay[3])
+                        if okA and type(av)=='number' and av~=0 then adj[ay[2]]=av end
                       end
                       if next(adj)~=nil then tgt.adj=adj end
                     end
@@ -675,12 +799,12 @@ for _,c in p:GetCities():Members()do
             end
           end
         end
-        if hasQueue and #rows<MAX_QUEUE_ITEMS and not entry.placement_required and p:IsTurnActive() then
+        if hasQueue and #rows<MAX_QUEUE_ITEMS and not entry.placement_required and pTurnActive then
           params[CityOperationTypes.PARAM_INSERT_MODE]=CityOperationTypes.VALUE_APPEND
           local okAp,canAp=pcall(CityManager.CanStartOperation,c,CityOperationTypes.BUILD,params,true)
           entry.can_append=okAp and canAp==true
         end
-        if category.kind=='UNIT' and p:IsTurnActive() and type(MilitaryFormationTypes)=='table' and CityOperationTypes.MILITARY_FORMATION_TYPE~=nil then
+        if category.kind=='UNIT' and pTurnActive and checkFormations then
           local forms=arr()
           for _,fname in ipairs({'CORPS_MILITARY_FORMATION','ARMY_MILITARY_FORMATION'}) do
             local fval=MilitaryFormationTypes[fname]
@@ -696,6 +820,8 @@ for _,c in p:GetCities():Members()do
       end
     end
   end
+  cityProdCache[cpSig]=item.production_options
+  end
   out.cities[#out.cities+1]=item
 end
 if out.perf.clock then
@@ -706,4 +832,4 @@ else
 end
 print('CIVAI_JSON|'..CivAIEncode(out))
 out=nil
-if collectgarbage then collectgarbage('collect') end
+if collectgarbage then collectgarbage('step',200) end

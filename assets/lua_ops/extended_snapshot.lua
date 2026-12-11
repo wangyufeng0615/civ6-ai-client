@@ -1,9 +1,54 @@
 -- Additional normal player decisions, literal game facts only. Read-only.
 local pid=CIVAI_PLAYER
+local snapMode=CIVAI_SNAP_MODE or 'full_w1'
 local p=assert(Players[pid])
 local arr=CivAIArray
 local function L(s) return type(s)=='string' and s~='' and Locale.Lookup(s) or '' end
 local out={politics={slots=arr(),policies=arr(),governments=arr()},cities=arr(),units=arr(),city_commands=arr(),city_command_parameters=arr(),warnings=arr()}
+local gidKey=tostring(Game:GetProperty('CIVAI_TEST_ID') or '')..':'..tostring(GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED') or '')
+local EC=CIVAI_EXT_STATIC_CACHE
+if not EC or not EC.v1 then
+  EC={v1=true,techIdx={},civicIdx={},yieldIdx={},cityCmds=arr(),cityCmdParams=arr(),allBld={},buyUnits={},buyBlds={},buyDists={},promos={},adjYields={}}
+  for r in GameInfo.Technologies() do EC.techIdx[r.TechnologyType]=r.Index end
+  for r in GameInfo.Civics() do EC.civicIdx[r.CivicType]=r.Index end
+  for y in GameInfo.Yields() do EC.yieldIdx[y.YieldType]=y.Index end
+  for _,ay in ipairs({{'YIELD_FOOD','F'},{'YIELD_PRODUCTION','P'},{'YIELD_GOLD','G'},{'YIELD_SCIENCE','SCI'},{'YIELD_CULTURE','CUL'},{'YIELD_FAITH','FAI'}}) do
+    if EC.yieldIdx[ay[1]]~=nil then EC.adjYields[#EC.adjYields+1]={ay[2],EC.yieldIdx[ay[1]]} end
+  end
+  for key,value in pairs(CityCommandTypes) do
+    if type(value)=='number' then
+      if key:find('PARAM_')==1 then EC.cityCmdParams[#EC.cityCmdParams+1]=key
+      elseif key:find('VALUE_')~=1 then EC.cityCmds[#EC.cityCmds+1]={type=key,hash=value} end
+    end
+  end
+  for row in GameInfo.Buildings() do
+    EC.allBld[#EC.allBld+1]={Index=row.Index,BuildingType=row.BuildingType}
+    -- GameCore CityCommand::PURCHASE dereferences pBuilding->PrereqDistrict without a null check
+    -- (+0x71c4bc reading 0x14); World Wonders (IsWonder=1, PrereqDistrict=NULL) and InternalOnly
+    -- buildings crash the game engine if purchased. Official ProductionPanel.lua never probes them.
+    local skip_row=false
+    if row.IsWonder or row.InternalOnly or not row.PrereqDistrict then skip_row=true end
+    if not skip_row then
+      EC.buyBlds[#EC.buyBlds+1]={Hash=row.Hash,Index=row.Index,Item=row.BuildingType,PrereqTechIdx=row.PrereqTech and EC.techIdx[row.PrereqTech] or nil,PrereqCivicIdx=row.PrereqCivic and EC.civicIdx[row.PrereqCivic] or nil}
+    end
+  end
+  for row in GameInfo.Units() do
+    local skip_row=false
+    if not row.CanTrain and not row.MustPurchase and not row.PurchaseYield then skip_row=true end
+    if not skip_row then
+      EC.buyUnits[#EC.buyUnits+1]={Hash=row.Hash,Index=row.Index,Item=row.UnitType,PrereqTechIdx=row.PrereqTech and EC.techIdx[row.PrereqTech] or nil,PrereqCivicIdx=row.PrereqCivic and EC.civicIdx[row.PrereqCivic] or nil}
+    end
+  end
+  for row in GameInfo.Districts() do
+    if not row.InternalOnly then
+      EC.buyDists[#EC.buyDists+1]={Hash=row.Hash,Index=row.Index,Item=row.DistrictType,PrereqTechIdx=row.PrereqTech and EC.techIdx[row.PrereqTech] or nil,PrereqCivicIdx=row.PrereqCivic and EC.civicIdx[row.PrereqCivic] or nil}
+    end
+  end
+  for row in GameInfo.UnitPromotions() do
+    EC.promos[#EC.promos+1]={Index=row.Index,Type=row.UnitPromotionType}
+  end
+  CIVAI_EXT_STATIC_CACHE=EC
+end
 local function read(name,fn)
  local ok,result=pcall(fn)
  if ok then return result end
@@ -46,15 +91,50 @@ for slot=0,culture:GetNumPolicySlots()-1 do
  end
  out.politics.slots[#out.politics.slots+1]=item
 end
-for key,value in pairs(CityCommandTypes) do
- if type(value)=='number' then
-  if key:find('PARAM_')==1 then out.city_command_parameters[#out.city_command_parameters+1]=key
-  elseif key:find('VALUE_')~=1 then out.city_commands[#out.city_commands+1]={type=key,hash=value} end
- end
+out.city_command_parameters=EC.cityCmdParams
+out.city_commands=EC.cityCmds
+local pTechs=p:GetTechs()
+local hasT,hasC={},{}
+local function eHasTech(idx) local v=hasT[idx]; if v==nil then v=pTechs:HasTech(idx); hasT[idx]=v end; return v end
+local function eHasCivic(idx) local v=hasC[idx]; if v==nil then v=culture:HasCivic(idx); hasC[idx]=v end; return v end
+local goldBal=read('ext.gold',function()return p:GetTreasury():GetGoldBalance()end) or 0
+local faithBal=read('ext.faith',function()return p:GetReligion():GetFaithBalance()end) or 0
+local checkYields={}
+if goldBal>=40 then checkYields[#checkYields+1]={'YIELD_GOLD',EC.yieldIdx['YIELD_GOLD']} end
+if faithBal>=40 then checkYields[#checkYields+1]={'YIELD_FAITH',EC.yieldIdx['YIELD_FAITH']} end
+local eligBuyUnits,eligBuyBlds,eligBuyDists={},{},{}
+if #checkYields>0 then
+  for _,r in ipairs(EC.buyUnits) do if ((not r.PrereqTechIdx) or eHasTech(r.PrereqTechIdx)) and ((not r.PrereqCivicIdx) or eHasCivic(r.PrereqCivicIdx)) then eligBuyUnits[#eligBuyUnits+1]=r end end
+  for _,r in ipairs(EC.buyBlds) do if ((not r.PrereqTechIdx) or eHasTech(r.PrereqTechIdx)) and ((not r.PrereqCivicIdx) or eHasCivic(r.PrereqCivicIdx)) then eligBuyBlds[#eligBuyBlds+1]=r end end
+  for _,r in ipairs(EC.buyDists) do if ((not r.PrereqTechIdx) or eHasTech(r.PrereqTechIdx)) and ((not r.PrereqCivicIdx) or eHasCivic(r.PrereqCivicIdx)) then eligBuyDists[#eligBuyDists+1]=r end end
 end
+local checkBuyForms=(type(MilitaryFormationTypes)=='table') and (
+  (EC.civicIdx['CIVIC_NATIONALISM']~=nil and eHasCivic(EC.civicIdx['CIVIC_NATIONALISM']))
+  or (EC.civicIdx['CIVIC_MOBILIZATION']~=nil and eHasCivic(EC.civicIdx['CIVIC_MOBILIZATION']))
+  or (EC.civicIdx['CIVIC_MERCENARIES']~=nil and eHasCivic(EC.civicIdx['CIVIC_MERCENARIES']))
+  or (EC.civicIdx['CIVIC_MERCANTILISM']~=nil and eHasCivic(EC.civicIdx['CIVIC_MERCANTILISM']))
+)
+local distBuyCities={}
+if #checkYields>0 and p:IsTurnActive() then
+  pcall(function()
+    local govs=p:GetGovernors()
+    if govs then
+      for _,gType in ipairs({'GOVERNOR_THE_MERCHANT','GOVERNOR_THE_CARDINAL'}) do
+        local gRow=GameInfo.Governors and GameInfo.Governors[gType]
+        local gov=gRow and govs:GetGovernor(gRow.Hash) or nil
+        if gov then
+          local ac=gov:GetAssignedCity()
+          if ac and ac:GetOwner()==pid then distBuyCities[ac:GetID()]=true end
+        end
+      end
+    end
+  end)
+end
+local pTurnAct=p:IsTurnActive()
 for _,c in p:GetCities():Members() do
  local item={id=c:GetID(),yield_preferences=arr(),plots=arr(),purchases=arr(),buildings=arr()}
- for row in GameInfo.Buildings() do if c:GetBuildings():HasBuilding(row.Index) then item.buildings[#item.buildings+1]=row.BuildingType end end
+ local cBlds=c:GetBuildings()
+ for _,row in ipairs(EC.allBld) do if cBlds:HasBuilding(row.Index) then item.buildings[#item.buildings+1]=row.BuildingType end end
  local citizens=c:GetCitizens()
  for yield in GameInfo.Yields() do
   item.yield_preferences[#item.yield_preferences+1]={type=yield.YieldType,favored=citizens:IsFavoredYield(yield.Index),disfavored=citizens:IsDisfavoredYield(yield.Index)}
@@ -69,40 +149,33 @@ for _,c in p:GetCities():Members() do
       district=district and district.DistrictType or false,wonder=wonder and wonder.BuildingType or false}
   end
  end
- for _,category in ipairs({{table='Units',field='UnitType',param='PARAM_UNIT_TYPE',kind='UNIT'},{table='Buildings',field='BuildingType',param='PARAM_BUILDING_TYPE',kind='BUILDING'}}) do
-  for row in GameInfo[category.table]() do
-   local skip_row=false
-   if category.kind=='BUILDING' then
-    -- GameCore CityCommand::PURCHASE dereferences pBuilding->PrereqDistrict without a null check
-    -- (+0x71c4bc reading 0x14); World Wonders (IsWonder=1, PrereqDistrict=NULL) and InternalOnly
-    -- buildings crash the game engine if purchased. Official ProductionPanel.lua never probes them.
-    if row.IsWonder or row.InternalOnly or not row.PrereqDistrict then skip_row=true end
-   elseif category.kind=='UNIT' then
-    if not row.CanTrain and not row.MustPurchase and not row.PurchaseYield then skip_row=true end
-   end
-   if not skip_row then
-    for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
-     local currency=GameInfo.Yields[yield].Index
-     local params={};params[CityCommandTypes[category.param]]=row.Hash;params[CityCommandTypes.PARAM_YIELD_TYPE]=currency
+ if #checkYields>0 then
+  local cGold=c:GetGold()
+  for _,cat in ipairs({{rows=eligBuyUnits,param='PARAM_UNIT_TYPE',kind='UNIT'},{rows=eligBuyBlds,param='PARAM_BUILDING_TYPE',kind='BUILDING'}}) do
+   local pKey=CityCommandTypes[cat.param]
+   for _,row in ipairs(cat.rows) do
+    for _,yp in ipairs(checkYields) do
+     local yield,currency=yp[1],yp[2]
+     local params={[pKey]=row.Hash,[CityCommandTypes.PARAM_YIELD_TYPE]=currency}
      local ok,can=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
      if ok and can then
       local cost=read('purchase.cost',function()
-       if category.kind=='UNIT' then
-        return c:GetGold():GetPurchaseCost(currency,row.Hash,MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
+       if cat.kind=='UNIT' then
+        return cGold:GetPurchaseCost(currency,row.Hash,MilitaryFormationTypes.STANDARD_MILITARY_FORMATION)
        end
-       return c:GetGold():GetPurchaseCost(currency,row.Hash)
+       return cGold:GetPurchaseCost(currency,row.Hash)
       end)
-      item.purchases[#item.purchases+1]={item_type=category.kind,item=row[category.field],yield_type=yield,cost=cost}
-     end
-     if category.kind=='UNIT' and type(MilitaryFormationTypes)=='table' then
-      for _,fname in ipairs({'CORPS_MILITARY_FORMATION','ARMY_MILITARY_FORMATION'}) do
-       local fval=MilitaryFormationTypes[fname]
-       if fval~=nil then
-        local fp={};fp[CityCommandTypes.PARAM_UNIT_TYPE]=row.Hash;fp[CityCommandTypes.PARAM_YIELD_TYPE]=currency;fp[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]=fval
-        local okF,canF=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,fp,true)
-        if okF and canF then
-         local cost=read('purchase.formation_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash,fval)end)
-         item.purchases[#item.purchases+1]={item_type='UNIT',item=row.UnitType,yield_type=yield,cost=cost,formation=fname}
+      item.purchases[#item.purchases+1]={item_type=cat.kind,item=row.Item,yield_type=yield,cost=cost}
+      if cat.kind=='UNIT' and checkBuyForms then
+       for _,fname in ipairs({'CORPS_MILITARY_FORMATION','ARMY_MILITARY_FORMATION'}) do
+        local fval=MilitaryFormationTypes[fname]
+        if fval~=nil then
+         local fp={[CityCommandTypes.PARAM_UNIT_TYPE]=row.Hash,[CityCommandTypes.PARAM_YIELD_TYPE]=currency,[CityCommandTypes.PARAM_MILITARY_FORMATION_TYPE]=fval}
+         local okF,canF=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,fp,true)
+         if okF and canF then
+          local fcost=read('purchase.formation_cost',function()return cGold:GetPurchaseCost(currency,row.Hash,fval)end)
+          item.purchases[#item.purchases+1]={item_type='UNIT',item=row.Item,yield_type=yield,cost=fcost,formation=fname}
+         end
         end
        end
       end
@@ -111,12 +184,12 @@ for _,c in p:GetCities():Members() do
    end
   end
  end
- -- District purchases with gold or faith (e.g. Reyna/Moksha governor promotions; ProductionPanel.lua).
- if p:IsTurnActive() then
-  for row in GameInfo.Districts() do
-   if not row.InternalOnly then
-    for _,yield in ipairs({'YIELD_GOLD','YIELD_FAITH'}) do
-    local currency=GameInfo.Yields[yield].Index
+ -- District purchases with gold or faith (only probe in cities with Reyna/Moksha assigned; ProductionPanel.lua).
+ if pTurnAct and #checkYields>0 and distBuyCities[c:GetID()] then
+  local cGold=c:GetGold()
+  for _,row in ipairs(eligBuyDists) do
+   for _,yp in ipairs(checkYields) do
+    local yield,currency=yp[1],yp[2]
     local params={[CityCommandTypes.PARAM_DISTRICT_TYPE]=row.Hash,[CityCommandTypes.PARAM_YIELD_TYPE]=currency}
     local okD,canD=pcall(CityManager.CanStartCommand,c,CityCommandTypes.PURCHASE,params,true)
     if okD and canD then
@@ -132,12 +205,9 @@ for _,c in p:GetCities():Members() do
          local site={x=pl:GetX(),y=pl:GetY()}
          if pl.GetAdjacencyYield then
           local adj={}
-          for _,ay in ipairs({{'YIELD_FOOD','F'},{'YIELD_PRODUCTION','P'},{'YIELD_GOLD','G'},{'YIELD_SCIENCE','SCI'},{'YIELD_CULTURE','CUL'},{'YIELD_FAITH','FAI'}}) do
-           local yr=GameInfo.Yields[ay[1]]
-           if yr then
-            local okA,av=pcall(pl.GetAdjacencyYield,pl,pid,c:GetID(),row.Index,yr.Index)
-            if okA and type(av)=='number' and av~=0 then adj[ay[2]]=av end
-           end
+          for _,ay in ipairs(EC.adjYields) do
+           local okA,av=pcall(pl.GetAdjacencyYield,pl,pid,c:GetID(),row.Index,ay[2])
+           if okA and type(av)=='number' and av~=0 then adj[ay[1]]=av end
           end
           if next(adj)~=nil then site.adj=adj end
          end
@@ -146,10 +216,9 @@ for _,c in p:GetCities():Members() do
        end
       end
      end
-      if #sites>0 then
-       local cost=read('purchase.district_cost',function()return c:GetGold():GetPurchaseCost(currency,row.Hash)end)
-       item.purchases[#item.purchases+1]={item_type='DISTRICT',item=row.DistrictType,yield_type=yield,cost=cost,placement_targets=sites}
-      end
+     if #sites>0 then
+      local cost=read('purchase.district_cost',function()return cGold:GetPurchaseCost(currency,row.Hash)end)
+      item.purchases[#item.purchases+1]={item_type='DISTRICT',item=row.Item,yield_type=yield,cost=cost,placement_targets=sites}
      end
     end
    end
@@ -246,14 +315,30 @@ read('visible_city_religions',function()
   end
  end
 end)
+CIVAI_EXT_PROMO_CACHE=CIVAI_EXT_PROMO_CACHE or {}
+if CIVAI_EXT_PROMO_CACHE._gid~=gidKey then CIVAI_EXT_PROMO_CACHE={_gid=gidKey} end
+local pPromoCache=CIVAI_EXT_PROMO_CACHE
 for _,u in p:GetUnits():Members() do
  if not u:IsDelayedDeath() and not u:IsDead() then
   local exp=u:GetExperience()
-  local item={id=u:GetID(),name=u:GetName(),experience=exp:GetExperiencePoints(),promotions=arr(),promotion_options=arr()}
-  for row in GameInfo.UnitPromotions() do
-   if exp:HasPromotion(row.Index) then item.promotions[#item.promotions+1]=row.UnitPromotionType end
+  local uid=u:GetID()
+  local xpPts=exp:GetExperiencePoints()
+  local xpNext=exp.GetExperienceForNextLevel and exp:GetExperienceForNextLevel() or 0
+  local pk=pid..':'..uid
+  local pKey=tostring(xpPts)..':'..tostring(xpNext)
+  local item={id=uid,name=u:GetName(),experience=xpPts,promotions=arr(),promotion_options=arr()}
+  local cPro=pPromoCache[pk]
+  if cPro and cPro.k==pKey then
+   item.promotions=cPro.list
+  else
+   local plist=arr()
+   for _,row in ipairs(EC.promos) do
+    if exp:HasPromotion(row.Index) then plist[#plist+1]=row.Type end
+   end
+   pPromoCache[pk]={k=pKey,list=plist}
+   item.promotions=plist
   end
-  if p:IsTurnActive() then
+  if pTurnAct then
    local ok,can,res=pcall(UnitManager.CanStartCommand,u,UnitCommandTypes.PROMOTE,false,true)
    if ok and can and res and res[UnitCommandResults.PROMOTIONS] then
     for _,ePromo in ipairs(res[UnitCommandResults.PROMOTIONS]) do

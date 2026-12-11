@@ -1,5 +1,8 @@
 -- Observations and interface discovery only; no recommendations or scores.
 local pid = CIVAI_PLAYER
+local snapMode = CIVAI_SNAP_MODE or 'full_w1'
+local deltaBaseSeq = tonumber(CIVAI_DELTA_BASE_SEQ) or 0
+local includeCoreRes = (CIVAI_INCLUDE_CORE_RES == true)
 local p = assert(Players[pid], "Target player missing")
 assert(not p:IsHuman(), "Refusing to target a human civilization")
 assert(not GameConfiguration.IsAnyMultiplayer(), "Single-player prototype only")
@@ -35,13 +38,15 @@ local culture=p:GetCulture()
 local mil=p:GetAi_Military()
 local diplo=p:GetDiplomacy()
 local aiDiplo=p:GetAi_Diplomacy()
+local gidVal=Game:GetProperty('CIVAI_TEST_ID')
+local gidKey=tostring(gidVal or '')..':'..tostring(GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED') or '')
 local out={
   schema_version=1, player_id=pid, human_player_id=Game.GetLocalPlayer(),
   turn=Game.GetCurrentGameTurn(),
   religion={inquisition_launched=read('religion.inquisition_launched',function()
     return p:GetReligion():HasLaunchedInquisition()
   end)},
-  game_seed=GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED'), game_id=Game:GetProperty('CIVAI_TEST_ID'),
+  game_seed=GameConfiguration.GetValue('GAME_SYNC_RANDOM_SEED'), game_id=gidVal,
   game_speed=read('game_speed',function() local gs=GameConfiguration.GetGameSpeedType(); local r=gs and GameInfo.GameSpeeds[gs]; return r and r.GameSpeedType end),
   speed_cost_multiplier=read('speed_cost_multiplier',function() local gs=GameConfiguration.GetGameSpeedType(); local r=gs and GameInfo.GameSpeeds[gs]; return r and r.CostMultiplier end),
   enabled_game_modes=read('enabled_game_modes',function()
@@ -75,18 +80,35 @@ local out={
 }
 -- Cache static GameInfo lookup tables once per GameCore Lua VM to avoid ~15,000 SQLite lookups per snapshot.
 local GI=CIVAI_SNAP_GI_CACHE
-if not GI or not GI.wondersReady then
-  GI={terrains={},features={},resources={},improvements={},districts={},districtBase={},wonders={},units={},continents={},techIdx={},civicIdx={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true,continentsReady=true,wondersReady=true}
+if not GI or not GI.resRowsReady then
+  GI={terrains={},features={},resources={},resRows={},improvements={},districts={},districtBase={},wonders={},units={},unitRows={},unitOpByHash={},continents={},techIdx={},civicIdx={},techList={},civicList={},builderImps={},techBoosts={},civicBoosts={},techBoostPct={},civicBoostPct={},techLeads={},civicLeads={},techUnlocks={},civicPrereqs={},boostsReady=true,unlocksReady=true,continentsReady=true,wondersReady=true,resRowsReady=true}
   for r in GameInfo.Terrains() do GI.terrains[r.Index]=r.TerrainType end
   for r in GameInfo.Features() do GI.features[r.Index]=r.FeatureType end
   pcall(function() for r in GameInfo.Continents() do GI.continents[r.Index]=r.ContinentType end end)
-  for r in GameInfo.Technologies() do GI.techIdx[r.TechnologyType]=r.Index end
-  for r in GameInfo.Civics() do GI.civicIdx[r.CivicType]=r.Index end
-  for r in GameInfo.Resources() do GI.resources[r.Index]={type=r.ResourceType,techIdx=r.PrereqTech and GI.techIdx[r.PrereqTech] or nil} end
+  for r in GameInfo.Technologies() do
+    GI.techIdx[r.TechnologyType]=r.Index
+    GI.techList[#GI.techList+1]={Index=r.Index,TechnologyType=r.TechnologyType}
+  end
+  for r in GameInfo.Civics() do
+    GI.civicIdx[r.CivicType]=r.Index
+    GI.civicList[#GI.civicList+1]={Index=r.Index,CivicType=r.CivicType}
+  end
+  for r in GameInfo.Resources() do
+    local pti=r.PrereqTech and GI.techIdx[r.PrereqTech] or nil
+    GI.resources[r.Index]={type=r.ResourceType,techIdx=pti}
+    if r.ResourceClassType~='RESOURCECLASS_ARTIFACT' then
+      local cons=GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[r.ResourceType] or nil
+      GI.resRows[#GI.resRows+1]={type=r.ResourceType,index=r.Index,hash=r.Hash,name=r.Name,class=r.ResourceClassType,accumulates=not not(cons and cons.Accumulate),techIdx=pti}
+    end
+  end
   for r in GameInfo.Improvements() do GI.improvements[r.Index]=r.ImprovementType end
   for r in GameInfo.Districts() do GI.districts[r.Index]=r.DistrictType end
   for r in GameInfo.DistrictReplaces() do GI.districtBase[r.CivUniqueDistrictType]=r.ReplacesDistrictType end
-  for r in GameInfo.Units() do GI.units[r.Index]=r.UnitType end
+  for r in GameInfo.Units() do
+    GI.units[r.Index]=r.UnitType
+    GI.unitRows[r.Index]={UnitType=r.UnitType,TrackReligion=r.TrackReligion,FoundCity=r.FoundCity}
+  end
+  for op in GameInfo.UnitOperations() do GI.unitOpByHash[op.Hash]=op.OperationType end
   for u in GameInfo.Units() do
     if u.PrereqTech then local t=GI.techUnlocks[u.PrereqTech]; if not t then t={}; GI.techUnlocks[u.PrereqTech]=t end; t[#t+1]=u.UnitType end
   end
@@ -135,8 +157,20 @@ if not GI or not GI.wondersReady then
 end
 local treeShuffled=GameConfiguration.GetValue('GAMEMODE_TREE_RANDOMIZER')
 treeShuffled=(treeShuffled==1 or treeShuffled==true)
-for r in GameInfo.Technologies()do
-  if techs:HasTech(r.Index) then out.completed_techs[#out.completed_techs+1]=r.TechnologyType
+local hasTechCache={}
+local function hasTech(idx)
+  local v=hasTechCache[idx]
+  if v==nil then v=techs:HasTech(idx); hasTechCache[idx]=v end
+  return v
+end
+local hasCivicCache={}
+local function hasCivic(idx)
+  local v=hasCivicCache[idx]
+  if v==nil then v=culture:HasCivic(idx); hasCivicCache[idx]=v end
+  return v
+end
+for _,r in ipairs(GI.techList)do
+  if hasTech(r.Index) then out.completed_techs[#out.completed_techs+1]=r.TechnologyType
   elseif techs:CanResearch(r.Index) then
     local unlocks=arr()
     if GI.techUnlocks[r.TechnologyType] then
@@ -153,15 +187,15 @@ for r in GameInfo.Technologies()do
     out.research_options[#out.research_options+1]=item
   end
 end
-for r in GameInfo.Civics()do
-  if culture:HasCivic(r.Index)then out.completed_civics[#out.completed_civics+1]=r.CivicType
+for _,r in ipairs(GI.civicList)do
+  if hasCivic(r.Index)then out.completed_civics[#out.completed_civics+1]=r.CivicType
   else
     -- In Tech & Civic Shuffle mode, static CivicPrereqs do not match the randomized tree;
     -- emit all uncompleted civics here so InGame CanProgress() filters exact legal options.
     local legal=true
     if not treeShuffled and GI.civicPrereqs[r.CivicType] then
       for _,preIdx in ipairs(GI.civicPrereqs[r.CivicType]) do
-        if not culture:HasCivic(preIdx) then legal=false; break end
+        if not hasCivic(preIdx) then legal=false; break end
       end
     end
     if legal then
@@ -178,10 +212,15 @@ for r in GameInfo.Civics()do
   end
 end
 local capByOwner={}
+local totalCitiesAll=0
 for id,other in pairs(Players) do
   if other and other:IsAlive() then
-    local cap=read('cap',function()return other:GetCities():GetCapitalCity()end)
-    if cap then capByOwner[id]=cap:GetID() end
+    local citiesM=other:GetCities()
+    if citiesM then
+      local cap=read('cap',function()return citiesM:GetCapitalCity()end)
+      if cap then capByOwner[id]=cap:GetID() end
+      totalCitiesAll=totalCitiesAll+(citiesM.GetCount and citiesM:GetCount() or 0)
+    end
   end
 end
 for _,c in p:GetCities():Members()do
@@ -191,24 +230,29 @@ for _,c in p:GetCities():Members()do
     food=read('city.food',function()return c:GetYield(YieldTypes.FOOD)end),
     production_yield=read('city.production_yield',function()return c:GetYield(YieldTypes.PRODUCTION)end)}
 end
+local hasBuilder=false
+local founders={}
 for _,u in p:GetUnits():Members()do
-  local row=GameInfo.Units[u:GetType()]
+  local row=GI.unitRows[u:GetType()] or GameInfo.Units[u:GetType()]
   if u:IsDelayedDeath() or u:IsDead() then
     out.retired_units[#out.retired_units+1]={id=u:GetID(),type=row.UnitType,delayed_death=u:IsDelayedDeath(),dead=u:IsDead()}
   else
+  local bc=read('unit.charges',function()return u:GetBuildCharges()end)
+  if type(bc)=='number' and bc>0 then hasBuilder=true end
+  if row and row.FoundCity then founders[u:GetID()]=true end
+  local hasPend=read('unit.has_pending',function()return u:HasPendingOperations()end)==true
+  local pendOp=hasPend and read('unit.pending',function()return u:GetOperationType()end) or nil
   local uItem={id=u:GetID(),type=row.UnitType,x=u:GetX(),y=u:GetY(),damage=u:GetDamage(),moves=u:GetMovesRemaining(),
     range=read('unit.range',function()return u:GetRange()end),
     attacks_remaining=read('unit.attacks_remaining',function()return u:GetAttacksRemaining()end),
-    build_charges=read('unit.charges',function()return u:GetBuildCharges()end),
+    build_charges=bc,
     xp=read('unit.xp',function()local e=u:GetExperience();return e and e:GetExperiencePoints() or nil end),
     xp_next=read('unit.xp_next',function()local e=u:GetExperience();return e and e:GetExperienceForNextLevel() or nil end),
-    pending_operation=read('unit.pending',function()return u:HasPendingOperations() and u:GetOperationType() or nil end),
-    pending_operation_type=read('unit.pending_type',function()
-      if u:HasPendingOperations() then for op in GameInfo.UnitOperations() do if op.Hash==u:GetOperationType() then return op.OperationType end end end
-    end),
-    pending_target=read('unit.pending_target',function()
-      if u:HasPendingOperations() then local x,y=u:GetOperationParameter(UnitOperationTypes.PARAM_TARGET_LOCATION);if x and y then return {x=x,y=y} end end
-    end)}
+    pending_operation=pendOp,
+    pending_operation_type=pendOp and GI.unitOpByHash[pendOp] or nil,
+    pending_target=hasPend and read('unit.pending_target',function()
+      local x,y=u:GetOperationParameter(UnitOperationTypes.PARAM_TARGET_LOCATION);if x and y then return {x=x,y=y} end
+    end) or nil}
   if row.TrackReligion then
     local uRel=read('unit.religion_obj',function()return u:GetReligion()end)
     if uRel then
@@ -221,20 +265,18 @@ for _,u in p:GetUnits():Members()do
   end
 end
 local visibility=PlayersVisibility[pid]
-local hasTechCache={}
-local function hasTech(idx)
-  local v=hasTechCache[idx]
-  if v==nil then v=techs:HasTech(idx); hasTechCache[idx]=v end
-  return v
-end
 local allowedBuilderImps={}
-for _,bi in ipairs(GI.builderImps) do
-  local okT=(not bi.techIdx) or hasTech(bi.techIdx)
-  local okC=(not bi.civicIdx) or culture:HasCivic(bi.civicIdx)
-  if okT and okC then allowedBuilderImps[#allowedBuilderImps+1]=bi end
+if hasBuilder then
+  for _,bi in ipairs(GI.builderImps) do
+    local okT=(not bi.techIdx) or hasTech(bi.techIdx)
+    local okC=(not bi.civicIdx) or hasCivic(bi.civicIdx)
+    if okT and okC then allowedBuilderImps[#allowedBuilderImps+1]=bi end
+  end
 end
 local Y_FOOD,Y_PROD,Y_GOLD,Y_SCI,Y_CUL,Y_FAITH=YieldTypes.FOOD,YieldTypes.PRODUCTION,YieldTypes.GOLD,YieldTypes.SCIENCE,YieldTypes.CULTURE,YieldTypes.FAITH
 local hasCoastalFn=TerrainManager and TerrainManager.GetCoastalLowlandType
+local hasFloodFn=TerrainManager and TerrainManager.IsFlooded
+local hasSubmergeFn=TerrainManager and TerrainManager.IsSubmerged
 local defDistByPlot={}
 for oid,other in pairs(Players) do
   if other:IsAlive() and other.GetDistricts then
@@ -261,34 +303,69 @@ for oid,other in pairs(Players) do
     end
   end
 end
-for i=0,Map.GetPlotCount()-1 do
+-- Per-match immutable plot cache + per-(match, player) delta map tracker in GameCore VM.
+CIVAI_PLOT_STATIC=CIVAI_PLOT_STATIC or {}
+if CIVAI_PLOT_STATIC._gid~=gidKey then CIVAI_PLOT_STATIC={_gid=gidKey} end
+local pStatic=CIVAI_PLOT_STATIC
+CIVAI_GC_DELTA=CIVAI_GC_DELTA or {}
+if CIVAI_GC_DELTA._gid~=gidKey then CIVAI_GC_DELTA={_gid=gidKey} end
+local dCache=CIVAI_GC_DELTA[pid]
+local useDelta=(deltaBaseSeq>0 and dCache~=nil and dCache.seq==deltaBaseSeq)
+if not dCache or not useDelta then
+  dCache={seq=0,sigs={},bimp={}}
+  CIVAI_GC_DELTA[pid]=dCache
+end
+local nextSeq=dCache.seq+1
+local dSigs=dCache.sigs
+local bimpCache=dCache.bimp
+local bimpEpoch=tostring(#allowedBuilderImps)..':'..(hasBuilder and '1' or '0')
+local revealedCount=0
+local nPlots=Map.GetPlotCount()
+for i=0,nPlots-1 do
   local plot=Map.GetPlotByIndex(i)
   local x,y=plot:GetX(),plot:GetY()
   if visibility:IsRevealed(x,y)then
+    revealedCount=revealedCount+1
+    local ps=pStatic[i]
+    if not ps then
+      local cont=nil
+      if plot.GetContinentType then
+        local cid=plot:GetContinentType()
+        if type(cid)=='number' and cid>=0 and GI.continents[cid] then cont=GI.continents[cid] end
+      end
+      local clow=nil
+      if hasCoastalFn then
+        local low=hasCoastalFn(plot)
+        if type(low)=='number' and low>=0 then clow=low end
+      end
+      ps={river=plot:IsRiver(),coastal=(plot.IsCoastalLand and plot:IsCoastalLand()) and true or false,continent=cont,coastal_lowland=clow}
+      pStatic[i]=ps
+    end
     local trType=GI.terrains[plot:GetTerrainType()]
     local frType=GI.features[plot:GetFeatureType()]
     local resInfo=GI.resources[plot:GetResourceType()]
     local resourceKnown=resInfo and (not resInfo.techIdx or hasTech(resInfo.techIdx))
-    local tile={index=i,x=x,y=y,terrain=trType,feature=frType,
-      resource=resourceKnown and resInfo.type or nil,owner=plot:GetOwner(),river=plot:IsRiver(),
-      visible=visibility:IsVisible(x,y),units=arr()}
-    if plot.IsFreshWater and plot:IsFreshWater() then tile.fresh_water=true end
-    if plot.IsCoastalLand and plot:IsCoastalLand() then tile.coastal=true end
+    local resStr=resourceKnown and resInfo.type or nil
+    local ownerId=plot:GetOwner()
+    local isVis=visibility:IsVisible(x,y)
+    local isFresh=(plot.IsFreshWater and plot:IsFreshWater()) and true or false
     local yf,yp,yg,ys,yc,yfa=plot:GetYield(Y_FOOD),plot:GetYield(Y_PROD),plot:GetYield(Y_GOLD),plot:GetYield(Y_SCI),plot:GetYield(Y_CUL),plot:GetYield(Y_FAITH)
+    local appeal=plot.GetAppeal and plot:GetAppeal() or 0
+    local fldFlag=(hasFloodFn and hasFloodFn(plot)) and 1 or 0
+    local subFlag=(hasSubmergeFn and hasSubmergeFn(plot)) and 1 or 0
+    local tile={index=i,x=x,y=y,terrain=trType,feature=frType,
+      resource=resStr,owner=ownerId,river=ps.river,
+      visible=isVis,units=arr()}
+    if isFresh then tile.fresh_water=true end
+    if ps.coastal then tile.coastal=true end
     if (yf+yp+yg+ys+yc+yfa)>0 then
       local ysArr=arr();ysArr[1]=yf;ysArr[2]=yp;ysArr[3]=yg;ysArr[4]=ys;ysArr[5]=yc;ysArr[6]=yfa
       tile.yields=ysArr
     end
-    local appeal=plot.GetAppeal and plot:GetAppeal() or 0
     if appeal~=0 then tile.appeal=appeal end
-    if plot.GetContinentType then
-      local cid=plot:GetContinentType()
-      if type(cid)=='number' and cid>=0 and GI.continents[cid] then tile.continent=GI.continents[cid] end
-    end
-    if hasCoastalFn then
-      local low=hasCoastalFn(plot)
-      if type(low)=='number' and low>=0 then tile.coastal_lowland=low end
-    end
+    if ps.continent then tile.continent=ps.continent end
+    if ps.coastal_lowland~=nil then tile.coastal_lowland=ps.coastal_lowland end
+    local obsSig=''
     if tile.visible or tile.owner==pid then
       tile.improvement_observed=true
       local impType=GI.improvements[plot:GetImprovementType()]
@@ -296,10 +373,11 @@ for i=0,Map.GetPlotCount()-1 do
       tile.improvement_pillaged=impType and plot:IsImprovementPillaged() or false
       tile.route=plot:GetRouteType()
       tile.route_pillaged=tile.route>=0 and plot:IsRoutePillaged() or false
-      if plot:GetDistrictType()>=0 then
+      local dTypeIdx=plot:GetDistrictType()
+      if dTypeIdx>=0 then
         -- Base district type (a civilization's unique district counts as the one it replaces).
         -- Emitted for own tiles and currently visible foreign tiles (strictly respecting fog of war).
-        local base=GI.districts[plot:GetDistrictType()]
+        local base=GI.districts[dTypeIdx]
         if base and GI.districtBase[base] then base=GI.districtBase[base] end
         if base then tile.district=base end
       end
@@ -312,60 +390,108 @@ for i=0,Map.GetPlotCount()-1 do
       if plot.IsNationalPark and plot:IsNationalPark() then
         tile.national_park=true
       end
-      if tile.owner==pid and not impType and plot:GetDistrictType()<0 then
-        -- Engine terrain/feature/resource check plus the improvement's own tech/civic prerequisite; no ranking.
-        local list=read('plot.builder_improvements',function()
-          local found=arr()
-          for _,bi in ipairs(allowedBuilderImps) do
-            if ImprovementBuilder.CanHaveImprovement(plot,bi.index,pid) then found[#found+1]=bi.type end
-          end
-          return found
-        end)
-        if list and #list>0 then tile.builder_improvements=list end
+      local bimpSig=''
+      if hasBuilder and tile.owner==pid and not impType and dTypeIdx<0 then
+        local bk=bimpEpoch..'|'..tostring(frType)..'|'..tostring(resStr)..'|'..tostring(trType)..'|'..fldFlag..subFlag
+        local cachedB=bimpCache[i]
+        if cachedB and cachedB.k==bk then
+          if cachedB.list and #cachedB.list>0 then tile.builder_improvements=cachedB.list; bimpSig=cachedB.s end
+        else
+          -- Engine terrain/feature/resource check plus the improvement's own tech/civic prerequisite; no ranking.
+          local list=read('plot.builder_improvements',function()
+            local found=arr()
+            for _,bi in ipairs(allowedBuilderImps) do
+              if ImprovementBuilder.CanHaveImprovement(plot,bi.index,pid) then found[#found+1]=bi.type end
+            end
+            return found
+          end)
+          local bs=list and #list>0 and table.concat(list,',') or ''
+          bimpCache[i]={k=bk,list=list,s=bs}
+          if list and #list>0 then tile.builder_improvements=list; bimpSig=bs end
+        end
       end
+      obsSig=tostring(tile.improvement)..'|'..(tile.improvement_pillaged and '1' or '0')..'|'..tostring(tile.route)..'|'..(tile.route_pillaged and '1' or '0')..'|'..tostring(tile.district)..'|'..tostring(tile.wonder)..'|'..(tile.national_park and '1' or '0')..'|'..bimpSig
     end
+    local unitSig,citySig,ddSig='','',''
     if tile.visible then
       local us=Map.GetUnitsAt(plot)
-      if us then for u in us:Units()do
-        local mu={owner=u:GetOwner(),type=GI.units[u:GetType()],id=u:GetID(),damage=u:GetDamage()}
-        local fm=u.GetMilitaryFormation and u:GetMilitaryFormation() or -1
-        if fm>0 then mu.military_formation=fm end
-        local ft=u.GetFortifyTurns and u:GetFortifyTurns() or 0
-        if ft>0 then mu.fortify_turns=ft end
-        tile.units[#tile.units+1]=mu
-      end end
+      if us then
+        local up={}
+        for u in us:Units()do
+          local uo,ut,uid,ud=u:GetOwner(),GI.units[u:GetType()],u:GetID(),u:GetDamage()
+          local mu={owner=uo,type=ut,id=uid,damage=ud}
+          local fm=u.GetMilitaryFormation and u:GetMilitaryFormation() or -1
+          if fm>0 then mu.military_formation=fm end
+          local ft=u.GetFortifyTurns and u:GetFortifyTurns() or 0
+          if ft>0 then mu.fortify_turns=ft end
+          tile.units[#tile.units+1]=mu
+          up[#up+1]=uo..':'..uid..':'..tostring(ut)..':'..ud..':'..fm..':'..ft
+        end
+        if #up>0 then unitSig=table.concat(up,';') end
+      end
       local c=Cities.GetCityInPlot(x,y)
-      if c then local co=c:GetOwner(); tile.city={owner=co,id=c:GetID(),name=c:GetName(),population=c:GetPopulation(),is_capital=(capByOwner[co]==c:GetID()) or nil} end
+      if c then
+        local co,cid,cn,cp,isc=c:GetOwner(),c:GetID(),c:GetName(),c:GetPopulation(),(capByOwner[c:GetOwner()]==c:GetID()) or nil
+        tile.city={owner=co,id=cid,name=cn,population=cp,is_capital=isc}
+        citySig=co..':'..cid..':'..cp..':'..(isc and '1' or '0')
+      end
       local dd=defDistByPlot[i]
-      if dd then tile.defensible_district=dd end
+      if dd then
+        tile.defensible_district=dd
+        ddSig=dd.owner..':'..dd.id..':'..dd.garrison_damage..':'..dd.outer_damage
+      end
     else
       -- Revealed cities remain visible on the map through fog of war (name, owner, population for loyalty/planning).
       local c=Cities.GetCityInPlot(x,y)
-      if c then local co=c:GetOwner(); tile.city={owner=co,id=c:GetID(),name=c:GetName(),population=c:GetPopulation(),is_capital=(capByOwner[co]==c:GetID()) or nil} end
+      if c then
+        local co,cid,cn,cp,isc=c:GetOwner(),c:GetID(),c:GetName(),c:GetPopulation(),(capByOwner[c:GetOwner()]==c:GetID()) or nil
+        tile.city={owner=co,id=cid,name=cn,population=cp,is_capital=isc}
+        citySig=co..':'..cid..':'..cp..':'..(isc and '1' or '0')
+      end
     end
-    out.map[#out.map+1]=tile
+    local sig=tostring(trType)..'|'..tostring(frType)..'|'..tostring(resStr)..'|'..ownerId..'|'..(isVis and '1' or '0')..'|'..(isFresh and '1' or '0')..'|'..yf..','..yp..','..yg..','..ys..','..yc..','..yfa..'|'..appeal..'|'..fldFlag..subFlag..'|'..obsSig..'|'..unitSig..'|'..citySig..'|'..ddSig
+    if (not useDelta) or dSigs[i]~=sig then
+      dSigs[i]=sig
+      out.map[#out.map+1]=tile
+    end
   end
 end
-local founders={}
-for _,u in p:GetUnits():Members()do
-  local row=GameInfo.Units[u:GetType()]
-  if row and row.FoundCity and not u:IsDelayedDeath() and not u:IsDead() then founders[u:GetID()]=true end
-end
+dCache.seq=nextSeq
+out.map_is_delta=useDelta
+out.map_base_seq=useDelta and deltaBaseSeq or 0
+out.map_seq=nextSeq
+out.map_total=revealedCount
 if next(founders)~=nil then
   local citiesObj=p:GetCities()
-  local sites=arr()
-  local legalSites={}
-  for i=0,Map.GetPlotCount()-1 do
-    local plot=Map.GetPlotByIndex(i)
-    if plot and visibility:IsRevealed(plot:GetX(),plot:GetY()) and citiesObj:IsValidFoundLocation(plot:GetX(),plot:GetY()) then
-      local px,py=plot:GetX(),plot:GetY()
-      sites[#sites+1]={x=px,y=py}
-      legalSites[px..','..py]=true
+  CIVAI_FOUND_CACHE=CIVAI_FOUND_CACHE or {}
+  if CIVAI_FOUND_CACHE._gid~=gidKey then CIVAI_FOUND_CACHE={_gid=gidKey} end
+  local fKey=totalCitiesAll..':'..revealedCount
+  local fc=CIVAI_FOUND_CACHE[pid]
+  if fc and fc.k==fKey then
+    if snapMode=='full_w1' or not useDelta then
+      out.found_city_sites=fc.sites
+    else
+      out.found_city_sites_unchanged=true
     end
-  end
-  out.found_city_sites=sites
-  for _,u in ipairs(out.units) do
-    if founders[u.id] then u.city_can_be_founded_here=(legalSites[u.x..','..u.y]==true) end
+    for _,u in ipairs(out.units) do
+      if founders[u.id] then u.city_can_be_founded_here=(fc.legal[u.x..','..u.y]==true) end
+    end
+  else
+    local sites=arr()
+    local legalSites={}
+    for i=0,nPlots-1 do
+      local plot=Map.GetPlotByIndex(i)
+      if plot and visibility:IsRevealed(plot:GetX(),plot:GetY()) and citiesObj:IsValidFoundLocation(plot:GetX(),plot:GetY()) then
+        local px,py=plot:GetX(),plot:GetY()
+        sites[#sites+1]={x=px,y=py}
+        legalSites[px..','..py]=true
+      end
+    end
+    CIVAI_FOUND_CACHE[pid]={k=fKey,sites=sites,legal=legalSites}
+    out.found_city_sites=sites
+    for _,u in ipairs(out.units) do
+      if founders[u.id] then u.city_can_be_founded_here=(legalSites[u.x..','..u.y]==true) end
+    end
   end
 end
 for id,other in pairs(Players)do
@@ -392,10 +518,17 @@ for id,other in pairs(Players)do
       war_types=warTypes}
   end
 end
-for r in GameInfo.AiOperationDefs()do
-  out.military_operation_types[#out.military_operation_types+1]={name=r.OperationName,target_type=r.TargetType,behavior=r.BehaviorTree,
-    must_be_at_war=r.MustBeAtWar,operation_type=r.OperationType}
+if includeCoreRes then
+  local rData=p:GetResources()
+  if rData then
+    local rList=arr()
+    for _,rr in ipairs(GI.resRows) do
+      local known=(not rr.techIdx) or hasTech(rr.techIdx)
+      rList[#rList+1]={type=rr.type,index=rr.index,hash=rr.hash,name=rr.name,class=rr.class,accumulates=rr.accumulates,revealed_by_tech=known,amount=rData:GetResourceAmount(rr.index)}
+    end
+    out._core_resources={player=pid,resources=rList}
+  end
 end
 print('CIVAI_JSON|'..json(out))
 out=nil
-if collectgarbage then collectgarbage('collect') end
+if collectgarbage then collectgarbage('step',200) end

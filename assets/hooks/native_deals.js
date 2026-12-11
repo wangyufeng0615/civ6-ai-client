@@ -59,6 +59,9 @@ function dealTurn(){return world.add(0xc0).readS32();}
 function dealGold(player){return Math.fround(getPlayer(player).add(0x780).readPointer().add(0xa8).readS32()/256);}
 function dealBalances(a,b){return {a_gold:dealGold(a),b_gold:dealGold(b)};}
 function cancelDealTicket(proposal,reason){
+  const rk=dealKey(proposal.to,proposal.from);
+  const inf=dealInflightResponses.get(rk);
+  if(inf&&inf.ticket===proposal.ticket)dealInflightResponses.delete(rk);
   if(!stats.deals.cancellations.some(c=>c.ticket===proposal.ticket)){
     stats.deals.cancellations.push({ticket:proposal.ticket,reason});
     if(stats.deals.cancellations.length>64)stats.deals.cancellations.shift();
@@ -472,7 +475,9 @@ const sendDealReplacement=new NativeCallback(function(action,from,to,responding,
   if(dealInflightResponses.has(dealKey(from,to))){dealFault('Unresolved deal reply already in flight');return 0;}
   dealInflightResponses.set(dealKey(from,to),{ticket:proposal.ticket,action});grant=null;
   tradeEvent('external_deal_send_authorized',{from,to,action,ticket:proposal.ticket});
-  return sendDealOriginal(action,from,to,responding,parameters);
+  const sent=sendDealOriginal(action,from,to,responding,parameters);
+  if(sent!==1){dealInflightResponses.delete(dealKey(from,to));}
+  return sent;
 },'int',['int','int','int','int','pointer']);
 Interceptor.replace(base.add(0x58bfb0),sendDealReplacement);callbacks.push(sendDealReplacement);
 Interceptor.attach(base.add(0x58a2e0),{

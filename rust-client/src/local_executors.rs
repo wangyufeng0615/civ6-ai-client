@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::local_queries::{
-    guard_lua, lua_string, lua_text, read_blob, req_i32, req_i64, req_str, snapshot_observe,
-    ui_turn_lua, TRADE_ITEMS_LUA,
+    guard_lua, lua_string, lua_text, read_blob, req_i32, req_i64, req_str, snapshot_observe_ex,
+    ui_turn_lua, SnapshotOptions, TRADE_ITEMS_LUA,
 };
 use crate::native_hooks::NativeHooksApi;
 use crate::tuner::TunerExec;
@@ -1305,6 +1305,35 @@ pub fn dispatch_single_action(
     settle_polls: usize,
     want_full_snapshot: bool,
 ) -> Result<Value, String> {
+    dispatch_single_action_ex(
+        t,
+        hooks,
+        action,
+        action_id,
+        state_meta,
+        watch_gp_works,
+        settle_polls,
+        want_full_snapshot,
+        SnapshotOptions {
+            for_interrupt: false,
+            snap_mode: "fast_wave",
+            delta_map: false,
+            known_map_seq: 0,
+        },
+    )
+}
+
+pub fn dispatch_single_action_ex(
+    t: &mut dyn TunerExec,
+    hooks: &mut (dyn NativeHooksApi + 'static),
+    action: &Value,
+    action_id: &str,
+    state_meta: &Value,
+    watch_gp_works: bool,
+    settle_polls: usize,
+    want_full_snapshot: bool,
+    snap_opts: SnapshotOptions<'_>,
+) -> Result<Value, String> {
     let player = req_i32(state_meta.get("player_id"), "player_id")?;
     let human = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
     let kind = req_str(action.get("kind"), "action.kind")?;
@@ -1399,11 +1428,11 @@ end"#
     let (output, activations) = exec_res?;
     let mut snapshots = Vec::new();
     if want_full_snapshot {
-        snapshots.push(snapshot_observe(t, Some(hooks), player, false)?);
-        for _ in 0..settle_polls {
-            thread::sleep(Duration::from_millis(50));
-            snapshots.push(snapshot_observe(t, Some(hooks), player, false)?);
+        if settle_polls > 0 {
+            let sleep_ms = (settle_polls.min(3) as u64) * 50;
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
+        snapshots.push(snapshot_observe_ex(t, Some(hooks), player, snap_opts)?);
     }
     Ok(json!({"output": output, "activations": activations, "snapshots": snapshots}))
 }
@@ -1418,6 +1447,389 @@ struct FastItem {
     preflight: Value,
 }
 
+struct PendingFollowup {
+    parent_index: usize,
+    kind: String,
+    action_id: String,
+    action: Value,
+    expect_xy: Option<(i64, i64)>,
+    unit_id: Option<i64>,
+    watch_gp_works: bool,
+    expect_max_damage: i64,
+    max_wait_ms: u64,
+}
+
+fn parse_pending_followup(parent_index: usize, item: &Value) -> Option<PendingFollowup> {
+    let f = item.get("followup")?.as_object()?;
+    let kind = f.get("kind")?.as_str()?.trim().to_string();
+    if !matches!(
+        kind.as_str(),
+        "unit_after_move"
+            | "found_city_build"
+            | "appoint_assign_governor"
+            | "gp_after_move"
+            | "queue_append_build"
+            | "safe_post_move_skip"
+    ) {
+        return None;
+    }
+    let action_id = f.get("action_id")?.as_str()?.trim().to_string();
+    if action_id.is_empty() {
+        return None;
+    }
+    let action = f.get("action")?.clone();
+    if !action.is_object() {
+        return None;
+    }
+    let expect_xy = f.get("expect_xy").and_then(|v| v.as_array()).and_then(|a| {
+        if a.len() == 2 {
+            Some((a[0].as_i64()?, a[1].as_i64()?))
+        } else {
+            None
+        }
+    });
+    let unit_id = f.get("unit_id").and_then(|v| v.as_i64());
+    let watch_gp_works = f
+        .get("watch_gp_works")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let expect_max_damage = f
+        .get("expect_max_damage")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100);
+    let max_wait_ms = f
+        .get("max_wait_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(240)
+        .clamp(40, 350);
+    Some(PendingFollowup {
+        parent_index,
+        kind,
+        action_id,
+        action,
+        expect_xy,
+        unit_id,
+        watch_gp_works,
+        expect_max_damage,
+        max_wait_ms,
+    })
+}
+
+/// Poll GameCore readiness for `unit_after_move`, `gp_after_move`, and `found_city_build` followups
+/// in ONE batched Lua call, including a 2-hex ambush safety scan around every moved unit destination.
+fn probe_gc_followups(
+    t: &mut dyn TunerExec,
+    player: i32,
+    followups: &[&PendingFollowup],
+) -> Result<HashMap<usize, (String, Option<i64>)>, String> {
+    let mut checks = Vec::new();
+    for f in followups {
+        match f.kind.as_str() {
+            "unit_after_move" | "gp_after_move" => {
+                let (Some(uid), Some((ex, ey))) = (f.unit_id, f.expect_xy) else {
+                    continue;
+                };
+                checks.push(format!(
+                    r#"do local u=p:GetUnits():FindID({uid})
+if not u or u:IsDead() or u:IsDelayedDeath() then out["{idx}"]={{s="UNIT_MISSING"}}
+elseif u:GetX()~={ex} or u:GetY()~={ey} then out["{idx}"]={{s="WAITING"}}
+elseif (u:GetMovesRemaining() or 0)<=0 then out["{idx}"]={{s="NO_MOVES"}}
+else
+ local danger=false
+ for dx=-2,2 do for dy=-2,2 do
+  local px,py={ex}+dx,{ey}+dy
+  local pl=Map.GetPlot(px,py)
+  if pl and Map.GetPlotDistance({ex},{ey},px,py)<=2 and vis and vis:IsVisible(px,py) then
+   local us=Map.GetUnitsAt(pl)
+   if us then
+    for eu in us:Units() do
+     local eo=eu:GetOwner()
+     if eo~=nil and eo~={player} and (eo==63 or (dip and dip:IsAtWarWith(eo))) then danger=true; break end
+    end
+   end
+  end
+  if danger then break end
+ end if danger then break end end
+ out["{idx}"]={{s=danger and "HOSTILE_NEAR_DEST" or "READY"}}
+end end"#,
+                    idx = f.parent_index
+                ));
+            }
+            "safe_post_move_skip" => {
+                let (Some(uid), Some((ex, ey))) = (f.unit_id, f.expect_xy) else {
+                    continue;
+                };
+                let max_dmg = f.expect_max_damage;
+                checks.push(format!(
+                    r#"do local u=p:GetUnits():FindID({uid})
+if not u or u:IsDead() or u:IsDelayedDeath() then out["{idx}"]={{s="UNIT_MISSING"}}
+elseif u:GetX()~={ex} or u:GetY()~={ey} then out["{idx}"]={{s="WAITING"}}
+elseif (u:GetMovesRemaining() or 0)<=0 then out["{idx}"]={{s="NO_MOVES"}}
+elseif (u:GetDamage() or 0)>{max_dmg} then out["{idx}"]={{s="DAMAGED"}}
+elseif u.GetExperience and u:GetExperience() and u:GetExperience().CanPromote and u:GetExperience():CanPromote() then out["{idx}"]={{s="CAN_PROMOTE"}}
+else
+ local danger=false
+ for dx=-2,2 do for dy=-2,2 do
+  local px,py={ex}+dx,{ey}+dy
+  local pl=Map.GetPlot(px,py)
+  if pl and Map.GetPlotDistance({ex},{ey},px,py)<=2 and vis and vis:IsVisible(px,py) then
+   local impIdx=pl:GetImprovementType()
+   if impIdx>=0 then
+    local impRow=GameInfo.Improvements[impIdx]
+    if impRow and (impRow.ImprovementType=="IMPROVEMENT_GOODY_HUT" or impRow.ImprovementType=="IMPROVEMENT_BARBARIAN_CAMP") then danger=true; break end
+   end
+   local cAt=Cities.GetCityInPlot(px,py)
+   if cAt and cAt:GetOwner()~={player} and dip and dip:IsAtWarWith(cAt:GetOwner()) then danger=true; break end
+   local us=Map.GetUnitsAt(pl)
+   if us then
+    for eu in us:Units() do
+     local eo=eu:GetOwner()
+     if eo~=nil and eo~={player} and (eo==63 or (dip and dip:IsAtWarWith(eo))) then danger=true; break end
+    end
+   end
+  end
+  if danger then break end
+ end if danger then break end end
+ out["{idx}"]={{s=danger and "HOSTILE_NEAR_DEST" or "READY"}}
+end end"#,
+                    idx = f.parent_index
+                ));
+            }
+            "found_city_build" => {
+                let Some((ex, ey)) = f.expect_xy else {
+                    continue;
+                };
+                checks.push(format!(
+                    r#"do local c=Cities.GetCityInPlot({ex},{ey})
+if c and c:GetOwner()=={player} then
+ local bq=c:GetBuildQueue()
+ local cur=bq and bq:CurrentlyBuilding() or nil
+ if not cur or cur=="" or cur=="NONE" then out["{idx}"]={{s="READY",cid=c:GetID()}}
+ else out["{idx}"]={{s="ALREADY_BUILDING",cid=c:GetID()}} end
+else out["{idx}"]={{s="WAITING"}} end end"#,
+                    idx = f.parent_index
+                ));
+            }
+            "queue_append_build" => {
+                let Some(cid) = f.action.get("city_id").and_then(|v| v.as_i64()) else {
+                    continue;
+                };
+                checks.push(format!(
+                    r#"do local c=CityManager.GetCity({player},{cid})
+if c and c:GetOwner()=={player} then
+ local bq=c:GetBuildQueue()
+ local cur=bq and bq:CurrentlyBuilding() or nil
+ if cur and cur~="" and cur~="NONE" then out["{idx}"]={{s="READY",cid={cid}}}
+ else out["{idx}"]={{s="WAITING"}} end
+else out["{idx}"]={{s="CITY_MISSING"}} end end"#,
+                    idx = f.parent_index
+                ));
+            }
+            _ => {}
+        }
+    }
+    if checks.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ser = lua_text("serialization.lua")?;
+    let code = format!(
+        "{ser}\nlocal p=assert(Players[{player}]);local vis=PlayersVisibility[{player}];local dip=p:GetDiplomacy();local out={{}}\n{}\nprint(\"CIVAI_JSON|\"..CivAIEncode(out))",
+        checks.join("\n")
+    );
+    let blob = read_blob(&t.execute_gc(&code)?)?;
+    let mut out = HashMap::new();
+    if let Some(obj) = blob.as_object() {
+        for (k, v) in obj {
+            if let Ok(pidx) = k.parse::<usize>() {
+                let status = v
+                    .get("s")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("WAITING")
+                    .to_string();
+                let cid = v.get("cid").and_then(|c| c.as_i64());
+                out.insert(pidx, (status, cid));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn execute_pending_followups(
+    t: &mut dyn TunerExec,
+    hooks: &mut (dyn NativeHooksApi + 'static),
+    state_meta: &Value,
+    player: i32,
+    followups: Vec<PendingFollowup>,
+    results: &mut [Value],
+    snap_opts: SnapshotOptions<'_>,
+) -> Result<bool, String> {
+    let dispatched_parents: HashSet<usize> = results
+        .iter()
+        .filter(|r| r.get("dispatched").and_then(|v| v.as_bool()) == Some(true))
+        .filter_map(|r| r.get("index").and_then(|v| v.as_u64()).map(|n| n as usize))
+        .collect();
+    let active: Vec<PendingFollowup> = followups
+        .into_iter()
+        .filter(|f| dispatched_parents.contains(&f.parent_index))
+        .collect();
+    if active.is_empty() {
+        return Ok(false);
+    }
+
+    let mut statuses: HashMap<usize, (String, Option<i64>)> = HashMap::new();
+    let gc_indices: Vec<usize> = active
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.kind != "appoint_assign_governor")
+        .map(|(i, _)| i)
+        .collect();
+    if !gc_indices.is_empty() {
+        let max_wait = active
+            .iter()
+            .filter(|f| f.kind != "appoint_assign_governor")
+            .map(|f| f.max_wait_ms)
+            .max()
+            .unwrap_or(240);
+        let deadline = Instant::now() + Duration::from_millis(max_wait);
+        loop {
+            let waiting_refs: Vec<&PendingFollowup> = gc_indices
+                .iter()
+                .map(|&i| &active[i])
+                .filter(|f| {
+                    statuses
+                        .get(&f.parent_index)
+                        .map(|(s, _)| s == "WAITING")
+                        .unwrap_or(true)
+                })
+                .collect();
+            if waiting_refs.is_empty() {
+                break;
+            }
+            let probed = probe_gc_followups(t, player, &waiting_refs)?;
+            for (k, v) in probed {
+                statuses.insert(k, v);
+            }
+            let any_waiting = gc_indices.iter().any(|&i| {
+                statuses
+                    .get(&active[i].parent_index)
+                    .map(|(s, _)| s == "WAITING")
+                    .unwrap_or(true)
+            });
+            if !any_waiting || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    let mut any_f2_dispatched = false;
+    for mut f in active {
+        let mut f2_res = json!({"dispatched": false, "action_id": f.action_id, "kind": f.kind});
+        let ready = if f.kind == "appoint_assign_governor" {
+            let mut ok_pf = false;
+            let mut last_pf = Value::Null;
+            for attempt in 0..5 {
+                if attempt > 0 {
+                    thread::sleep(Duration::from_millis(35));
+                }
+                if let Ok(pf) = inspect_request(t, &f.action, state_meta) {
+                    let blocked = pf.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false);
+                    last_pf = pf;
+                    if !blocked {
+                        ok_pf = true;
+                        break;
+                    }
+                }
+            }
+            if !ok_pf {
+                f2_res["skipped_reason"] = json!("GOVERNOR_NOT_READY");
+                f2_res["preflight"] = last_pf;
+            }
+            ok_pf
+        } else {
+            let (st, cid_opt) = statuses
+                .get(&f.parent_index)
+                .cloned()
+                .unwrap_or_else(|| ("TIMEOUT".to_string(), None));
+            if st != "READY" {
+                f2_res["skipped_reason"] = json!(st);
+                false
+            } else {
+                if f.kind == "found_city_build" {
+                    if let (Some(cid), Some(aobj)) = (cid_opt, f.action.as_object_mut()) {
+                        aobj.insert("city_id".into(), json!(cid));
+                    } else {
+                        f2_res["skipped_reason"] = json!("MISSING_CITY_ID");
+                        // attach skipped below
+                        if let Some(parent) = results.iter_mut().find(|r| {
+                            r.get("index").and_then(|v| v.as_u64()) == Some(f.parent_index as u64)
+                        }) {
+                            if let Some(po) = parent.as_object_mut() {
+                                po.insert("followup_result".into(), f2_res);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                match inspect_request(t, &f.action, state_meta) {
+                    Ok(pf) if !pf.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false) => true,
+                    Ok(pf) => {
+                        f2_res["skipped_reason"] = json!("RULE_REJECTED");
+                        f2_res["preflight"] = pf;
+                        false
+                    }
+                    Err(e) => {
+                        f2_res["skipped_reason"] = json!(format!("INSPECT_ERR:{e}"));
+                        false
+                    }
+                }
+            }
+        };
+
+        if ready {
+            match dispatch_single_action_ex(
+                t,
+                hooks,
+                &f.action,
+                &f.action_id,
+                state_meta,
+                f.watch_gp_works,
+                0,
+                false,
+                snap_opts,
+            ) {
+                Ok(dis) => {
+                    any_f2_dispatched = true;
+                    f2_res["dispatched"] = json!(true);
+                    f2_res["action"] = f.action;
+                    f2_res["output"] = dis["output"].clone();
+                    f2_res["activations"] = dis["activations"].clone();
+                }
+                Err(err)
+                    if err.contains("rejected by game rules")
+                        || err.contains("grants were not all consumed")
+                        || err.contains("Native request grant was not consumed")
+                        || err.contains("Unit missing")
+                        || err.contains("City missing") =>
+                {
+                    f2_res["skipped_reason"] = json!(format!("EXEC_REJECTED:{err}"));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        if let Some(parent) = results
+            .iter_mut()
+            .find(|r| r.get("index").and_then(|v| v.as_u64()) == Some(f.parent_index as u64))
+        {
+            if let Some(po) = parent.as_object_mut() {
+                po.insert("followup_result".into(), f2_res);
+            }
+        }
+    }
+    Ok(any_f2_dispatched)
+}
+
 /// Single-entity UI requests whose legality never depends on a settle wait or a GP event listener.
 /// Anything else (founding, purchases, governments, policies, player ops, GP activation) keeps the
 /// one-request-per-call path.
@@ -1428,7 +1840,7 @@ fn is_fast_batch_action(action: &Value) -> bool {
     match kind {
         "unit_operation" => !ESPIONAGE_TARGET_OPS.contains(&op),
         "unit_command" => op != "UNITCOMMAND_ACTIVATE_GREAT_PERSON",
-        "city_command" => matches!(op, "SET_FOCUS" | "RANGE_ATTACK"),
+        "city_command" => op == "SET_FOCUS",
         "production" => true,
         _ => false,
     }
@@ -1579,6 +1991,27 @@ pub fn dispatch_wave_batch(
     items: &[Value],
     state_meta: &Value,
 ) -> Result<Value, String> {
+    dispatch_wave_batch_ex(
+        t,
+        hooks,
+        items,
+        state_meta,
+        SnapshotOptions {
+            for_interrupt: false,
+            snap_mode: "fast_wave",
+            delta_map: false,
+            known_map_seq: 0,
+        },
+    )
+}
+
+pub fn dispatch_wave_batch_ex(
+    t: &mut dyn TunerExec,
+    hooks: &mut (dyn NativeHooksApi + 'static),
+    items: &[Value],
+    state_meta: &Value,
+    snap_opts: SnapshotOptions<'_>,
+) -> Result<Value, String> {
     let player = req_i32(state_meta.get("player_id"), "player_id")?;
     let _human = req_i64(state_meta.get("human_player_id"), "human_player_id")?;
     let actions: Vec<Value> = items
@@ -1603,10 +2036,14 @@ pub fn dispatch_wave_batch(
     let mut any_dispatched = false;
     let mut need_settle_sleep = false;
     let mut chunk: Vec<FastItem> = Vec::new();
+    let mut pending_followups: Vec<PendingFollowup> = Vec::new();
 
     for (idx, item) in items.iter().enumerate() {
         let action = item.get("action").unwrap_or(&Value::Null);
         let action_id = req_str(item.get("action_id"), "action_id")?;
+        if let Some(pfu) = parse_pending_followup(idx, item) {
+            pending_followups.push(pfu);
+        }
         let kind = action.get("kind").and_then(|v| v.as_str()).unwrap_or("");
         let op = action.get("operation").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -1656,17 +2093,31 @@ pub fn dispatch_wave_batch(
             continue;
         }
 
-        let invalidate_all = matches!(kind, "set_government" | "set_policies")
+        let invalidate_all = matches!(kind, "set_government" | "set_policies" | "great_work_move")
             || (kind == "player_operation" && !BATCH_PLAYER_OPS.contains(&op))
-            || (kind == "city_command" && !matches!(op, "SET_FOCUS" | "RANGE_ATTACK"))
+            || (kind == "city_command" && op != "SET_FOCUS")
             || matches!(
                 op,
                 "UNITOPERATION_FOUND_CITY"
                     | "UNITOPERATION_BUILD_IMPROVEMENT"
+                    | "UNITOPERATION_RANGE_ATTACK"
+                    | "UNITOPERATION_AIR_ATTACK"
+                    | "RANGE_ATTACK"
                     | "PURCHASE"
                     | "RECRUIT_GREAT_PERSON"
                     | "PATRONIZE_GREAT_PERSON"
+                    | "REJECT_GREAT_PERSON"
                     | "LEVY_MILITARY"
+                    | "RETURN_LEVIED_MILITARY"
+                    | "UNLOCK_POLICIES"
+                    | "UNITCOMMAND_UPGRADE"
+                    | "FOUND_PANTHEON"
+                    | "COMMEMORATE"
+                    | "ASSIGN_GOVERNOR"
+                    | "PROMOTE_GOVERNOR"
+                    | "APPOINT_GOVERNOR"
+                    | "GIVE_INFLUENCE_TOKEN"
+                    | "MOVE_GREAT_WORK"
                     | "UNITOPERATION_TELEPORT_TO_CITY"
             );
         if invalidate_all {
@@ -1715,9 +2166,9 @@ pub fn dispatch_wave_batch(
             continue;
         }
         if !chunk.is_empty() {
-            let _ = flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
+            any_dispatched |= flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
         }
-        let dis = dispatch_single_action(
+        let dis = match dispatch_single_action(
             t,
             hooks,
             action,
@@ -1726,15 +2177,53 @@ pub fn dispatch_wave_batch(
             watch_gp,
             0,
             false,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err)
+                if err.contains("rejected by game rules")
+                    || err.contains("grants were not all consumed")
+                    || err.contains("Native request grant was not consumed")
+                    || err.contains("Unit missing")
+                    || err.contains("City missing") =>
+            {
+                batched_preflights = None;
+                results.push(json!({
+                    "index": idx,
+                    "action_id": action_id,
+                    "dispatched": false,
+                    "preflight": {
+                        "source": "MidBatchExec",
+                        "can_start": false,
+                        "blocked": true,
+                        "code": "MID_BATCH_ENGINE_REJECTED",
+                        "reason": err,
+                        "mid_batch_skipped": true,
+                    },
+                }));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         any_dispatched = true;
         if matches!(
             op,
             "UNITOPERATION_FOUND_CITY"
                 | "UNITCOMMAND_ACTIVATE_GREAT_PERSON"
+                | "RECRUIT_GREAT_PERSON"
                 | "PATRONIZE_GREAT_PERSON"
+                | "REJECT_GREAT_PERSON"
                 | "PURCHASE"
-        ) || matches!(kind, "set_government" | "set_policies")
+                | "UNLOCK_POLICIES"
+                | "UNITCOMMAND_UPGRADE"
+                | "FOUND_PANTHEON"
+                | "COMMEMORATE"
+                | "ASSIGN_GOVERNOR"
+                | "PROMOTE_GOVERNOR"
+                | "APPOINT_GOVERNOR"
+                | "GIVE_INFLUENCE_TOKEN"
+                | "MOVE_GREAT_WORK"
+                | "LEVY_MILITARY"
+        ) || matches!(kind, "set_government" | "set_policies" | "great_work_move")
         {
             need_settle_sleep = true;
         }
@@ -1751,13 +2240,27 @@ pub fn dispatch_wave_batch(
     if !chunk.is_empty() {
         any_dispatched |= flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
     }
+    if !pending_followups.is_empty() && any_dispatched {
+        let f2_did = execute_pending_followups(
+            t,
+            hooks,
+            state_meta,
+            player,
+            pending_followups,
+            &mut results,
+            snap_opts,
+        )?;
+        if f2_did {
+            need_settle_sleep = true;
+        }
+    }
     results.sort_by_key(|r| r.get("index").and_then(|v| v.as_u64()).unwrap_or(u64::MAX));
 
     let final_snapshot = if any_dispatched {
         if need_settle_sleep {
             thread::sleep(Duration::from_millis(80));
         }
-        snapshot_observe(t, Some(hooks), player, false)?
+        snapshot_observe_ex(t, Some(hooks), player, snap_opts)?
     } else {
         Value::Null
     };
@@ -3148,5 +3651,268 @@ mod tests {
         assert!(snap_lua.contains("if row.IsWonder or row.InternalOnly or not row.PrereqDistrict then skip_row=true end"));
         assert!(snap_lua.contains("if not row.InternalOnly then"));
         assert!(snap_lua.contains("if not row.CanTrain and not row.MustPurchase and not row.PurchaseYield then skip_row=true end"));
+    }
+
+    #[test]
+    fn wave_batch_isolates_mid_batch_rule_rejection_and_single_settle_takes_one_snapshot() {
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+
+        struct SeqTuner {
+            st: BTreeMap<i32, String>,
+            snap_calls: Arc<Mutex<usize>>,
+            fail_on_purchase: bool,
+        }
+        impl TunerExec for SeqTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                code: &str,
+                _state: &str,
+                _: Option<Duration>,
+            ) -> Result<Vec<String>, String> {
+                if self.fail_on_purchase && code.contains("RequestCommand") && code.contains("PURCHASE") {
+                    return Err("City command rejected by game rules".to_string());
+                }
+                if code.contains("CIVAI_GC_SNAP") {
+                    *self.snap_calls.lock().unwrap() += 1;
+                    return Ok(vec![
+                        r#"CIVAI_JSON|{"turn":50,"player_id":1,"human_player_id":0,"game_id":"CivAI_seq","cities":[],"units":[],"known_players":[],"map":[]}"#.to_string(),
+                    ]);
+                }
+                if code.contains("CIVAI_IG_BUNDLE") {
+                    return Ok(vec![
+                        r#"CIVAI_JSON|{"extra":{"units":[],"cities":[],"visible_city_defenses":[],"perf":{}},"extended":{"cities":[],"units":[]},"player":{"politics":{},"religion":{},"eras":{},"great_people":{"available":[]},"governors":{"types":[]}}}"#.to_string(),
+                    ]);
+                }
+                if code.contains("CIVAI_RES") {
+                    return Ok(vec![r#"CIVAI_JSON|{"resources":[],"resource_inventory":[]}"#.to_string()]);
+                }
+                if code.contains("CanStart")
+                    && !code.contains("RequestCommand")
+                    && !code.contains("RequestOperation")
+                    && !code.contains("RequestPlayerOperation")
+                {
+                    return Ok(vec![r#"CIVAI_JSON|{"can_start":true}"#.to_string()]);
+                }
+                if code.contains("CIVAI_JSON") || code.contains("CivAIEncode") {
+                    return Ok(vec![r#"CIVAI_JSON|{}"#.to_string()]);
+                }
+                Ok(vec!["OK".to_string()])
+            }
+        }
+        struct DummyHooks {
+            dip_hashes: HashMap<u32, String>,
+        }
+        impl NativeHooksApi for DummyHooks {
+            fn world_congress(&self) -> bool { true }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.dip_hashes }
+            fn check(&self) -> Result<(), String> { Ok(()) }
+            fn status(&mut self) -> Result<Value, String> { Ok(json!({"armed": true, "grant": null})) }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(Value::Null) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+            fn set_readonly_guard(&mut self, _: bool) -> Result<(), String> { Ok(()) }
+            fn disarm_only(&mut self) -> Result<Value, String> { Ok(json!({"armed": false})) }
+            fn close(&mut self) {}
+        }
+
+        let snaps = Arc::new(Mutex::new(0usize));
+        let mut t = SeqTuner {
+            st: BTreeMap::new(),
+            snap_calls: snaps.clone(),
+            fail_on_purchase: true,
+        };
+        let mut h = DummyHooks { dip_hashes: HashMap::new() };
+        let meta = json!({"game_id": "CivAI_seq", "player_id": 1, "human_player_id": 0, "turn": 50});
+        // 1) dispatch_wave_batch isolates a failing PURCHASE without losing prior/following items
+        let items = vec![
+            json!({"action_id": "a0", "action": {"kind": "set_research", "tech": "TECH_POTTERY"}}),
+            json!({"action_id": "a1", "action": {"kind": "city_command", "city_id": 1, "operation": "PURCHASE", "parameters": [{"key": "PARAM_BUILDING_TYPE", "value": "BUILDING_MONUMENT"}, {"key": "PARAM_YIELD_TYPE", "value": "YIELD_GOLD"}]}}),
+            json!({"action_id": "a2", "action": {"kind": "set_civic", "civic": "CIVIC_CODE_OF_LAWS"}}),
+        ];
+        let res = dispatch_wave_batch(&mut t, &mut h, &items, &meta).unwrap();
+        let results = res["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["dispatched"], json!(true));
+        assert_eq!(results[1]["dispatched"], json!(false));
+        assert_eq!(results[1]["preflight"]["code"], json!("MID_BATCH_ENGINE_REJECTED"));
+        assert_eq!(results[2]["dispatched"], json!(true));
+        assert_eq!(*snaps.lock().unwrap(), 1, "wave batch must take only ONE final snapshot");
+
+        // 2) dispatch_single_action with settle_polls=2 sleeps once and takes ONE snapshot (not 3)
+        *snaps.lock().unwrap() = 0;
+        let single_act = json!({"kind": "set_research", "tech": "TECH_MINING"});
+        let sres = dispatch_single_action(&mut t, &mut h, &single_act, "s0", &meta, false, 2, true).unwrap();
+        assert_eq!(sres["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(*snaps.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn wave_batch_executes_compound_followups_and_aborts_on_hostile_near_dest() {
+        use std::collections::BTreeMap;
+
+        struct CompoundTuner {
+            st: BTreeMap<i32, String>,
+            dispatched_ops: Vec<String>,
+        }
+        impl TunerExec for CompoundTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                code: &str,
+                context: &str,
+                _: Option<Duration>,
+            ) -> Result<Vec<String>, String> {
+                if code.contains("CIVAI_GC_SNAP") {
+                    return Ok(vec![r#"CIVAI_JSON|{"game_id":"CivAI_cmp","player_id":1,"human_player_id":0,"turn":12,"map":[],"units":[],"cities":[],"capabilities":{},"warnings":[],"_core_resources":{"player":1,"resources":[]}}"#.into()]);
+                }
+                if code.contains("CIVAI_IG_BUNDLE") {
+                    return Ok(vec![r#"CIVAI_JSON|{"extra":{"units":[],"cities":[],"warnings":[]},"extended":{"units":[],"cities":[],"great_work_slots":[],"warnings":[]},"player":{"religion":{},"warnings":[]},"ui_resources":{"player":1,"resources":[]}}"#.into()]);
+                }
+                if context == "GameCore_Tuner" && code.contains("HOSTILE_NEAR_DEST") {
+                    // Item 0: Builder arrived safely (READY); Item 1: Settler founded city cid=65536 (READY);
+                    // Item 2: Builder arrived near ambush (HOSTILE_NEAR_DEST)! Item 3: City 65536 now building (READY)!
+                    return Ok(vec![
+                        r#"CIVAI_JSON|{"0":{"s":"READY"},"1":{"s":"READY","cid":65536},"2":{"s":"HOSTILE_NEAR_DEST"},"3":{"s":"READY","cid":65536}}"#.into(),
+                    ]);
+                }
+                if code.contains("GetMoveToPathEx") {
+                    return Ok(vec![r#"CIVAI_JSON|{"path_length":2,"can_start":true}"#.into()]);
+                }
+                if code.contains("CanStartOperation") && !code.contains("RequestOperation") {
+                    return Ok(vec![r#"CIVAI_JSON|{"can_start":true}"#.into()]);
+                }
+                if code.contains("RequestOperation") {
+                    if code.contains("UNITOPERATION_BUILD_IMPROVEMENT") {
+                        self.dispatched_ops.push("BUILD_IMPROVEMENT".into());
+                    } else if code.contains("BUILDING_GRANARY") && code.contains("VALUE_APPEND") {
+                        assert!(code.contains("CityManager.GetCity(1,65536)"), "must append to target city");
+                        self.dispatched_ops.push("APPEND_GRANARY:65536".into());
+                    } else if code.contains("BUILDING_MONUMENT") {
+                        assert!(code.contains("CityManager.GetCity(1,65536)"), "must inject live founded city_id");
+                        self.dispatched_ops.push("BUILD_MONUMENT:65536".into());
+                    } else if code.contains("UNITOPERATION_FOUND_CITY") {
+                        self.dispatched_ops.push("FOUND_CITY".into());
+                    } else if code.contains("UNITOPERATION_MOVE_TO") {
+                        self.dispatched_ops.push("MOVE_TO".into());
+                    }
+                    return Ok(vec!["UNIT_REQUEST_RETURNED|OK".into()]);
+                }
+                Ok(vec!["OK".into()])
+            }
+        }
+        struct MinHooks {
+            dip_hashes: HashMap<u32, String>,
+        }
+        impl NativeHooksApi for MinHooks {
+            fn world_congress(&self) -> bool { false }
+            fn diplomacy_types_by_hash(&self) -> &HashMap<u32, String> { &self.dip_hashes }
+            fn check(&self) -> Result<(), String> { Ok(()) }
+            fn status(&mut self) -> Result<Value, String> {
+                Ok(json!({"local": 0, "grant": null, "grants_left": 0, "players": {"1": {"armed": true}}}))
+            }
+            fn authorize(&mut self, _: &mut dyn TunerExec, _: i32, _: &Value) -> Result<u32, String> { Ok(1) }
+            fn authorize_batch(&mut self, _: &mut dyn TunerExec, _: i32, _: &[Value]) -> Result<(), String> { Ok(()) }
+            fn clear_grant(&mut self) -> Result<(), String> { Ok(()) }
+            fn allow_great_person(&mut self, _: i32, _: i32) -> Result<(), String> { Ok(()) }
+            fn pending_congress(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_congress(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: &Value) -> Result<(), String> { Ok(()) }
+            fn congress_receipt(&mut self) -> Result<Value, String> { Ok(Value::Null) }
+            fn finish_congress_request(&mut self) -> Result<(), String> { Ok(()) }
+            fn pending_diplomacy(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_diplomacy(&mut self, _: i32, _: &str, _: i64, _: u32, _: Option<&str>, _: bool) -> Result<(), String> { Ok(()) }
+            fn pending_deals(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn offered_deal_quotes(&mut self) -> Result<Value, String> { Ok(json!([])) }
+            fn authorize_deal_response(&mut self, _: i32, _: i32, _: u32, _: &str) -> Result<(), String> { Ok(()) }
+            fn authorize_deal_draft(&mut self, _: i32, _: i32, _: u32, _: Option<&str>, _: i32, _: &str) -> Result<(), String> { Ok(()) }
+            fn publish_deal_quote(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: u32, _: &str, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn publish_human_deal_draft(&mut self, _: &mut dyn TunerExec, _: i32, _: i32, _: i32, _: u32, _: Option<&str>, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn pump_diplomacy(&mut self, _: &mut dyn TunerExec, _: i32, _: i32) -> Result<Vec<String>, String> { Ok(vec![]) }
+            fn release(&mut self, _: i32, _: i64) -> Result<(), String> { Ok(()) }
+            fn set_readonly_guard(&mut self, _: bool) -> Result<(), String> { Ok(()) }
+            fn disarm_only(&mut self) -> Result<Value, String> { Ok(json!({"armed": false})) }
+            fn close(&mut self) {}
+        }
+
+        let mut t = CompoundTuner {
+            st: BTreeMap::new(),
+            dispatched_ops: Vec::new(),
+        };
+        let mut h = MinHooks { dip_hashes: HashMap::new() };
+        let meta = json!({"game_id": "CivAI_cmp", "player_id": 1, "human_player_id": 0, "turn": 12});
+        let items = vec![
+            json!({
+                "action_id": "c0",
+                "action": {"kind": "unit_operation", "unit_id": 10, "operation": "UNITOPERATION_MOVE_TO", "parameters": [{"key": "PARAM_X", "value": 5}, {"key": "PARAM_Y", "value": 5}]},
+                "followup": {
+                    "kind": "unit_after_move",
+                    "action_id": "c0-f2",
+                    "unit_id": 10,
+                    "expect_xy": [5, 5],
+                    "action": {"kind": "unit_operation", "unit_id": 10, "operation": "UNITOPERATION_BUILD_IMPROVEMENT", "parameters": [{"key": "PARAM_IMPROVEMENT_TYPE", "value": "IMPROVEMENT_MINE"}]}
+                }
+            }),
+            json!({
+                "action_id": "c1",
+                "action": {"kind": "unit_operation", "unit_id": 11, "operation": "UNITOPERATION_FOUND_CITY"},
+                "followup": {
+                    "kind": "found_city_build",
+                    "action_id": "c1-f2",
+                    "expect_xy": [9, 9],
+                    "action": {"kind": "production", "operation": "EXCLUSIVE", "item_type": "BUILDING", "item": "BUILDING_MONUMENT"}
+                }
+            }),
+            json!({
+                "action_id": "c2",
+                "action": {"kind": "unit_operation", "unit_id": 12, "operation": "UNITOPERATION_MOVE_TO", "parameters": [{"key": "PARAM_X", "value": 15}, {"key": "PARAM_Y", "value": 15}]},
+                "followup": {
+                    "kind": "unit_after_move",
+                    "action_id": "c2-f2",
+                    "unit_id": 12,
+                    "expect_xy": [15, 15],
+                    "action": {"kind": "unit_operation", "unit_id": 12, "operation": "UNITOPERATION_BUILD_IMPROVEMENT", "parameters": [{"key": "PARAM_IMPROVEMENT_TYPE", "value": "IMPROVEMENT_FARM"}]}
+                }
+            }),
+            json!({
+                "action_id": "c3",
+                "action": {"kind": "production", "city_id": 65536, "operation": "EXCLUSIVE", "item_type": "BUILDING", "item": "BUILDING_MONUMENT"},
+                "followup": {
+                    "kind": "queue_append_build",
+                    "action_id": "c3-f2",
+                    "action": {"kind": "production", "city_id": 65536, "operation": "APPEND", "item_type": "BUILDING", "item": "BUILDING_GRANARY"}
+                }
+            }),
+        ];
+        let res = dispatch_wave_batch(&mut t, &mut h, &items, &meta).unwrap();
+        let results = res["results"].as_array().unwrap();
+        assert_eq!(results[0]["followup_result"]["dispatched"], json!(true));
+        assert_eq!(results[1]["followup_result"]["dispatched"], json!(true));
+        assert_eq!(results[1]["followup_result"]["action"]["city_id"], json!(65536));
+        assert_eq!(results[2]["followup_result"]["dispatched"], json!(false));
+        assert_eq!(results[2]["followup_result"]["skipped_reason"], json!("HOSTILE_NEAR_DEST"));
+        assert_eq!(results[3]["followup_result"]["dispatched"], json!(true));
+        assert!(t.dispatched_ops.contains(&"BUILD_IMPROVEMENT".to_string()));
+        assert!(t.dispatched_ops.contains(&"BUILD_MONUMENT:65536".to_string()));
+        assert!(t.dispatched_ops.contains(&"APPEND_GRANARY:65536".to_string()));
     }
 }

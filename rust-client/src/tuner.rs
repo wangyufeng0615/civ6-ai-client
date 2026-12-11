@@ -90,6 +90,50 @@ impl Tuner {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
+    /// Instant non-blocking frame-aligned drain: discards any stale frames already queued in the
+    /// OS socket buffer without paying a 5-15ms blocking timeout on every single FireTuner command.
+    fn drain_nonblocking(&mut self) {
+        if self.stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        let mut tmp = [0u8; 65536];
+        let mut total_read = 0usize;
+        loop {
+            match self.stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    total_read += n;
+                    if total_read >= 2 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = self.stream.set_nonblocking(false);
+        let _ = self.stream.set_read_timeout(Some(self.timeout));
+        // Discard only complete stale frames so framing never desyncs.
+        while self.buf.len() >= 8 {
+            let length = u32::from_le_bytes([
+                self.buf[0],
+                self.buf[1],
+                self.buf[2],
+                self.buf[3],
+            ]) as usize;
+            if length == 0 || length > 16 * 1024 * 1024 || self.buf.len() < 8 + length {
+                break;
+            }
+            self.buf.drain(..8 + length);
+        }
+    }
+
     /// Frame-aligned drain: only discards complete FireTuner frames so stream framing never desyncs.
     fn drain(&mut self, initial_wait: Duration) {
         let mut wait = initial_wait;
@@ -217,7 +261,7 @@ impl TunerExec for Tuner {
         timeout: Option<Duration>,
     ) -> Result<Vec<String>, String> {
         let idx = self.state_index(context)?;
-        self.drain(Duration::from_millis(5));
+        self.drain_nonblocking();
         let eff_timeout = timeout.unwrap_or(self.timeout);
         let deadline = Instant::now() + eff_timeout;
 

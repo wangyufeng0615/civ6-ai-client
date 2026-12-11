@@ -129,16 +129,54 @@ fn collect_native_bundle(hooks: &mut dyn NativeHooksApi) -> Result<Value, String
     }))
 }
 
-fn collect_journal_memory_bundle(
+fn snapshot_opts_from_args<'a>(
+    args: &'a Value,
+    default_mode: &'a str,
+) -> local_queries::SnapshotOptions<'a> {
+    let for_interrupt = args
+        .get("for_interrupt")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let snap_mode = args
+        .get("snap_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or(default_mode);
+    let delta_map = args
+        .get("delta_map")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let known_map_seq = args
+        .get("known_map_seq")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    local_queries::SnapshotOptions {
+        for_interrupt,
+        snap_mode,
+        delta_map,
+        known_map_seq,
+    }
+}
+
+fn collect_memory_bundle_multi(
     t: &mut dyn TunerExec,
     game_id: &str,
     human: i64,
+    extra_player_key: Option<&str>,
 ) -> Option<Value> {
     if game_id.is_empty() {
         return None;
     }
+    let mut keys = vec!["CIVAI_DEAL_JOURNAL_V1", "CIVAI_DIPLOMACY_V1"];
+    if let Some(pk) = extra_player_key {
+        keys.push(pk);
+    }
+    if let Ok(m) = local_queries::memory_get_multi(t, game_id, human, &keys) {
+        if !m.is_empty() {
+            return Some(Value::Object(m));
+        }
+    }
     let mut m = Map::new();
-    for key in ["CIVAI_DEAL_JOURNAL_V1", "CIVAI_DIPLOMACY_V1"] {
+    for key in keys {
         if let Ok(v) = local_queries::memory_get(t, game_id, human, key) {
             m.insert(key.into(), v);
         }
@@ -171,28 +209,20 @@ fn attach_snapshot_bundles(
     let human_opt = obj.get("human_player_id").and_then(|v| v.as_i64());
     let actor_opt = obj.get("player_id").and_then(|v| v.as_i64());
     if let Some(human) = human_opt {
-        let mut mb_map = match collect_journal_memory_bundle(t, &gid, human) {
-            Some(Value::Object(m)) => m,
-            _ => Map::new(),
-        };
-        if let Some(spec) = enrich_spec.and_then(|v| v.as_object()) {
-            if spec
-                .get("include_player_memory")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                if let Some(actor) = actor_opt {
-                    if !gid.is_empty() && actor != human {
-                        let pkey = format!("CIVAI_MEMORY_V1_PLAYER_{actor}");
-                        if let Ok(v) = local_queries::memory_get(t, &gid, human, &pkey) {
-                            mb_map.insert(pkey, v);
-                        }
-                    }
-                }
-            }
-        }
-        if !mb_map.is_empty() {
-            obj.insert("_memory_bundle".into(), Value::Object(mb_map));
+        let pkey_owned = enrich_spec
+            .and_then(|v| v.as_object())
+            .filter(|spec| {
+                spec.get("include_player_memory")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .and_then(|_| actor_opt)
+            .filter(|&actor| !gid.is_empty() && actor != human)
+            .map(|actor| format!("CIVAI_MEMORY_V1_PLAYER_{actor}"));
+        if let Some(mb) =
+            collect_memory_bundle_multi(t, &gid, human, pkey_owned.as_deref())
+        {
+            obj.insert("_memory_bundle".into(), mb);
         }
     }
     if let (Some(spec), Some(actor), Some(human)) = (
@@ -230,60 +260,7 @@ fn attach_snapshot_bundles(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
 
-                // 1. diplomacy_details
-                if let Some(req_types) = spec.get("request_types").filter(|v| v.is_object()) {
-                    let rivals: Vec<i64> = known_players
-                        .iter()
-                        .map(|(id, _, _)| *id)
-                        .filter(|id| ctrl_set.contains(id) || *id == human)
-                        .collect();
-                    let rival_set: HashSet<i64> = rivals.iter().copied().collect();
-                    let native_rivals: Vec<i64> = if native_peer_del {
-                        known_players
-                            .iter()
-                            .map(|(id, _, _)| *id)
-                            .filter(|id| !rival_set.contains(id) && (0..62).contains(id))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    if !rivals.is_empty() || !native_rivals.is_empty() {
-                        let dparams = json!({
-                            "actor": actor,
-                            "human": human,
-                            "rivals": rivals,
-                            "native_rivals": native_rivals,
-                            "request_types": req_types,
-                        });
-                        if let Ok(dres) =
-                            local_queries::run_named_query(t, None, "diplomacy_details", &dparams)
-                        {
-                            ebundle.insert(
-                                "diplomacy_details".into(),
-                                json!({"params": dparams, "result": dres}),
-                            );
-                        }
-                    }
-                }
-
-                // 2. enacted_contracts
-                let known_ids: Vec<i64> = known_players.iter().map(|(id, _, _)| *id).collect();
-                let ec_params = json!({
-                    "game_id": gid,
-                    "human": human,
-                    "actor": actor,
-                    "known_ids": known_ids,
-                });
-                if let Ok(ec_res) =
-                    local_queries::run_named_query(t, None, "enacted_contracts", &ec_params)
-                {
-                    ebundle.insert(
-                        "enacted_contracts".into(),
-                        json!({"params": ec_params, "result": ec_res}),
-                    );
-                }
-
-                // 3. trade_peers (+ optional available_trade_terms on active turns)
+                // 1. trade_peers (GameCore_Tuner, needed to know turn_active + target list)
                 let peer_ids: Vec<i64> = known_players
                     .iter()
                     .map(|(id, _, _)| *id)
@@ -308,71 +285,134 @@ fn attach_snapshot_bundles(
                     }
                 }
 
-                // 4. human_deal_session
-                if known_players.iter().any(|(id, _, _)| *id == human) {
-                    let hs_params = json!({"actor": actor, "human": human});
-                    if let Ok(hs_res) =
-                        local_queries::run_named_query(t, None, "human_deal_session", &hs_params)
-                    {
-                        ebundle.insert(
-                            "human_deal_session".into(),
-                            json!({"params": hs_params, "result": hs_res}),
-                        );
-                    }
-                }
-
-                // 5. available_trade_terms (active turn, peaceful or can_make_peace peers)
+                // 2. Build params for all InGame enrichment queries and run them in ONE InGame call.
+                let dparams_opt = spec
+                    .get("request_types")
+                    .filter(|v| v.is_object())
+                    .and_then(|req_types| {
+                        let rivals: Vec<i64> = known_players
+                            .iter()
+                            .map(|(id, _, _)| *id)
+                            .filter(|id| ctrl_set.contains(id) || *id == human)
+                            .collect();
+                        let rival_set: HashSet<i64> = rivals.iter().copied().collect();
+                        let native_rivals: Vec<i64> = if native_peer_del {
+                            known_players
+                                .iter()
+                                .map(|(id, _, _)| *id)
+                                .filter(|id| !rival_set.contains(id) && (0..62).contains(id))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !rivals.is_empty() || !native_rivals.is_empty() {
+                            Some(json!({
+                                "actor": actor,
+                                "human": human,
+                                "rivals": rivals,
+                                "native_rivals": native_rivals,
+                                "request_types": req_types,
+                            }))
+                        } else {
+                            None
+                        }
+                    });
+                let known_ids: Vec<i64> = known_players.iter().map(|(id, _, _)| *id).collect();
+                let ec_params = json!({
+                    "game_id": gid,
+                    "human": human,
+                    "actor": actor,
+                    "known_ids": known_ids,
+                });
+                let include_human_session = known_players.iter().any(|(id, _, _)| *id == human);
+                let hs_params = json!({"actor": actor, "human": human});
                 let inc_terms = spec
                     .get("include_trade_terms")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if inc_terms {
-                    if let Some(ref tp) = trade_peers_val {
+                let at_params_opt = if inc_terms {
+                    trade_peers_val.as_ref().and_then(|tp| {
                         let turn_active = tp
                             .get("turn_active")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        if turn_active {
-                            let war_map: std::collections::HashMap<i64, (bool, bool)> =
-                                known_players
-                                    .iter()
-                                    .map(|(id, w, cp)| (*id, (*w, *cp)))
-                                    .collect();
-                            let targets: Vec<i64> = tp
-                                .get("peers")
-                                .and_then(|v| v.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|p| p.get("player").and_then(|v| v.as_i64()))
-                                        .filter(|pid| {
-                                            war_map
-                                                .get(pid)
-                                                .map(|(w, cp)| !*w || *cp)
-                                                .unwrap_or(false)
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if !targets.is_empty() {
-                                let at_params = json!({
-                                    "game_id": gid,
-                                    "human": human,
-                                    "actor": actor,
-                                    "targets": targets,
-                                });
-                                if let Ok(at_res) = local_queries::run_named_query(
-                                    t,
-                                    None,
-                                    "available_trade_terms",
-                                    &at_params,
-                                ) {
-                                    ebundle.insert(
-                                        "available_trade_terms".into(),
-                                        json!({"params": at_params, "result": at_res}),
-                                    );
-                                }
-                            }
+                        if !turn_active {
+                            return None;
                         }
+                        let war_map: std::collections::HashMap<i64, (bool, bool)> = known_players
+                            .iter()
+                            .map(|(id, w, cp)| (*id, (*w, *cp)))
+                            .collect();
+                        let targets: Vec<i64> = tp
+                            .get("peers")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|p| p.get("player").and_then(|v| v.as_i64()))
+                                    .filter(|pid| {
+                                        war_map
+                                            .get(pid)
+                                            .map(|(w, cp)| !*w || *cp)
+                                            .unwrap_or(false)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if targets.is_empty() {
+                            None
+                        } else {
+                            Some(json!({
+                                "game_id": gid,
+                                "human": human,
+                                "actor": actor,
+                                "targets": targets,
+                            }))
+                        }
+                    })
+                } else {
+                    None
+                };
+
+                if let Ok(ig_bundle) = local_queries::run_enrichment_ig_bundle(
+                    t,
+                    &gid,
+                    human,
+                    actor,
+                    dparams_opt.as_ref(),
+                    Some(&ec_params),
+                    include_human_session,
+                    at_params_opt.as_ref(),
+                ) {
+                    if let (Some(dp), Some(dres)) =
+                        (dparams_opt.as_ref(), ig_bundle.get("diplomacy_details"))
+                    {
+                        ebundle.insert(
+                            "diplomacy_details".into(),
+                            json!({"params": dp, "result": dres}),
+                        );
+                    }
+                    if let Some(ec_res) = ig_bundle.get("enacted_contracts") {
+                        ebundle.insert(
+                            "enacted_contracts".into(),
+                            json!({"params": ec_params, "result": ec_res}),
+                        );
+                    }
+                    if include_human_session {
+                        if let Some(hs_res) = ig_bundle.get("human_deal_session") {
+                            ebundle.insert(
+                                "human_deal_session".into(),
+                                json!({"params": hs_params, "result": hs_res}),
+                            );
+                        }
+                    }
+                    if let (Some(atp), Some(at_res)) = (
+                        at_params_opt.as_ref(),
+                        ig_bundle.get("available_trade_terms"),
+                    ) {
+                        ebundle.insert(
+                            "available_trade_terms".into(),
+                            json!({"params": atp, "result": at_res}),
+                        );
                     }
                 }
 
@@ -929,10 +969,7 @@ impl ClientRPCHandler {
             "snapshot.observe" => {
                 let player = req_i32(args.get("player"), "player").map_err(val_err)?;
                 self.assert_single_player_and_nonhuman(st, Some(player))?;
-                let for_int = args
-                    .get("for_interrupt")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let snap_opts = snapshot_opts_from_args(args, "full_w1");
                 if st.tuner.is_none() {
                     st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
                 }
@@ -947,7 +984,7 @@ impl ClientRPCHandler {
                         Some(b) => Some(&mut **b),
                         None => None,
                     };
-                    let res = local_queries::snapshot_observe(t, h, player, for_int);
+                    let res = local_queries::snapshot_observe_ex(t, h, player, snap_opts);
                     if let Some(b) = hooks.as_mut() {
                         let _ = b.set_readonly_guard(false);
                     }
@@ -1215,6 +1252,7 @@ impl ClientRPCHandler {
                     .get("preflight")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let enrich_spec = args.get("enrich_spec").filter(|v| v.is_object());
                 if st.tuner.is_none() {
                     st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
                 }
@@ -1228,8 +1266,9 @@ impl ClientRPCHandler {
                         return Ok(json!({"blocked": true, "preflight": pf}));
                     }
                 }
-                let mut res = local_executors::dispatch_single_action(
-                    t, h, action, action_id, meta, watch_gp, settle_polls, want_full,
+                let snap_opts = snapshot_opts_from_args(args, "fast_wave");
+                let mut res = local_executors::dispatch_single_action_ex(
+                    t, h, action, action_id, meta, watch_gp, settle_polls, want_full, snap_opts,
                 )
                 .map_err(classify_err)?;
                 if want_full {
@@ -1238,7 +1277,14 @@ impl ClientRPCHandler {
                         .and_then(|v| v.as_array_mut())
                         .and_then(|arr| arr.last_mut())
                     {
-                        attach_snapshot_bundles(last, t, Some(h), None).map_err(rt_err)?;
+                        if enrich_spec.is_some() {
+                            let _ = h.set_readonly_guard(true);
+                        }
+                        let bres = attach_snapshot_bundles(last, t, Some(h), enrich_spec);
+                        if enrich_spec.is_some() {
+                            let _ = h.set_readonly_guard(false);
+                        }
+                        bres.map_err(rt_err)?;
                     }
                 }
                 Ok(res)
@@ -1257,17 +1303,28 @@ impl ClientRPCHandler {
                     .get("items")
                     .and_then(|v| v.as_array())
                     .ok_or_else(|| val_err("Missing items array"))?;
+                let enrich_spec = args.get("enrich_spec").filter(|v| v.is_object());
                 if st.tuner.is_none() {
                     st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
                 }
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 let h = hooks.as_mut().unwrap().as_mut();
-                let mut res =
-                    local_executors::dispatch_wave_batch(t, h, items, meta).map_err(classify_err)?;
+                let snap_opts = snapshot_opts_from_args(args, "fast_wave");
+                let mut res = local_executors::dispatch_wave_batch_ex(
+                    t, h, items, meta, snap_opts,
+                )
+                .map_err(classify_err)?;
                 if let Some(final_snap) = res.get_mut("final_snapshot") {
                     if final_snap.is_object() {
-                        attach_snapshot_bundles(final_snap, t, Some(h), None).map_err(rt_err)?;
+                        if enrich_spec.is_some() {
+                            let _ = h.set_readonly_guard(true);
+                        }
+                        let bres = attach_snapshot_bundles(final_snap, t, Some(h), enrich_spec);
+                        if enrich_spec.is_some() {
+                            let _ = h.set_readonly_guard(false);
+                        }
+                        bres.map_err(rt_err)?;
                     }
                 }
                 Ok(res)

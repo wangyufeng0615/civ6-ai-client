@@ -415,9 +415,44 @@ else
   print("CIVAI_POPUP|closed")
 end"#;
 
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotOptions<'a> {
+    pub for_interrupt: bool,
+    pub snap_mode: &'a str,
+    pub delta_map: bool,
+    pub known_map_seq: u64,
+}
+
+impl<'a> Default for SnapshotOptions<'a> {
+    fn default() -> Self {
+        Self {
+            for_interrupt: false,
+            snap_mode: "full_w1",
+            delta_map: false,
+            known_map_seq: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PlayerMapMirror {
+    gid_key: String,
+    gc_seq: u64,
+    gc_plots: BTreeMap<i64, Value>,
+    merged_seq: u64,
+    min_valid_seq: u64,
+    merged_plots: BTreeMap<i64, Value>,
+    xy_to_idx: HashMap<(i64, i64), i64>,
+    city_enriched_idxs: HashSet<i64>,
+    plot_seq: HashMap<i64, u64>,
+    found_sites: Option<Value>,
+}
+
 static LAST_PROPERTY_RAW: OnceLock<Mutex<HashMap<(String, String), (Option<String>, String)>>> =
     OnceLock::new();
 static TRADE_CATALOG_CACHE: OnceLock<Mutex<HashMap<(String, i64), Value>>> = OnceLock::new();
+static MAP_MIRROR_CACHE: OnceLock<Mutex<HashMap<i32, PlayerMapMirror>>> = OnceLock::new();
+static GW_MOVES_CACHE: OnceLock<Mutex<HashMap<(String, i64, i64, String), Value>>> = OnceLock::new();
 
 fn prop_cache() -> &'static Mutex<HashMap<(String, String), (Option<String>, String)>> {
     LAST_PROPERTY_RAW.get_or_init(|| Mutex::new(HashMap::new()))
@@ -427,8 +462,18 @@ fn catalog_cache() -> &'static Mutex<HashMap<(String, i64), Value>> {
     TRADE_CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn map_mirror_cache() -> &'static Mutex<HashMap<i32, PlayerMapMirror>> {
+    MAP_MIRROR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn gw_moves_cache() -> &'static Mutex<HashMap<(String, i64, i64, String), Value>> {
+    GW_MOVES_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn clear_property_cache() {
     prop_cache().lock().unwrap().clear();
+    map_mirror_cache().lock().unwrap().clear();
+    gw_moves_cache().lock().unwrap().clear();
 }
 
 pub fn lua_text(name: &str) -> Result<&'static str, String> {
@@ -491,10 +536,21 @@ pub fn guard_lua(game_id: &str, human: i64) -> Result<String, String> {
     ))
 }
 
-fn valid_prop_key(key: &str) -> Result<String, String> {
+fn valid_write_prop_key(key: &str) -> Result<String, String> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r"^CIVAI_(?:MEMORY_V1_PLAYER_\d+|DIPLOMACY_V1|DEAL_JOURNAL_V1)$").unwrap()
+    });
+    if !re.is_match(key) {
+        return Err(format!("Forbidden save property key: {key:?}"));
+    }
+    Ok(lua_string(key))
+}
+
+fn valid_read_prop_key(key: &str) -> Result<String, String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^CIVAI_(?:MEMORY_V1_PLAYER_\d+|DIPLOMACY_V1|DEAL_JOURNAL_V1|ACTION_[A-Za-z0-9_.-]{1,96})$").unwrap()
     });
     if !re.is_match(key) {
         return Err(format!("Forbidden save property key: {key:?}"));
@@ -1010,7 +1066,7 @@ pub fn memory_get(
     human: i64,
     key: &str,
 ) -> Result<Value, String> {
-    let name = valid_prop_key(key)?;
+    let name = valid_read_prop_key(key)?;
     let guard = guard_lua(game_id, human)?;
     let cached = prop_cache()
         .lock()
@@ -1050,6 +1106,74 @@ pub fn memory_get(
     Ok(val)
 }
 
+/// Probe and fetch multiple allowlisted save-property keys in ONE `GameCore_Tuner` round-trip.
+/// Cache hits return only `{hit=true}` (zero payload re-serialization); misses fetch and re-arm
+/// `CIVAI_PROP_LAST` atomically inside the same Lua call.
+pub fn memory_get_multi(
+    t: &mut dyn TunerExec,
+    game_id: &str,
+    human: i64,
+    keys: &[&str],
+) -> Result<Map<String, Value>, String> {
+    if keys.is_empty() {
+        return Ok(Map::new());
+    }
+    let guard = guard_lua(game_id, human)?;
+    let ser = lua_text("serialization.lua")?;
+    let mut key_specs: Vec<(String, String, Option<(Option<String>, String)>, String)> = Vec::new();
+    {
+        let cache = prop_cache().lock().unwrap();
+        for &k in keys {
+            let quoted = valid_read_prop_key(k)?;
+            let cached = cache.get(&(game_id.to_string(), k.to_string())).cloned();
+            let new_nonce = Uuid::new_v4().simple().to_string()[..16].to_string();
+            key_specs.push((k.to_string(), quoted, cached, new_nonce));
+        }
+    }
+    let mut lua = format!("{guard}{ser}\nCIVAI_PROP_LAST=CIVAI_PROP_LAST or {{}}\nlocal out={{}}\n");
+    for (k, quoted, cached, new_nonce) in &key_specs {
+        let k_q = lua_string(k);
+        let new_n = lua_string(new_nonce);
+        if let Some((_, ref cached_nonce)) = cached {
+            let old_n = lua_string(cached_nonce);
+            lua.push_str(&format!(
+                "do local cur=Game:GetProperty({quoted}); local lc=CIVAI_PROP_LAST[{quoted}]; if lc and lc.sig=={old_n} and cur==lc.v then out[{k_q}]={{hit=true}} else CIVAI_PROP_LAST[{quoted}]={{v=cur,sig={new_n}}}; out[{k_q}]={{hit=false,value=cur}} end end\n"
+            ));
+        } else {
+            lua.push_str(&format!(
+                "do local cur=Game:GetProperty({quoted}); CIVAI_PROP_LAST[{quoted}]={{v=cur,sig={new_n}}}; out[{k_q}]={{hit=false,value=cur}} end\n"
+            ));
+        }
+    }
+    lua.push_str(r#"print("CIVAI_JSON|"..CivAIEncode(out))"#);
+    let blob = read_blob(&t.execute_gc(&lua)?)?;
+    let obj = blob
+        .as_object()
+        .ok_or_else(|| "Invalid memory_get_multi payload".to_string())?;
+    let mut res = Map::new();
+    let mut cache = prop_cache().lock().unwrap();
+    for (k, _, cached, new_nonce) in key_specs {
+        let Some(entry) = obj.get(&k).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if entry.get("hit").and_then(|v| v.as_bool()) == Some(true) {
+            if let Some((cached_raw, _)) = cached {
+                res.insert(k, cached_raw.map(Value::String).unwrap_or(Value::Null));
+            }
+        } else {
+            let val = entry.get("value").cloned().unwrap_or(Value::Null);
+            let opt_str = match &val {
+                Value::Null => None,
+                Value::String(s) => Some(s.clone()),
+                _ => return Err("Unexpected save property type".to_string()),
+            };
+            cache.insert((game_id.to_string(), k.clone()), (opt_str, new_nonce));
+            res.insert(k, val);
+        }
+    }
+    Ok(res)
+}
+
 pub fn memory_cas_set(
     t: &mut dyn TunerExec,
     game_id: &str,
@@ -1059,7 +1183,7 @@ pub fn memory_cas_set(
     value: &Value,
     nonhuman_player: Option<i64>,
 ) -> Result<Value, String> {
-    let name = valid_prop_key(key)?;
+    let name = valid_write_prop_key(key)?;
     let guard = guard_lua(game_id, human)?;
     let extra_guard = if let Some(p) = nonhuman_player {
         if p == human {
@@ -1129,17 +1253,25 @@ fn sha256_16(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))[..16].to_string()
 }
 
-fn run_gc_snapshot(t: &mut dyn TunerExec, player: i32) -> Result<Value, String> {
+fn run_gc_snapshot(
+    t: &mut dyn TunerExec,
+    player: i32,
+    snap_mode: &str,
+    delta_base_seq: u64,
+    include_core_res: bool,
+) -> Result<Value, String> {
     let snap_src = lua_text("snapshot.lua")?;
-    let sig = sha256_16(snap_src);
+    let sig = sha256_16(&format!("v2:{snap_src}"));
+    let mode_lua = lua_string(snap_mode);
+    let inc_res = if include_core_res { "true" } else { "false" };
     let call = format!(
-        "if CIVAI_GC_H=={} then CIVAI_GC_SNAP({player}) else print(\"CIVAI_NEED_REG\") end",
+        "if CIVAI_GC_H=={} then CIVAI_GC_SNAP({player},{mode_lua},{delta_base_seq},{inc_res}) else print(\"CIVAI_NEED_REG\") end",
         lua_string(&sig)
     );
     let mut lines = t.execute_gc(&call)?;
     if lines.iter().any(|l| l == "CIVAI_NEED_REG") {
         let reg = format!(
-            "CIVAI_GC_SNAP=function(CIVAI_PLAYER)\n{snap_src}\nend\nCIVAI_GC_H={}\nCIVAI_GC_SNAP({player})",
+            "CIVAI_GC_SNAP=function(CIVAI_PLAYER,CIVAI_SNAP_MODE,CIVAI_DELTA_BASE_SEQ,CIVAI_INCLUDE_CORE_RES)\n{snap_src}\nend\nCIVAI_GC_H={}\nCIVAI_GC_SNAP({player},{mode_lua},{delta_base_seq},{inc_res})",
             lua_string(&sig)
         );
         lines = t.execute_gc(&reg)?;
@@ -1147,14 +1279,43 @@ fn run_gc_snapshot(t: &mut dyn TunerExec, player: i32) -> Result<Value, String> 
     read_blob(&lines)
 }
 
-fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value, Value), String> {
+fn strip_congress_print(src: &str) -> Result<String, String> {
+    let marker = "print('CIVAI_JSON|'..CivAIEncode(";
+    let idx = src
+        .rfind(marker)
+        .ok_or_else(|| "Missing congress CIVAI_JSON marker".to_string())?;
+    let tail = src[idx + marker.len()..].trim();
+    let expr = tail
+        .strip_suffix("))")
+        .ok_or_else(|| "Unexpected congress print suffix".to_string())?;
+    Ok(format!("{}\nreturn {expr}\n", &src[..idx]))
+}
+
+struct InGameBundleResult {
+    extra: Value,
+    extended: Value,
+    player_extra: Value,
+    ui_resources: Option<Value>,
+    congress_proposals: Option<Value>,
+}
+
+fn run_ingame_bundle(
+    t: &mut dyn TunerExec,
+    player: i32,
+    snap_mode: &str,
+    include_ui_res: bool,
+    include_congress: bool,
+    game_id: &str,
+    human: i64,
+    turn: i64,
+) -> Result<InGameBundleResult, String> {
     let ser = lua_text("serialization.lua")?;
     let ig = lua_text("ingame_snapshot.lua")?;
     let cd = lua_text("city_details.lua")?;
     let ext = lua_text("extended_snapshot.lua")?;
     let esp = lua_text("espionage_snapshot.lua")?;
     let ps = lua_text("player_snapshot.lua")?;
-    let mut bundle_src = String::new();
+    let mut bundle_src = String::from("v2:");
     bundle_src.push_str(ser);
     bundle_src.push_str(GREAT_WORK_SLOTS_LUA);
     bundle_src.push_str(ig);
@@ -1162,21 +1323,35 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
     bundle_src.push_str(ext);
     bundle_src.push_str(esp);
     bundle_src.push_str(ps);
+    bundle_src.push_str(RESOURCE_LUA);
+    bundle_src.push_str(CONGRESS_PROPOSALS_LUA);
     let sig = sha256_16(&bundle_src);
+    let mode_lua = lua_string(snap_mode);
+    let inc_res_b = if include_ui_res { "true" } else { "false" };
+    let inc_cong_b = if include_congress { "true" } else { "false" };
+    let gid_lua = if game_id.is_empty() {
+        "nil".to_string()
+    } else {
+        lua_string(game_id)
+    };
     let call = format!(
-        "if CIVAI_IG_BUNDLE_H=={} then print(\"CIVAI_JSON|\"..CivAIEncode(CIVAI_IG_BUNDLE({player}))) else print(\"CIVAI_NEED_REG\") end",
+        "if CIVAI_IG_BUNDLE_H=={} then print(\"CIVAI_JSON|\"..CivAIEncode(CIVAI_IG_BUNDLE({player},{mode_lua},{inc_res_b},{inc_cong_b},{gid_lua},{human},{turn}))) else print(\"CIVAI_NEED_REG\") end",
         lua_string(&sig)
     );
     let mut lines = t.execute(&call, "InGame")?;
     if lines.iter().any(|l| l == "CIVAI_NEED_REG") {
         let marker = "print('CIVAI_JSON|'..CivAIEncode(out))";
+        let res_body = strip_json_print(RESOURCE_LUA, r#"print("CIVAI_JSON|"..CivAIEncode(out))"#)?;
+        let cong_body = strip_congress_print(CONGRESS_PROPOSALS_LUA)?;
         t.execute(
-            &format!("{ser}\n{GREAT_WORK_SLOTS_LUA}\nprint(\"CIVAI_REG_SER\")"),
+            &format!(
+                "{ser}\n{GREAT_WORK_SLOTS_LUA}\nCIVAI_IG_RES=function(CIVAI_RESOURCE_PLAYER,CIVAI_RESOURCE_EXTENDED,CIVAI_RESOURCE_ALLOW_HUMAN)\n{res_body}end\nCIVAI_IG_CONGRESS=function(pid)\n{cong_body}end\nprint(\"CIVAI_REG_SER\")"
+            ),
             "InGame",
         )?;
         t.execute(
             &format!(
-                "CIVAI_IG_BASE=function(CIVAI_PLAYER)\n{}end\nprint(\"CIVAI_REG_BASE\")",
+                "CIVAI_IG_BASE=function(CIVAI_PLAYER,CIVAI_SNAP_MODE)\n{}end\nprint(\"CIVAI_REG_BASE\")",
                 strip_json_print(ig, marker)?
             ),
             "InGame",
@@ -1184,7 +1359,7 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
         let details = format!("local CIVAI_CITY_DETAILS=(function()\n{cd}\nend)()\n");
         t.execute(
             &format!(
-                "CIVAI_IG_EXT=function(CIVAI_PLAYER)\n{details}{}end\nprint(\"CIVAI_REG_EXT\")",
+                "CIVAI_IG_EXT=function(CIVAI_PLAYER,CIVAI_SNAP_MODE)\n{details}{}end\nprint(\"CIVAI_REG_EXT\")",
                 strip_json_print(ext, marker)?
             ),
             "InGame",
@@ -1192,7 +1367,31 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
         let spy_snap = format!("local CIVAI_ESPIONAGE=(function()\n{esp}\nend)()\n");
         t.execute(
             &format!(
-                "CIVAI_IG_PLAYER=function(CIVAI_PLAYER)\n{spy_snap}{}end\nCIVAI_IG_BUNDLE=function(pid) local c=os and os.clock; local t0=c and c(); local a=CIVAI_IG_BASE(pid); local t1=c and c(); local b=CIVAI_IG_EXT(pid); local t2=c and c(); local d=CIVAI_IG_PLAYER(pid); local r={{extra=a,extended=b,player=d}}; if c then local t3=c(); r.perf={{base_ms=math.floor((t1-t0)*1000),ext_ms=math.floor((t2-t1)*1000),player_ms=math.floor((t3-t2)*1000)}} end return r end\nCIVAI_IG_BUNDLE_H={}\nprint(\"CIVAI_REG_ALL\")",
+                r#"CIVAI_IG_PLAYER=function(CIVAI_PLAYER,CIVAI_SNAP_MODE)
+{spy_snap}{}end
+CIVAI_IG_BUNDLE=function(pid,snapMode,incRes,incCong,expectedGid,human,turn)
+ local c=os and os.clock; local t0=c and c()
+ local a=CIVAI_IG_BASE(pid,snapMode); local t1=c and c()
+ local b=CIVAI_IG_EXT(pid,snapMode); local t2=c and c()
+ local d=CIVAI_IG_PLAYER(pid,snapMode); local t3=c and c()
+ local r={{extra=a,extended=b,player=d}}
+ local guardOk=(not GameConfiguration.IsAnyMultiplayer()) and (Game.GetLocalPlayer()==human) and (expectedGid==nil or Game:GetProperty("CIVAI_TEST_ID")==expectedGid)
+ if incRes and guardOk then
+  local curT=Game.GetCurrentGameTurn()
+  if curT==turn or (curT==(turn-1) and (not Players[human] or not Players[human]:IsTurnActive())) then
+   local okR,resVal=pcall(CIVAI_IG_RES,pid,true,false)
+   if okR then r.ui_resources=resVal end
+  end
+ end
+ if incCong and guardOk and expectedGid~=nil then
+  local okC,congVal=pcall(CIVAI_IG_CONGRESS,pid)
+  if okC then r.congress_proposals=congVal end
+ end
+ if c then local t4=c(); r.perf={{base_ms=math.floor((t1-t0)*1000),ext_ms=math.floor((t2-t1)*1000),player_ms=math.floor((t3-t2)*1000),tail_ms=math.floor((t4-t3)*1000)}} end
+ return r
+end
+CIVAI_IG_BUNDLE_H={}
+print("CIVAI_REG_ALL")"#,
                 strip_json_print(ps, marker)?,
                 lua_string(&sig)
             ),
@@ -1204,13 +1403,17 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
     let obj = bundle
         .as_object_mut()
         .ok_or_else(|| "InGame bundle not object".to_string())?;
-    let extra = obj.remove("extra").unwrap_or(Value::Null);
+    let mut extra = obj.remove("extra").unwrap_or(Value::Null);
     let extended = obj.remove("extended").unwrap_or(Value::Null);
     let player_extra = obj.remove("player").unwrap_or(Value::Null);
-    let mut extra = extra;
+    let ui_resources = obj.remove("ui_resources").filter(|v| !v.is_null());
+    let congress_proposals = obj.remove("congress_proposals").filter(|v| !v.is_null());
     if let (Some(perf), Some(eo)) = (obj.remove("perf"), extra.as_object_mut()) {
         // Section timings ride along with the base perf block; only ever logged, never sent to the brain.
-        let mut merged = eo.remove("perf").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        let mut merged = eo
+            .remove("perf")
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
         if let Some(po) = perf.as_object() {
             for (k, v) in po {
                 merged.insert(k.clone(), v.clone());
@@ -1218,7 +1421,13 @@ fn run_ingame_bundle(t: &mut dyn TunerExec, player: i32) -> Result<(Value, Value
         }
         eo.insert("perf".into(), Value::Object(merged));
     }
-    Ok((extra, extended, player_extra))
+    Ok(InGameBundleResult {
+        extra,
+        extended,
+        player_extra,
+        ui_resources,
+        congress_proposals,
+    })
 }
 
 fn read_resource_bundle(
@@ -1332,7 +1541,14 @@ fn merge_resources(core: &Value, ui: &Value) -> Value {
     })
 }
 
-fn great_work_moves(t: &mut dyn TunerExec, state: &Value) -> Result<Value, String> {
+fn great_work_moves(
+    t: &mut dyn TunerExec,
+    state: &Value,
+    snap_mode: &str,
+) -> Result<Value, String> {
+    if snap_mode == "offturn_spec" {
+        return Ok(json!([]));
+    }
     let has_work = state
         .get("great_work_slots")
         .and_then(|v| v.as_array())
@@ -1346,7 +1562,16 @@ fn great_work_moves(t: &mut dyn TunerExec, state: &Value) -> Result<Value, Strin
     }
     let actor = req_i64(state.get("player_id"), "Great Work actor")?;
     let human = req_i64(state.get("human_player_id"), "human_player_id")?;
+    let turn = state.get("turn").and_then(|v| v.as_i64()).unwrap_or(0);
     let gid = req_str(state.get("game_id"), "game_id")?;
+    let slots_hash = sha256_16(
+        &serde_json::to_string(state.get("great_work_slots").unwrap_or(&Value::Null))
+            .unwrap_or_default(),
+    );
+    let cache_key = (gid.to_string(), actor, turn, slots_hash);
+    if let Some(cached) = gw_moves_cache().lock().unwrap().get(&cache_key).cloned() {
+        return Ok(cached);
+    }
     let ser = lua_text("serialization.lua")?;
     let guard = guard_lua(gid, human)?;
     let code = format!(
@@ -1379,7 +1604,15 @@ if p:IsTurnActive() then
 end
 print("CIVAI_JSON|"..CivAIEncode(out))"#
     );
-    read_blob(&t.execute(&code, "GreatWorksOverview")?)
+    let res = read_blob(&t.execute(&code, "GreatWorksOverview")?)?;
+    {
+        let mut cache = gw_moves_cache().lock().unwrap();
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(cache_key, res.clone());
+    }
+    Ok(res)
 }
 
 const GC_AUTHORITATIVE_UNIT_KEYS: &[&str] = &[
@@ -1434,14 +1667,20 @@ struct SnapTimer {
     gc_ms: u128,
     ig_ms: u128,
     player: i32,
+    mode: String,
+    map_n: usize,
+    is_delta: bool,
     lua_perf: String,
 }
 
 impl Drop for SnapTimer {
     fn drop(&mut self) {
         crate::diag::append_log(&format!(
-            "[perf] snapshot p{} gc_ms={} ingame_ms={} total_ms={} lua={}",
+            "[perf] snapshot p{} mode={} delta={} map_n={} gc_ms={} ingame_ms={} total_ms={} lua={}",
             self.player,
+            self.mode,
+            self.is_delta,
+            self.map_n,
             self.gc_ms,
             self.ig_ms,
             self.t0.elapsed().as_millis(),
@@ -1450,31 +1689,176 @@ impl Drop for SnapTimer {
     }
 }
 
+fn plot_key_index(plot: &Value) -> Option<i64> {
+    if let Some(idx) = plot.get("index").and_then(|v| v.as_i64()) {
+        return Some(idx);
+    }
+    let x = plot.get("x").and_then(|v| v.as_i64())?;
+    let y = plot.get("y").and_then(|v| v.as_i64())?;
+    Some(x * 10000 + y)
+}
+
+fn patch_city_plot_overlays(
+    plot: &mut Value,
+    def_by_xy: &HashMap<(i64, i64), &Map<String, Value>>,
+    rel_by_xy: &HashMap<(i64, i64), &Map<String, Value>>,
+) -> bool {
+    let (Some(x), Some(y)) = (
+        plot.get("x").and_then(|v| v.as_i64()),
+        plot.get("y").and_then(|v| v.as_i64()),
+    ) else {
+        return false;
+    };
+    let Some(city) = plot.get_mut("city").and_then(|v| v.as_object_mut()) else {
+        return false;
+    };
+    let mut enriched = false;
+    if let Some(&d) = def_by_xy.get(&(x, y)) {
+        enriched = true;
+        for dk in [
+            "garrison_damage",
+            "max_garrison_hp",
+            "outer_damage",
+            "max_outer_hp",
+            "defense_strength",
+            "besieged",
+        ] {
+            if let Some(val) = d.get(dk) {
+                city.insert(dk.to_string(), val.clone());
+            }
+        }
+    }
+    if let Some(&r) = rel_by_xy.get(&(x, y)) {
+        enriched = true;
+        city.insert(
+            "religion".into(),
+            json!({
+                "majority": r.get("majority").cloned().unwrap_or(Value::Null),
+                "followers": r.get("followers").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    enriched
+}
+
 pub fn snapshot_observe(
     t: &mut dyn TunerExec,
     hooks: Option<&mut (dyn NativeHooksApi + 'static)>,
     player: i32,
     for_interrupt: bool,
 ) -> Result<Value, String> {
+    snapshot_observe_ex(
+        t,
+        hooks,
+        player,
+        SnapshotOptions {
+            for_interrupt,
+            snap_mode: "full_w1",
+            delta_map: false,
+            known_map_seq: 0,
+        },
+    )
+}
+
+pub fn snapshot_observe_ex(
+    t: &mut dyn TunerExec,
+    hooks: Option<&mut (dyn NativeHooksApi + 'static)>,
+    player: i32,
+    opts: SnapshotOptions<'_>,
+) -> Result<Value, String> {
     let snap_t0 = std::time::Instant::now();
-    let mut state = run_gc_snapshot(t, player)?;
+    let snap_mode = match opts.snap_mode {
+        "fast_wave" | "offturn_spec" => opts.snap_mode,
+        _ => "full_w1",
+    };
+    let cached_gc_seq = map_mirror_cache()
+        .lock()
+        .unwrap()
+        .get(&player)
+        .map(|m| m.gc_seq)
+        .unwrap_or(0);
+    let mut state = run_gc_snapshot(t, player, snap_mode, cached_gc_seq, true)?;
+    let has_gc_seq = state.get("map_seq").and_then(|v| v.as_u64()).is_some();
+    let gc_is_delta = state
+        .get("map_is_delta")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let gc_base_seq = state
+        .get("map_base_seq")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if has_gc_seq && gc_is_delta {
+        let gid_key = format!(
+            "{}:{}",
+            state.get("game_id").and_then(|v| v.as_str()).unwrap_or(""),
+            state
+                .get("game_seed")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        );
+        let mirror_ok = map_mirror_cache()
+            .lock()
+            .unwrap()
+            .get(&player)
+            .map(|m| m.gid_key == gid_key && m.gc_seq == gc_base_seq && !m.gc_plots.is_empty())
+            .unwrap_or(false);
+        if !mirror_ok {
+            // Self-heal if Rust mirror does not match Lua delta base.
+            state = run_gc_snapshot(t, player, snap_mode, 0, true)?;
+        }
+    }
     let gc_ms = snap_t0.elapsed().as_millis();
-    let (extra, extended, mut player_extra) = run_ingame_bundle(t, player)?;
+
+    let gid_str = state
+        .get("game_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let human_id = state
+        .get("human_player_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let turn_num = state.get("turn").and_then(|v| v.as_i64()).unwrap_or(0);
+    let want_congress = hooks
+        .as_ref()
+        .map(|h| h.world_congress() && !opts.for_interrupt)
+        .unwrap_or(false);
+
+    let ig_bundle = run_ingame_bundle(
+        t,
+        player,
+        snap_mode,
+        true,
+        want_congress,
+        &gid_str,
+        human_id,
+        turn_num,
+    )?;
+    let extra = ig_bundle.extra;
+    let extended = ig_bundle.extended;
+    let mut player_extra = ig_bundle.player_extra;
+    let fused_ui_res = ig_bundle.ui_resources;
+    let fused_congress = ig_bundle.congress_proposals;
     let ig_ms = snap_t0.elapsed().as_millis() - gc_ms;
     let lua_perf = extra.get("perf").map(|v| v.to_string()).unwrap_or_default();
-    let _snap_timer = SnapTimer { t0: snap_t0, gc_ms, ig_ms, player, lua_perf };
 
     let st = state
         .as_object_mut()
         .ok_or_else(|| "GC snapshot not object".to_string())?;
+    let fused_core_res = st.remove("_core_resources").filter(|v| !v.is_null());
+
     merge_items_by_id(st, "units", &extra);
     merge_items_by_id(st, "cities", &extra);
-    if let Some(ms) = extra.get("map_script").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(ms) = extra
+        .get("map_script")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
         st.insert("map_script".into(), Value::String(ms.to_string()));
     }
 
+    let mut def_by_xy: HashMap<(i64, i64), &Map<String, Value>> = HashMap::new();
     if let Some(defs) = extra.get("visible_city_defenses").and_then(|v| v.as_array()) {
-        let mut def_by_xy: HashMap<(i64, i64), &Map<String, Value>> = HashMap::new();
         for d in defs {
             if let Some(o) = d.as_object() {
                 if let (Some(x), Some(y)) = (
@@ -1485,33 +1869,166 @@ pub fn snapshot_observe(
                 }
             }
         }
-        if let Some(plots) = st.get_mut("map").and_then(|v| v.as_array_mut()) {
-            for plot in plots {
-                let xy = (
-                    plot.get("x").and_then(|v| v.as_i64()),
-                    plot.get("y").and_then(|v| v.as_i64()),
-                );
-                if let (Some(x), Some(y)) = xy {
-                    if let Some(&d) = def_by_xy.get(&(x, y)) {
-                        if let Some(city) = plot.get_mut("city").and_then(|v| v.as_object_mut()) {
-                            for dk in [
-                                "garrison_damage",
-                                "max_garrison_hp",
-                                "outer_damage",
-                                "max_outer_hp",
-                                "defense_strength",
-                                "besieged",
-                            ] {
-                                if let Some(val) = d.get(dk) {
-                                    city.insert(dk.to_string(), val.clone());
-                                }
-                            }
-                        }
-                    }
+    }
+    let mut rel_by_xy: HashMap<(i64, i64), &Map<String, Value>> = HashMap::new();
+    if let Some(rels) = extended
+        .get("visible_city_religions")
+        .and_then(|v| v.as_array())
+    {
+        for r in rels {
+            if let Some(o) = r.as_object() {
+                if let (Some(x), Some(y)) = (
+                    o.get("x").and_then(|v| v.as_i64()),
+                    o.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    rel_by_xy.insert((x, y), o);
                 }
             }
         }
     }
+
+    let mut out_map_is_delta = false;
+    let mut out_map_len = 0usize;
+    if has_gc_seq {
+        let gid_key = format!(
+            "{}:{}",
+            st.get("game_id").and_then(|v| v.as_str()).unwrap_or(""),
+            st.get("game_seed")
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        );
+        let in_is_delta = st
+            .get("map_is_delta")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let in_gc_seq = st.get("map_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let incoming_plots = st
+            .remove("map")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut mirrors = map_mirror_cache().lock().unwrap();
+        let mirror = mirrors.entry(player).or_default();
+        let mut dirty_idxs: HashSet<i64> = HashSet::new();
+        let reset_mirror = !in_is_delta || mirror.gid_key != gid_key || mirror.gc_plots.is_empty();
+        if reset_mirror {
+            mirror.gid_key = gid_key;
+            mirror.gc_plots.clear();
+            mirror.merged_plots.clear();
+            mirror.xy_to_idx.clear();
+            mirror.city_enriched_idxs.clear();
+            mirror.plot_seq.clear();
+            mirror.merged_seq = 0;
+            mirror.min_valid_seq = 1;
+            mirror.found_sites = None;
+        }
+        for plot in incoming_plots {
+            if let Some(idx) = plot_key_index(&plot) {
+                if let (Some(x), Some(y)) = (
+                    plot.get("x").and_then(|v| v.as_i64()),
+                    plot.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    mirror.xy_to_idx.insert((x, y), idx);
+                }
+                mirror.gc_plots.insert(idx, plot);
+                dirty_idxs.insert(idx);
+            }
+        }
+        mirror.gc_seq = in_gc_seq;
+
+        // Track found_city_sites in mirror too.
+        if let Some(sites) = st.get("found_city_sites").cloned() {
+            mirror.found_sites = Some(sites);
+        }
+
+        // Re-merge GameCore plots + InGame city defense/religion overlays on all touched plots.
+        let mut candidates: HashSet<i64> = dirty_idxs;
+        for &(x, y) in def_by_xy.keys().chain(rel_by_xy.keys()) {
+            if let Some(&idx) = mirror.xy_to_idx.get(&(x, y)) {
+                candidates.insert(idx);
+            }
+        }
+        for &idx in &mirror.city_enriched_idxs {
+            candidates.insert(idx);
+        }
+        let next_merged_seq = mirror.merged_seq + 1;
+        for idx in candidates {
+            let Some(mut merged) = mirror.gc_plots.get(&idx).cloned() else {
+                continue;
+            };
+            let enriched = patch_city_plot_overlays(&mut merged, &def_by_xy, &rel_by_xy);
+            if enriched {
+                mirror.city_enriched_idxs.insert(idx);
+            } else {
+                mirror.city_enriched_idxs.remove(&idx);
+            }
+            let changed = mirror.merged_plots.get(&idx) != Some(&merged);
+            if changed {
+                mirror.merged_plots.insert(idx, merged);
+                mirror.plot_seq.insert(idx, next_merged_seq);
+            }
+        }
+        mirror.merged_seq = next_merged_seq;
+
+        let can_send_delta = opts.delta_map
+            && opts.known_map_seq > 0
+            && opts.known_map_seq >= mirror.min_valid_seq
+            && opts.known_map_seq <= mirror.merged_seq;
+        let out_plots: Vec<Value> = if can_send_delta {
+            mirror
+                .merged_plots
+                .iter()
+                .filter(|(idx, _)| {
+                    mirror
+                        .plot_seq
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(0)
+                        > opts.known_map_seq
+                })
+                .map(|(_, p)| p.clone())
+                .collect()
+        } else {
+            mirror.merged_plots.values().cloned().collect()
+        };
+        out_map_is_delta = can_send_delta;
+        out_map_len = out_plots.len();
+        st.insert("map".into(), Value::Array(out_plots));
+        st.insert("map_is_delta".into(), json!(can_send_delta));
+        st.insert(
+            "map_base_seq".into(),
+            json!(if can_send_delta { opts.known_map_seq } else { 0 }),
+        );
+        st.insert("map_seq".into(), json!(mirror.merged_seq));
+        st.insert("map_total".into(), json!(mirror.merged_plots.len()));
+
+        if !can_send_delta
+            && st
+                .get("found_city_sites_unchanged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            if let Some(ref sites) = mirror.found_sites {
+                st.insert("found_city_sites".into(), sites.clone());
+                st.remove("found_city_sites_unchanged");
+            }
+        }
+    } else if let Some(plots) = st.get_mut("map").and_then(|v| v.as_array_mut()) {
+        out_map_len = plots.len();
+        for plot in plots.iter_mut() {
+            patch_city_plot_overlays(plot, &def_by_xy, &rel_by_xy);
+        }
+    }
+
+    let _snap_timer = SnapTimer {
+        t0: snap_t0,
+        gc_ms,
+        ig_ms,
+        player,
+        mode: snap_mode.to_string(),
+        map_n: out_map_len,
+        is_delta: out_map_is_delta,
+        lua_perf,
+    };
 
     let warnings = st
         .entry("warnings".to_string())
@@ -1599,44 +2116,6 @@ pub fn snapshot_observe(
     merge_items_by_id(st, "units", &extended);
     merge_items_by_id(st, "cities", &extended);
 
-    if let Some(rels) = extended
-        .get("visible_city_religions")
-        .and_then(|v| v.as_array())
-    {
-        let mut rel_by_xy: HashMap<(i64, i64), &Map<String, Value>> = HashMap::new();
-        for r in rels {
-            if let Some(o) = r.as_object() {
-                if let (Some(x), Some(y)) = (
-                    o.get("x").and_then(|v| v.as_i64()),
-                    o.get("y").and_then(|v| v.as_i64()),
-                ) {
-                    rel_by_xy.insert((x, y), o);
-                }
-            }
-        }
-        if let Some(plots) = st.get_mut("map").and_then(|v| v.as_array_mut()) {
-            for plot in plots {
-                let xy = (
-                    plot.get("x").and_then(|v| v.as_i64()),
-                    plot.get("y").and_then(|v| v.as_i64()),
-                );
-                if let (Some(x), Some(y)) = xy {
-                    if let Some(&r) = rel_by_xy.get(&(x, y)) {
-                        if let Some(city) = plot.get_mut("city").and_then(|v| v.as_object_mut()) {
-                            city.insert(
-                                "religion".into(),
-                                json!({
-                                    "majority": r.get("majority").cloned().unwrap_or(Value::Null),
-                                    "followers": r.get("followers").cloned().unwrap_or(Value::Null),
-                                }),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     for k in ["politics", "city_commands", "city_command_parameters"] {
         if let Some(v) = extended.get(k) {
             st.insert(k.to_string(), v.clone());
@@ -1685,8 +2164,14 @@ pub fn snapshot_observe(
         }
     }
 
-    let core_res = read_resource_bundle(t, &state, player, false, false)?;
-    let ui_res = read_resource_bundle(t, &state, player, true, false)?;
+    let core_res = match fused_core_res {
+        Some(v) => v,
+        None => read_resource_bundle(t, &state, player, false, false)?,
+    };
+    let ui_res = match fused_ui_res {
+        Some(v) => v,
+        None => read_resource_bundle(t, &state, player, true, false)?,
+    };
     let res_merged = merge_resources(&core_res, &ui_res);
     if let Some(rm) = res_merged.as_object() {
         for (k, v) in rm {
@@ -1715,10 +2200,10 @@ pub fn snapshot_observe(
     }
 
     if let Some(h) = hooks {
-        let gw_moves = if for_interrupt {
+        let gw_moves = if opts.for_interrupt {
             json!([])
         } else {
-            great_work_moves(t, &state)?
+            great_work_moves(t, &state, snap_mode)?
         };
         let status = h.status()?;
         let ext_ctrl = status
@@ -1739,15 +2224,20 @@ pub fn snapshot_observe(
             caps.insert("set_military_rival".into(), json!(false));
             caps.insert("prepare_war".into(), json!(false));
         }
-        if h.world_congress() && !for_interrupt {
-            let gid = req_str(st_mut.get("game_id"), "game_id")?.to_string();
-            let hum = req_i64(st_mut.get("human_player_id"), "human_player_id")?;
-            let code = format!(
-                "{}{}\nlocal pid={player}\n{CONGRESS_PROPOSALS_LUA}",
-                guard_lua(&gid, hum)?,
-                lua_text("serialization.lua")?
-            );
-            let cp = read_blob(&t.execute(&code, "InGame")?)?;
+        if h.world_congress() && !opts.for_interrupt {
+            let cp = match fused_congress {
+                Some(v) => v,
+                None => {
+                    let gid = req_str(st_mut.get("game_id"), "game_id")?.to_string();
+                    let hum = req_i64(st_mut.get("human_player_id"), "human_player_id")?;
+                    let code = format!(
+                        "{}{}\nlocal pid={player}\n{CONGRESS_PROPOSALS_LUA}",
+                        guard_lua(&gid, hum)?,
+                        lua_text("serialization.lua")?
+                    );
+                    read_blob(&t.execute(&code, "InGame")?)?
+                }
+            };
             st_mut.insert("congress_proposals".into(), cp);
         } else if h.world_congress() {
             st_mut.insert(
@@ -1785,33 +2275,24 @@ fn join_i64(vals: &[i64]) -> String {
         .join(",")
 }
 
-pub fn run_named_query(
-    t: &mut dyn TunerExec,
-    _hooks: Option<&mut (dyn NativeHooksApi + 'static)>,
-    query_name: &str,
-    params: &Value,
-) -> Result<Value, String> {
-    let ser = lua_text("serialization.lua")?;
-
-    match query_name {
-        "diplomacy_details" => {
-            let actor = req_i64(params.get("actor"), "actor")?;
-            let human = req_i64(params.get("human"), "human")?;
-            let rivals = int_array_param(params, "rivals", "rival")?;
-            let native_rivals = int_array_param(params, "native_rivals", "native_rival")?;
-            let req_types = params
-                .get("request_types")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| "Invalid request_types map".to_string())?;
-            let mut opts = Vec::new();
-            for (k, v) in req_types {
-                let vs = v
-                    .as_str()
-                    .ok_or_else(|| "Invalid request_types value".to_string())?;
-                opts.push(format!("{{type={},action={}}}", lua_string(k), lua_string(vs)));
-            }
-            let code = format!(
-                r#"{ser}local actor={actor};local human={human};local rivals={{{}}};local nativeRivals={{{}}};local kinds={{{}}}
+fn build_diplomacy_details_body(params: &Value) -> Result<String, String> {
+    let actor = req_i64(params.get("actor"), "actor")?;
+    let human = req_i64(params.get("human"), "human")?;
+    let rivals = int_array_param(params, "rivals", "rival")?;
+    let native_rivals = int_array_param(params, "native_rivals", "native_rival")?;
+    let req_types = params
+        .get("request_types")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "Invalid request_types map".to_string())?;
+    let mut opts = Vec::new();
+    for (k, v) in req_types {
+        let vs = v
+            .as_str()
+            .ok_or_else(|| "Invalid request_types value".to_string())?;
+        opts.push(format!("{{type={},action={}}}", lua_string(k), lua_string(vs)));
+    }
+    Ok(format!(
+        r#"local actor={actor};local human={human};local rivals={{{}}};local nativeRivals={{{}}};local kinds={{{}}}
 local p=Players[actor];local d=p:GetDiplomacy();local out={{requests=CivAIArray(),sessions=CivAIArray()}}
 for _,target in ipairs(rivals) do
  local session=DiplomacyManager.FindOpenSessionID(actor,target)
@@ -1851,12 +2332,263 @@ for _,target in ipairs(nativeRivals) do
    end
   end
  end
+end"#,
+        join_i64(&rivals),
+        join_i64(&native_rivals),
+        opts.join(",")
+    ))
+}
+
+fn build_enacted_contracts_body(params: &Value) -> Result<String, String> {
+    let actor = req_i64(params.get("actor"), "actor")?;
+    let ids = int_array_param(params, "known_ids", "known_id")?;
+    let allowed = ids
+        .iter()
+        .map(|i| format!("[{i}]=true"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(format!(
+        r#"local allowed={{{allowed}}};local out=CivAIArray();for _,p in ipairs(PlayerManager.GetAliveMajors()) do local other=p:GetID();if allowed[other] and other~={actor} then for _,i in ipairs(CivAIEnactedItems({actor},other)) do i.counterparty=other;i.remaining_turns=i.duration-(Game.GetCurrentGameTurn()-i.enacted_turn);table.insert(out,i) end end end"#
+    ))
+}
+
+fn build_available_trade_terms_body(params: &Value) -> Result<Option<String>, String> {
+    let actor = req_i64(params.get("actor"), "actor")?;
+    let targets = int_array_param(params, "targets", "target")?;
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let cede_val = params
+        .get("cede_subtype")
+        .map(|v| req_i64(Some(v), "cede_subtype"))
+        .transpose()?
+        .unwrap_or(1);
+    let ret_val = params
+        .get("return_subtype")
+        .map(|v| req_i64(Some(v), "return_subtype"))
+        .transpose()?
+        .unwrap_or(0);
+    let city_transfer_val = params
+        .get("city_transfer_subtype")
+        .map(|v| req_i64(Some(v), "city_transfer_subtype"))
+        .transpose()?
+        .unwrap_or(2);
+    let people = join_i64(&targets);
+    Ok(Some(format!(
+        r#"local out=CivAIArray()
+local actor={actor}
+local defaultLuxuryDuration=30
+do
+ local okSp,spMult=pcall(function()
+  local gs=GameConfiguration and GameConfiguration.GetGameSpeedType and GameConfiguration.GetGameSpeedType()
+  local spRow=gs and GameInfo and GameInfo.GameSpeeds and GameInfo.GameSpeeds[gs]
+  return spRow and spRow.CostMultiplier
+ end)
+ if okSp and type(spMult)=='number' and spMult>0 then
+  defaultLuxuryDuration=math.max(1,math.floor(30*spMult/100+0.5))
+ end
 end
-print("CIVAI_JSON|"..CivAIEncode(out))"#,
-                join_i64(&rivals),
-                join_i64(&native_rivals),
-                opts.join(",")
-            );
+for _,other in ipairs({{{people}}}) do
+ local slots=CivAIArray()
+ local works={{[actor]={{}},[other]={{}}}}
+ local hasAlliance=false
+ local draft=DealManager.GetWorkingDeal(DealDirection.OUTGOING,actor,other)
+ for _,payer in ipairs({{actor,other}}) do
+  local recipient=payer==actor and other or actor
+  for _,kind in ipairs({{DealItemTypes.GOLD,DealItemTypes.RESOURCES,DealItemTypes.FAVOR,DealItemTypes.AGREEMENTS,DealItemTypes.CITIES,DealItemTypes.GREATWORK,DealItemTypes.CAPTIVE}}) do
+   if kind~=nil then
+   for _,entry in ipairs(DealManager.GetPossibleDealItems(payer,recipient,kind,draft) or {{}}) do
+    local needsSlot=kind==DealItemTypes.GREATWORK and entry.IsValid==false and entry.ValidationResult==DealValidationResult.MISSING_DEPENDENCY
+    local needsSub=kind==DealItemTypes.AGREEMENTS and (entry.SubType==DealAgreementTypes.ALLIANCE or entry.SubType==DealAgreementTypes.JOINT_WAR or entry.SubType==DealAgreementTypes.THIRD_PARTY_WAR or entry.SubType==DealAgreementTypes.RESEARCH_AGREEMENT) and (entry.IsValid~=false or entry.ValidationResult==DealValidationResult.MISSING_DEPENDENCY)
+    if needsSub or ((entry.IsValid~=false or needsSlot) and type(entry.Duration)=='number' and type(entry.MaxAmount)=='number') then
+     local duration,value,name,minimum,subtype=(type(entry.Duration)=='number' and entry.Duration or 0),-1,"Gold",nil,0
+     local holder,workObject,maxOverride=nil,nil,nil
+     if kind==DealItemTypes.RESOURCES then
+      local row=GameInfo.Resources[entry.ForType]
+      local use=row and GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[row.ResourceType] or nil
+      if row and row.ResourceClassType=='RESOURCECLASS_LUXURY' then
+       duration=(type(entry.Duration)=='number' and entry.Duration>0) and math.floor(entry.Duration) or defaultLuxuryDuration
+      elseif row and row.ResourceClassType=='RESOURCECLASS_STRATEGIC' and use and use.Accumulate then
+       duration=0
+       local capMax=math.floor(entry.MaxAmount)
+       local okCap,recCap,recAmt=pcall(function() local rr=Players[recipient]:GetResources(); return rr:GetResourceStockpileCap(row.ResourceType),rr:GetResourceAmount(row.Index) end)
+       if okCap and type(recCap)=='number' and type(recAmt)=='number' then capMax=math.min(capMax,math.max(0,math.floor(recCap-recAmt))) end
+       if capMax>0 and draft then
+        local okProbe,probeMax=pcall(function()
+         local tmp=draft:AddItemOfType(DealItemTypes.RESOURCES,payer); if not tmp then return capMax end
+         local tid=tmp:GetID(); local okM,m=pcall(function()tmp:SetDuration(0);tmp:SetValueType(row.Index);return tmp:GetMaxAmount()end)
+         pcall(function()draft:RemoveItemByID(tid)end); return okM and m or capMax
+        end)
+        if okProbe and type(probeMax)=='number' then capMax=math.min(capMax,math.max(0,math.floor(probeMax))) end
+       end
+       maxOverride=capMax
+      else duration=nil end
+      if row then value=row.Index;name=row.ResourceType end
+     elseif kind==DealItemTypes.FAVOR then
+      name="Diplomatic Favor"; if duration~=0 then duration=nil end
+     elseif kind==DealItemTypes.AGREEMENTS then
+      name="Open Borders";minimum=0;subtype=entry.SubType
+      if subtype==DealAgreementTypes.OPEN_BORDERS then
+       if duration<=0 or entry.ForType~=-1 or entry.MaxAmount~=0 then duration=nil end
+      elseif subtype==DealAgreementTypes.ALLIANCE or subtype==DealAgreementTypes.JOINT_WAR or subtype==DealAgreementTypes.THIRD_PARTY_WAR or subtype==DealAgreementTypes.RESEARCH_AGREEMENT then
+       duration=nil
+       if subtype==DealAgreementTypes.THIRD_PARTY_WAR or payer==actor then
+        local agLabel=(subtype==DealAgreementTypes.ALLIANCE and "Alliance") or (subtype==DealAgreementTypes.JOINT_WAR and "Joint War") or (subtype==DealAgreementTypes.RESEARCH_AGREEMENT and "Research Agreement") or "Third-Party War"
+        local okAg,agEntries=pcall(DealManager.GetPossibleDealItems,payer,recipient,DealItemTypes.AGREEMENTS,subtype,draft)
+        if okAg and type(agEntries)=='table' then
+         for _,subEntry in ipairs(agEntries) do
+          if subEntry.IsValid~=false and type(subEntry.ForType)=='number' and subEntry.ForType~=-1 then
+           local dur=type(subEntry.Duration)=='number' and subEntry.Duration or 0
+           if subtype~=DealAgreementTypes.RESEARCH_AGREEMENT or dur>0 then
+            local label=subEntry.ForTypeName or (subEntry.ForTypeDisplayName and Locale.Lookup(subEntry.ForTypeDisplayName)) or tostring(subEntry.ForType)
+            if subtype==DealAgreementTypes.ALLIANCE then local aRow=GameInfo.Alliances[subEntry.ForType]; label=subEntry.ForTypeName or (aRow and aRow.AllianceType) or label; hasAlliance=true
+            elseif subtype==DealAgreementTypes.JOINT_WAR or subtype==DealAgreementTypes.THIRD_PARTY_WAR then
+             local tcfg=PlayerConfigurations[subEntry.ForType]; local tciv=tcfg and tcfg:GetCivilizationTypeName() or nil
+             local tdisp=subEntry.ForTypeDisplayName and Locale.Lookup(subEntry.ForTypeDisplayName) or nil
+             label=(tciv or tdisp or tostring(subEntry.ForType)).." (p"..tostring(subEntry.ForType)..")"
+             local wt=subEntry.Parameters and subEntry.Parameters.WarType; local wRow=wt~=nil and GameInfo.Wars[wt] or nil
+             if wRow and wRow.WarType then label=label.." ["..tostring(wRow.WarType).."]" end
+            end
+            local agSlot={{type=DealItemTypes.AGREEMENTS,subtype=subtype,from=payer,duration=dur,value_type=subEntry.ForType,minimum=0,maximum=0,name=agLabel..": "..tostring(label)}}
+            if subEntry.Parameters and subEntry.Parameters.WarType~=nil then agSlot.war_type=subEntry.Parameters.WarType end
+            slots[#slots+1]=agSlot
+           end
+          end
+         end
+        end
+       end
+      else duration=nil end
+     elseif kind==DealItemTypes.CITIES then
+      subtype=entry.SubType;value=entry.ForType;minimum=0
+      local cityOwner=subtype=={cede_val} and recipient or payer
+      local city=type(value)=='number' and Players[cityOwner]:GetCities():FindID(value)
+      if not city or duration~=0 or entry.MaxAmount~=0 then duration=nil
+      elseif subtype=={cede_val} and city:IsOccupied() and city:GetOwnerBeforeOccupation()==payer then
+       holder=recipient; name="Cede city at ("..city:GetX()..","..city:GetY()..") to its current occupant"
+       slots[#slots+1]={{type=kind,subtype={ret_val},from=holder,duration=0,value_type=value,minimum=0,maximum=0,holder=holder,name="Return city at ("..city:GetX()..","..city:GetY()..") to its pre-occupation owner"}}
+      elseif subtype=={city_transfer_val} and not city:IsOccupied() then name="City at ("..city:GetX()..","..city:GetY()..")"
+      else duration=nil end
+     elseif kind==DealItemTypes.GREATWORK then
+      subtype=entry.ForTypeDescriptionID;value=entry.ForType;minimum=0
+      local work=type(subtype)=='number' and GameInfo.GreatWorks[subtype]
+      if not work or type(value)~='number' or value<0 or duration~=0 or entry.MaxAmount~=0 then duration=nil
+      else name=work.GreatWorkType;workObject=work.GreatWorkObjectType end
+     elseif DealItemTypes.CAPTIVE and kind==DealItemTypes.CAPTIVE then
+      subtype=0;value=entry.ForType;minimum=0
+      if type(value)~='number' or value<0 or duration~=0 then duration=nil
+      else
+       local disp=entry.ForTypeDisplayName and Locale.Lookup(entry.ForTypeDisplayName) or entry.ForTypeName or ("Spy #"..tostring(value))
+       name="Captured Spy: "..tostring(disp)
+      end
+     end
+     local maximum=maxOverride~=nil and maxOverride or (type(entry.MaxAmount)=='number' and math.floor(entry.MaxAmount) or -1)
+     if duration and duration>=0 and maximum>=(minimum or 1) then
+      local slot={{type=kind,subtype=subtype,from=payer,duration=duration,value_type=value,minimum=minimum,maximum=maximum,name=name,holder=holder}}
+      if workObject then slot.work_object=workObject; slot.needs_slot=needsSlot or nil; works[payer][#works[payer]+1]=slot end
+      if not needsSlot then slots[#slots+1]=slot end
+     end
+    end
+   end
+   end
+  end
+ end
+ if not hasAlliance and DealAgreementTypes.ALLIANCE and GameInfo.DiplomaticActions_XP1 then
+  local okAl,aDip=pcall(function()return Players[actor]:GetDiplomacy()end)
+  if okAl and aDip then
+   for aAct in GameInfo.DiplomaticActions_XP1() do
+    if aAct.AllianceType then
+     local okV,valid=pcall(function()return aDip:IsDiplomaticActionValid(aAct.DiplomaticActionType,other,true)end)
+     if okV and valid==true then
+      local aRow=GameInfo.Alliances[aAct.AllianceType]; local aHash=(aRow and aRow.Hash) or DB.MakeHash(aAct.AllianceType)
+      if type(aHash)=='number' and aHash~=-1 then
+       slots[#slots+1]={{type=DealItemTypes.AGREEMENTS,subtype=DealAgreementTypes.ALLIANCE,from=actor,duration=0,value_type=aHash,minimum=0,maximum=0,name="Alliance: "..tostring(aAct.AllianceType)}}
+      end
+     end
+    end
+   end
+  end
+ end
+ local canDemand=false
+ if GameInfo.DiplomaticActions and GameInfo.DiplomaticActions["DIPLOACTION_DEMAND_TRIBUTE"] then
+  local okDem,demRes=pcall(function()return Players[actor]:GetDiplomacy():IsDiplomaticActionValid("DIPLOACTION_DEMAND_TRIBUTE",other,true)end)
+  if okDem and demRes==true then canDemand=true end
+ end
+ out[#out+1]={{target=other,slots=slots,work_exchanges=CivAIGreatWorkExchanges(works,actor,other),can_demand=canDemand}}
+end"#
+    )))
+}
+
+/// Execute up to 4 `InGame` enrichment queries (`diplomacy_details`, `enacted_contracts`,
+/// `human_deal_session`, `available_trade_terms`) in ONE FireTuner round-trip.
+pub fn run_enrichment_ig_bundle(
+    t: &mut dyn TunerExec,
+    game_id: &str,
+    human: i64,
+    actor: i64,
+    diplomacy_params: Option<&Value>,
+    enacted_params: Option<&Value>,
+    include_human_session: bool,
+    trade_terms_params: Option<&Value>,
+) -> Result<Map<String, Value>, String> {
+    let ser = lua_text("serialization.lua")?;
+    let guard = guard_lua(game_id, human)?;
+    let mut lua = format!("{guard}{ser}");
+    if enacted_params.is_some() {
+        lua.push_str(TRADE_ITEMS_LUA);
+        lua.push_str(ENACTED_ITEMS_LUA);
+    }
+    let trade_body = match trade_terms_params {
+        Some(p) => build_available_trade_terms_body(p)?,
+        None => None,
+    };
+    if trade_body.is_some() {
+        lua.push_str(GREAT_WORK_SLOTS_LUA);
+        lua.push_str(GREAT_WORK_EXCHANGES_LUA);
+    }
+    lua.push_str("\nlocal _bundle={}\n");
+    if let Some(dp) = diplomacy_params {
+        let b = build_diplomacy_details_body(dp)?;
+        lua.push_str(&format!(
+            "do local ok,res=pcall(function()\n{b}\nreturn out end); if ok then _bundle.diplomacy_details=res end end\n"
+        ));
+    }
+    if let Some(ep) = enacted_params {
+        let b = build_enacted_contracts_body(ep)?;
+        lua.push_str(&format!(
+            "do local ok,res=pcall(function()\n{b}\nreturn out end); if ok then _bundle.enacted_contracts=res end end\n"
+        ));
+    }
+    if include_human_session {
+        if (0..62).contains(&human) {
+            lua.push_str(&format!(
+                "do local ok,res=pcall(function() return {{id=DiplomacyManager.FindOpenSessionID({actor},{human}),pending=DealManager.HasPendingDeal({actor},{human})}} end); if ok then _bundle.human_deal_session=res end end\n"
+            ));
+        } else {
+            lua.push_str("_bundle.human_deal_session={id=nil,pending=false}\n");
+        }
+    }
+    if let Some(tb) = trade_body {
+        lua.push_str(&format!(
+            "do local ok,res=pcall(function()\n{tb}\nreturn out end); if ok then _bundle.available_trade_terms=res end end\n"
+        ));
+    }
+    lua.push_str(r#"print("CIVAI_JSON|"..CivAIEncode(_bundle))"#);
+    let blob = read_blob(&t.execute(&lua, "InGame")?)?;
+    Ok(blob.as_object().cloned().unwrap_or_default())
+}
+
+pub fn run_named_query(
+    t: &mut dyn TunerExec,
+    _hooks: Option<&mut (dyn NativeHooksApi + 'static)>,
+    query_name: &str,
+    params: &Value,
+) -> Result<Value, String> {
+    let ser = lua_text("serialization.lua")?;
+
+    match query_name {
+        "diplomacy_details" => {
+            let body = build_diplomacy_details_body(params)?;
+            let code = format!("{ser}{body}\nprint(\"CIVAI_JSON|\"..CivAIEncode(out))");
             read_blob(&t.execute(&code, "InGame")?)
         }
 
@@ -2051,15 +2783,9 @@ print("CIVAI_JSON|"..CivAIEncode({{turn_active=actor:IsTurnActive(),peers=out}})
                 req_str(params.get("game_id"), "game_id")?,
                 req_i64(params.get("human"), "human")?,
             )?;
-            let actor = req_i64(params.get("actor"), "actor")?;
-            let ids = int_array_param(params, "known_ids", "known_id")?;
-            let allowed = ids
-                .iter()
-                .map(|i| format!("[{i}]=true"))
-                .collect::<Vec<_>>()
-                .join(",");
+            let body = build_enacted_contracts_body(params)?;
             let code = format!(
-                r#"{guard}{ser}{TRADE_ITEMS_LUA}{ENACTED_ITEMS_LUA}local allowed={{{allowed}}};local out=CivAIArray();for _,p in ipairs(PlayerManager.GetAliveMajors()) do local other=p:GetID();if allowed[other] and other~={actor} then for _,i in ipairs(CivAIEnactedItems({actor},other)) do i.counterparty=other;i.remaining_turns=i.duration-(Game.GetCurrentGameTurn()-i.enacted_turn);table.insert(out,i) end end end;print("CIVAI_JSON|"..CivAIEncode(out))"#
+                "{guard}{ser}{TRADE_ITEMS_LUA}{ENACTED_ITEMS_LUA}{body};print(\"CIVAI_JSON|\"..CivAIEncode(out))"
             );
             read_blob(&t.execute(&code, "InGame")?)
         }
@@ -2069,173 +2795,13 @@ print("CIVAI_JSON|"..CivAIEncode({{turn_active=actor:IsTurnActive(),peers=out}})
                 req_str(params.get("game_id"), "game_id")?,
                 req_i64(params.get("human"), "human")?,
             )?;
-            let actor = req_i64(params.get("actor"), "actor")?;
-            let targets = int_array_param(params, "targets", "target")?;
-            if targets.is_empty() {
+            let Some(body) = build_available_trade_terms_body(params)? else {
                 return Ok(json!([]));
-            }
-            let cede_val = params
-                .get("cede_subtype")
-                .map(|v| req_i64(Some(v), "cede_subtype"))
-                .transpose()?
-                .unwrap_or(1);
-            let ret_val = params
-                .get("return_subtype")
-                .map(|v| req_i64(Some(v), "return_subtype"))
-                .transpose()?
-                .unwrap_or(0);
-            let city_transfer_val = params
-                .get("city_transfer_subtype")
-                .map(|v| req_i64(Some(v), "city_transfer_subtype"))
-                .transpose()?
-                .unwrap_or(2);
-            let people = join_i64(&targets);
-            let body = format!(
-                r#"{guard}{ser}{GREAT_WORK_SLOTS_LUA}{GREAT_WORK_EXCHANGES_LUA}
-local out=CivAIArray()
-local actor={actor}
-local defaultLuxuryDuration=30
-do
- local okSp,spMult=pcall(function()
-  local gs=GameConfiguration and GameConfiguration.GetGameSpeedType and GameConfiguration.GetGameSpeedType()
-  local spRow=gs and GameInfo and GameInfo.GameSpeeds and GameInfo.GameSpeeds[gs]
-  return spRow and spRow.CostMultiplier
- end)
- if okSp and type(spMult)=='number' and spMult>0 then
-  defaultLuxuryDuration=math.max(1,math.floor(30*spMult/100+0.5))
- end
-end
-for _,other in ipairs({{{people}}}) do
- local slots=CivAIArray()
- local works={{[actor]={{}},[other]={{}}}}
- local hasAlliance=false
- local draft=DealManager.GetWorkingDeal(DealDirection.OUTGOING,actor,other)
- for _,payer in ipairs({{actor,other}}) do
-  local recipient=payer==actor and other or actor
-  for _,kind in ipairs({{DealItemTypes.GOLD,DealItemTypes.RESOURCES,DealItemTypes.FAVOR,DealItemTypes.AGREEMENTS,DealItemTypes.CITIES,DealItemTypes.GREATWORK,DealItemTypes.CAPTIVE}}) do
-   if kind~=nil then
-   for _,entry in ipairs(DealManager.GetPossibleDealItems(payer,recipient,kind,draft) or {{}}) do
-    local needsSlot=kind==DealItemTypes.GREATWORK and entry.IsValid==false and entry.ValidationResult==DealValidationResult.MISSING_DEPENDENCY
-    local needsSub=kind==DealItemTypes.AGREEMENTS and (entry.SubType==DealAgreementTypes.ALLIANCE or entry.SubType==DealAgreementTypes.JOINT_WAR or entry.SubType==DealAgreementTypes.THIRD_PARTY_WAR or entry.SubType==DealAgreementTypes.RESEARCH_AGREEMENT) and (entry.IsValid~=false or entry.ValidationResult==DealValidationResult.MISSING_DEPENDENCY)
-    if needsSub or ((entry.IsValid~=false or needsSlot) and type(entry.Duration)=='number' and type(entry.MaxAmount)=='number') then
-     local duration,value,name,minimum,subtype=(type(entry.Duration)=='number' and entry.Duration or 0),-1,"Gold",nil,0
-     local holder,workObject,maxOverride=nil,nil,nil
-     if kind==DealItemTypes.RESOURCES then
-      local row=GameInfo.Resources[entry.ForType]
-      local use=row and GameInfo.Resource_Consumption and GameInfo.Resource_Consumption[row.ResourceType] or nil
-      if row and row.ResourceClassType=='RESOURCECLASS_LUXURY' then
-       duration=(type(entry.Duration)=='number' and entry.Duration>0) and math.floor(entry.Duration) or defaultLuxuryDuration
-      elseif row and row.ResourceClassType=='RESOURCECLASS_STRATEGIC' and use and use.Accumulate then
-       duration=0
-       local capMax=math.floor(entry.MaxAmount)
-       local okCap,recCap,recAmt=pcall(function() local rr=Players[recipient]:GetResources(); return rr:GetResourceStockpileCap(row.ResourceType),rr:GetResourceAmount(row.Index) end)
-       if okCap and type(recCap)=='number' and type(recAmt)=='number' then capMax=math.min(capMax,math.max(0,math.floor(recCap-recAmt))) end
-       if capMax>0 and draft then
-        local okProbe,probeMax=pcall(function()
-         local tmp=draft:AddItemOfType(DealItemTypes.RESOURCES,payer); if not tmp then return capMax end
-         local tid=tmp:GetID(); local okM,m=pcall(function()tmp:SetDuration(0);tmp:SetValueType(row.Index);return tmp:GetMaxAmount()end)
-         pcall(function()draft:RemoveItemByID(tid)end); return okM and m or capMax
-        end)
-        if okProbe and type(probeMax)=='number' then capMax=math.min(capMax,math.max(0,math.floor(probeMax))) end
-       end
-       maxOverride=capMax
-      else duration=nil end
-      if row then value=row.Index;name=row.ResourceType end
-     elseif kind==DealItemTypes.FAVOR then
-      name="Diplomatic Favor"; if duration~=0 then duration=nil end
-     elseif kind==DealItemTypes.AGREEMENTS then
-      name="Open Borders";minimum=0;subtype=entry.SubType
-      if subtype==DealAgreementTypes.OPEN_BORDERS then
-       if duration<=0 or entry.ForType~=-1 or entry.MaxAmount~=0 then duration=nil end
-      elseif subtype==DealAgreementTypes.ALLIANCE or subtype==DealAgreementTypes.JOINT_WAR or subtype==DealAgreementTypes.THIRD_PARTY_WAR or subtype==DealAgreementTypes.RESEARCH_AGREEMENT then
-       duration=nil
-       if subtype==DealAgreementTypes.THIRD_PARTY_WAR or payer==actor then
-        local agLabel=(subtype==DealAgreementTypes.ALLIANCE and "Alliance") or (subtype==DealAgreementTypes.JOINT_WAR and "Joint War") or (subtype==DealAgreementTypes.RESEARCH_AGREEMENT and "Research Agreement") or "Third-Party War"
-        local okAg,agEntries=pcall(DealManager.GetPossibleDealItems,payer,recipient,DealItemTypes.AGREEMENTS,subtype,draft)
-        if okAg and type(agEntries)=='table' then
-         for _,subEntry in ipairs(agEntries) do
-          if subEntry.IsValid~=false and type(subEntry.ForType)=='number' and subEntry.ForType~=-1 then
-           local dur=type(subEntry.Duration)=='number' and subEntry.Duration or 0
-           if subtype~=DealAgreementTypes.RESEARCH_AGREEMENT or dur>0 then
-            local label=subEntry.ForTypeName or (subEntry.ForTypeDisplayName and Locale.Lookup(subEntry.ForTypeDisplayName)) or tostring(subEntry.ForType)
-            if subtype==DealAgreementTypes.ALLIANCE then local aRow=GameInfo.Alliances[subEntry.ForType]; label=subEntry.ForTypeName or (aRow and aRow.AllianceType) or label; hasAlliance=true
-            elseif subtype==DealAgreementTypes.JOINT_WAR or subtype==DealAgreementTypes.THIRD_PARTY_WAR then
-             local tcfg=PlayerConfigurations[subEntry.ForType]; local tciv=tcfg and tcfg:GetCivilizationTypeName() or nil
-             local tdisp=subEntry.ForTypeDisplayName and Locale.Lookup(subEntry.ForTypeDisplayName) or nil
-             label=(tciv or tdisp or tostring(subEntry.ForType)).." (p"..tostring(subEntry.ForType)..")"
-             local wt=subEntry.Parameters and subEntry.Parameters.WarType; local wRow=wt~=nil and GameInfo.Wars[wt] or nil
-             if wRow and wRow.WarType then label=label.." ["..tostring(wRow.WarType).."]" end
-            end
-            local agSlot={{type=DealItemTypes.AGREEMENTS,subtype=subtype,from=payer,duration=dur,value_type=subEntry.ForType,minimum=0,maximum=0,name=agLabel..": "..tostring(label)}}
-            if subEntry.Parameters and subEntry.Parameters.WarType~=nil then agSlot.war_type=subEntry.Parameters.WarType end
-            slots[#slots+1]=agSlot
-           end
-          end
-         end
-        end
-       end
-      else duration=nil end
-     elseif kind==DealItemTypes.CITIES then
-      subtype=entry.SubType;value=entry.ForType;minimum=0
-      local cityOwner=subtype=={cede_val} and recipient or payer
-      local city=type(value)=='number' and Players[cityOwner]:GetCities():FindID(value)
-      if not city or duration~=0 or entry.MaxAmount~=0 then duration=nil
-      elseif subtype=={cede_val} and city:IsOccupied() and city:GetOwnerBeforeOccupation()==payer then
-       holder=recipient; name="Cede city at ("..city:GetX()..","..city:GetY()..") to its current occupant"
-       slots[#slots+1]={{type=kind,subtype={ret_val},from=holder,duration=0,value_type=value,minimum=0,maximum=0,holder=holder,name="Return city at ("..city:GetX()..","..city:GetY()..") to its pre-occupation owner"}}
-      elseif subtype=={city_transfer_val} and not city:IsOccupied() then name="City at ("..city:GetX()..","..city:GetY()..")"
-      else duration=nil end
-     elseif kind==DealItemTypes.GREATWORK then
-      subtype=entry.ForTypeDescriptionID;value=entry.ForType;minimum=0
-      local work=type(subtype)=='number' and GameInfo.GreatWorks[subtype]
-      if not work or type(value)~='number' or value<0 or duration~=0 or entry.MaxAmount~=0 then duration=nil
-      else name=work.GreatWorkType;workObject=work.GreatWorkObjectType end
-     elseif DealItemTypes.CAPTIVE and kind==DealItemTypes.CAPTIVE then
-      subtype=0;value=entry.ForType;minimum=0
-      if type(value)~='number' or value<0 or duration~=0 then duration=nil
-      else
-       local disp=entry.ForTypeDisplayName and Locale.Lookup(entry.ForTypeDisplayName) or entry.ForTypeName or ("Spy #"..tostring(value))
-       name="Captured Spy: "..tostring(disp)
-      end
-     end
-     local maximum=maxOverride~=nil and maxOverride or (type(entry.MaxAmount)=='number' and math.floor(entry.MaxAmount) or -1)
-     if duration and duration>=0 and maximum>=(minimum or 1) then
-      local slot={{type=kind,subtype=subtype,from=payer,duration=duration,value_type=value,minimum=minimum,maximum=maximum,name=name,holder=holder}}
-      if workObject then slot.work_object=workObject; slot.needs_slot=needsSlot or nil; works[payer][#works[payer]+1]=slot end
-      if not needsSlot then slots[#slots+1]=slot end
-     end
-    end
-   end
-   end
-  end
- end
- if not hasAlliance and DealAgreementTypes.ALLIANCE and GameInfo.DiplomaticActions_XP1 then
-  local okAl,aDip=pcall(function()return Players[actor]:GetDiplomacy()end)
-  if okAl and aDip then
-   for aAct in GameInfo.DiplomaticActions_XP1() do
-    if aAct.AllianceType then
-     local okV,valid=pcall(function()return aDip:IsDiplomaticActionValid(aAct.DiplomaticActionType,other,true)end)
-     if okV and valid==true then
-      local aRow=GameInfo.Alliances[aAct.AllianceType]; local aHash=(aRow and aRow.Hash) or DB.MakeHash(aAct.AllianceType)
-      if type(aHash)=='number' and aHash~=-1 then
-       slots[#slots+1]={{type=DealItemTypes.AGREEMENTS,subtype=DealAgreementTypes.ALLIANCE,from=actor,duration=0,value_type=aHash,minimum=0,maximum=0,name="Alliance: "..tostring(aAct.AllianceType)}}
-      end
-     end
-    end
-   end
-  end
- end
- local canDemand=false
- if GameInfo.DiplomaticActions and GameInfo.DiplomaticActions["DIPLOACTION_DEMAND_TRIBUTE"] then
-  local okDem,demRes=pcall(function()return Players[actor]:GetDiplomacy():IsDiplomaticActionValid("DIPLOACTION_DEMAND_TRIBUTE",other,true)end)
-  if okDem and demRes==true then canDemand=true end
- end
- out[#out+1]={{target=other,slots=slots,work_exchanges=CivAIGreatWorkExchanges(works,actor,other),can_demand=canDemand}}
-end
-print("CIVAI_JSON|"..CivAIEncode(out))
-"#
+            };
+            let code = format!(
+                "{guard}{ser}{GREAT_WORK_SLOTS_LUA}{GREAT_WORK_EXCHANGES_LUA}\n{body}\nprint(\"CIVAI_JSON|\"..CivAIEncode(out))"
             );
-            read_blob(&t.execute(&body, "InGame")?)
+            read_blob(&t.execute(&code, "InGame")?)
         }
 
         "trade_pair_state" => {
@@ -3038,5 +3604,197 @@ mod tests {
         assert!(t.captured_lua.contains("GameInfo.GameSpeeds"));
         assert!(t.captured_lua.contains("CostMultiplier"));
         assert!(t.captured_lua.contains("30*spMult/100+0.5"));
+    }
+
+    #[test]
+    fn snapshot_observe_ex_delta_mirror_tracks_gc_and_ingame_city_overlays() {
+        clear_property_cache();
+        struct DeltaMockTuner {
+            st: BTreeMap<i32, String>,
+            step: usize,
+            calls: Vec<(String, String)>,
+        }
+        impl TunerExec for DeltaMockTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                lua: &str,
+                context: &str,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<Vec<String>, String> {
+                self.calls.push((context.to_string(), lua.to_string()));
+                if context == "GameCore_Tuner" {
+                    self.step += 1;
+                    let payload = if self.step == 1 {
+                        json!({
+                            "game_id": "CivAI_delta_1",
+                            "game_seed": 42,
+                            "player_id": 1,
+                            "human_player_id": 0,
+                            "turn": 15,
+                            "map": [
+                                {"index": 0, "x": 1, "y": 1, "terrain": "TERRAIN_PLAINS", "visible": true, "units": []},
+                                {"index": 1, "x": 2, "y": 1, "terrain": "TERRAIN_GRASS", "visible": true, "units": [], "city": {"owner": 2, "id": 10, "name": "CityA", "population": 4}}
+                            ],
+                            "map_is_delta": false,
+                            "map_base_seq": 0,
+                            "map_seq": 1,
+                            "map_total": 2,
+                            "units": [],
+                            "cities": [],
+                            "capabilities": {},
+                            "warnings": [],
+                            "_core_resources": {"player": 1, "resources": [{"type": "RESOURCE_IRON", "index": 1, "hash": 1, "name": "Iron", "class": "RESOURCECLASS_STRATEGIC", "accumulates": true, "revealed_by_tech": true, "amount": 10}]}
+                        })
+                    } else {
+                        // Step 2: GameCore saw zero tile changes, so Lua returns empty delta!
+                        json!({
+                            "game_id": "CivAI_delta_1",
+                            "game_seed": 42,
+                            "player_id": 1,
+                            "human_player_id": 0,
+                            "turn": 15,
+                            "map": [],
+                            "map_is_delta": true,
+                            "map_base_seq": 1,
+                            "map_seq": 2,
+                            "map_total": 2,
+                            "units": [],
+                            "cities": [],
+                            "capabilities": {},
+                            "warnings": [],
+                            "_core_resources": {"player": 1, "resources": [{"type": "RESOURCE_IRON", "index": 1, "hash": 1, "name": "Iron", "class": "RESOURCECLASS_STRATEGIC", "accumulates": true, "revealed_by_tech": true, "amount": 10}]}
+                        })
+                    };
+                    return Ok(vec![format!("CIVAI_JSON|{payload}")]);
+                }
+                // InGame bundle: on step 2, city at (2,1) took outer_damage=35!
+                let outer_dmg = if self.step == 1 { 0 } else { 35 };
+                let ig = json!({
+                    "extra": {
+                        "units": [],
+                        "cities": [],
+                        "visible_city_defenses": [
+                            {"x": 2, "y": 1, "garrison_damage": 0, "max_garrison_hp": 200, "outer_damage": outer_dmg, "max_outer_hp": 50, "defense_strength": 30, "besieged": false}
+                        ],
+                        "warnings": []
+                    },
+                    "extended": {
+                        "units": [],
+                        "cities": [],
+                        "visible_city_religions": [],
+                        "great_work_slots": [],
+                        "warnings": []
+                    },
+                    "player": {"religion": {}, "warnings": []},
+                    "ui_resources": {"player": 1, "resources": [{"type": "RESOURCE_IRON", "index": 1, "amount": 10, "exported": 0, "cap": 50, "reserved": 0, "accumulation_per_turn": 2, "import_per_turn": 0, "bonus_per_turn": 0, "unit_demand_per_turn": 0, "power_demand_per_turn": 0}]}
+                });
+                Ok(vec![format!("CIVAI_JSON|{ig}")])
+            }
+        }
+        let mut t = DeltaMockTuner {
+            st: BTreeMap::new(),
+            step: 0,
+            calls: Vec::new(),
+        };
+        // First observe: full map + fused resources (ONLY 2 FireTuner calls total!)
+        let s1 = snapshot_observe_ex(
+            &mut t,
+            None,
+            1,
+            SnapshotOptions {
+                for_interrupt: false,
+                snap_mode: "full_w1",
+                delta_map: true,
+                known_map_seq: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(t.calls.len(), 2, "fused GC+InGame snapshot must take only 2 FireTuner calls");
+        assert_eq!(s1["map_is_delta"], json!(false));
+        assert_eq!(s1["map_seq"], json!(1));
+        assert_eq!(s1["map"].as_array().unwrap().len(), 2);
+        assert_eq!(s1["map"][1]["city"]["outer_damage"], json!(0));
+        assert_eq!(s1["resource_inventory"][0]["type"], json!("RESOURCE_IRON"));
+
+        // Second observe with delta_map=true, known_map_seq=1:
+        // GameCore sent 0 tiles, but InGame outer_damage changed -> WS delta MUST contain ONLY the city tile!
+        let s2 = snapshot_observe_ex(
+            &mut t,
+            None,
+            1,
+            SnapshotOptions {
+                for_interrupt: false,
+                snap_mode: "fast_wave",
+                delta_map: true,
+                known_map_seq: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(t.calls.len(), 4);
+        assert_eq!(s2["map_is_delta"], json!(true));
+        assert_eq!(s2["map_base_seq"], json!(1));
+        assert_eq!(s2["map_seq"], json!(2));
+        assert_eq!(s2["map_total"], json!(2));
+        let delta_tiles = s2["map"].as_array().unwrap();
+        assert_eq!(delta_tiles.len(), 1);
+        assert_eq!(delta_tiles[0]["index"], json!(1));
+        assert_eq!(delta_tiles[0]["city"]["outer_damage"], json!(35));
+    }
+
+    #[test]
+    fn memory_get_multi_batches_keys_into_single_roundtrip_and_caches_hits() {
+        clear_property_cache();
+        struct MemTuner {
+            st: BTreeMap<i32, String>,
+            calls: usize,
+        }
+        impl TunerExec for MemTuner {
+            fn states(&self) -> &BTreeMap<i32, String> {
+                &self.st
+            }
+            fn execute_with_timeout(
+                &mut self,
+                lua: &str,
+                _context: &str,
+                _timeout: Option<std::time::Duration>,
+            ) -> Result<Vec<String>, String> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    assert!(lua.contains("CIVAI_DEAL_JOURNAL_V1"));
+                    assert!(lua.contains("CIVAI_DIPLOMACY_V1"));
+                    return Ok(vec![
+                        r#"CIVAI_JSON|{"CIVAI_DEAL_JOURNAL_V1":{"hit":false,"value":"{\"j\":1}"},"CIVAI_DIPLOMACY_V1":{"hit":false,"value":null}}"#.to_string(),
+                    ]);
+                }
+                // Second call: both keys report hit=true without returning raw payload!
+                Ok(vec![
+                    r#"CIVAI_JSON|{"CIVAI_DEAL_JOURNAL_V1":{"hit":true},"CIVAI_DIPLOMACY_V1":{"hit":true}}"#.to_string(),
+                ])
+            }
+        }
+        let mut t = MemTuner {
+            st: BTreeMap::new(),
+            calls: 0,
+        };
+        let keys = ["CIVAI_DEAL_JOURNAL_V1", "CIVAI_DIPLOMACY_V1"];
+        let r1 = memory_get_multi(&mut t, "CivAI_mem_test", 0, &keys).unwrap();
+        assert_eq!(t.calls, 1);
+        assert_eq!(r1["CIVAI_DEAL_JOURNAL_V1"], json!("{\"j\":1}"));
+        assert_eq!(r1["CIVAI_DIPLOMACY_V1"], Value::Null);
+
+        let r2 = memory_get_multi(&mut t, "CivAI_mem_test", 0, &keys).unwrap();
+        assert_eq!(t.calls, 2);
+        assert_eq!(r2["CIVAI_DEAL_JOURNAL_V1"], json!("{\"j\":1}"));
+        assert_eq!(r2["CIVAI_DIPLOMACY_V1"], Value::Null);
+    }
+
+    #[test]
+    fn action_receipt_property_is_readable_only() {
+        assert!(valid_read_prop_key("CIVAI_ACTION_int-t58-p2-255448-0").is_ok());
+        assert!(valid_write_prop_key("CIVAI_ACTION_int-t58-p2-255448-0").is_err());
+        assert!(valid_read_prop_key("ARBITRARY_KEY").is_err());
     }
 }

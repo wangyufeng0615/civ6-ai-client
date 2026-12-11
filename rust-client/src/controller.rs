@@ -1933,6 +1933,10 @@ impl DesktopController {
                             ws.close();
                             break Ok(());
                         }
+                        let ch_cb = Arc::clone(&ch);
+                        crate::native_hooks::set_human_turn_end_callback(Some(Arc::new(move || {
+                            ch_cb.notify_human_turn_ended();
+                        })));
                         g.ws_close = Some(ch);
                     }
                     let was_balance_paused = this
@@ -1999,8 +2003,12 @@ impl DesktopController {
                             this.spectator.push(ev);
                         },
                     ) {
-                        Ok(()) => break Ok(()),
+                        Ok(()) => {
+                            crate::native_hooks::set_human_turn_end_callback(None);
+                            break Ok(());
+                        }
                         Err(err) => {
+                            crate::native_hooks::set_human_turn_end_callback(None);
                             {
                                 let mut g = this.inner.lock().unwrap();
                                 g.ws_close = None;

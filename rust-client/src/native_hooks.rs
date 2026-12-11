@@ -318,6 +318,24 @@ where
     }
 }
 
+static HUMAN_TURN_END_CB: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+
+pub fn set_human_turn_end_callback(cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let lock = HUMAN_TURN_END_CB.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = cb;
+    }
+}
+
+fn fire_human_turn_ended() {
+    if let Some(lock) = HUMAN_TURN_END_CB.get() {
+        let cb_opt = lock.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb_opt {
+            cb();
+        }
+    }
+}
+
 struct ScriptEventState {
     rpc_results: Mutex<HashMap<String, Result<Value, String>>>,
     rpc_cv: Condvar,
@@ -409,6 +427,8 @@ fn handle_script_message_json(state: &ScriptEventState, raw: &str) {
                     crate::diag::append_log(&format!(
                         "[airbag] caught GameCore read-only AV rva={rva} op={op} addr={addr} (recovered cleanly to Lua pcall)"
                     ));
+                } else if ev == "human_turn_ended" {
+                    fire_human_turn_ended();
                 } else if ev == "context_invalidated" {
                     let reason = payload
                         .get("reason")

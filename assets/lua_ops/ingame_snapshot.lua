@@ -741,6 +741,19 @@ for _,c in p:GetCities():Members()do
   pcall(function() for _ in c:GetDistricts():Members() do distN=distN+1 end end)
   local curPItem=(hasQueue and #rows>0) and tostring(rows[1].item or '') or ''
   local cpSig=pid..':'..c:GetID()..':'..(pTurnActive and '1' or '0')..':'..curPItem..':'..(hasQueue and #rows or 0)..':'..c:GetPopulation()..':'..ownedPlotsN..':'..distN
+  -- Read placement candidates only for an empty queue or a single item
+  -- finishing next turn. The active turn still rebuilds and verifies legality.
+  local readPlacement=pTurnActive
+  if not readPlacement and snapMode=='offturn_spec' and hasQueue then
+    readPlacement=#rows==0
+    if #rows==1 then
+      local qItem=GameInfo.Units[curPItem] or GameInfo.Buildings[curPItem] or GameInfo.Projects[curPItem]
+      if qItem then
+        local okLeft,left=pcall(queue.GetTurnsLeft,queue,qItem.Hash)
+        readPlacement=okLeft and left==1
+      end
+    end
+  end
   local cachedProd=cityProdCache[cpSig]
   if cachedProd and snapMode=='fast_wave' and hasQueue and #rows>0 then
     item.production_options=cachedProd
@@ -769,7 +782,7 @@ for _,c in p:GetCities():Members()do
         end
         if category.kind=='DISTRICT' or (category.kind=='BUILDING' and row.IsWonder) then
           entry.placement_required=not queue:HasBeenPlaced(row.Hash)
-          if entry.placement_required and pTurnActive then
+          if entry.placement_required and readPlacement then
             local success,results=pcall(CityManager.GetOperationTargets,c,CityOperationTypes.BUILD,params)
             if success and type(results)=='table' then
               entry.placement_targets=arr()

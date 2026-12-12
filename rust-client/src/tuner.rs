@@ -214,18 +214,24 @@ impl Tuner {
     }
 
     pub fn refresh_states(&mut self) -> Result<(), String> {
-        for _ in 0..4 {
-            self.send_frame(4, "LSQ:")?;
-            let (_, msg) = self.recv_frame(Duration::from_secs(8))?;
+        // A live session can interleave Lua output and state-change pushes with LSQ.
+        // Consume the matching reply under one deadline instead of sleeping and
+        // discarding the reply whenever an unrelated frame arrives first.
+        self.send_frame(4, "LSQ:")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let left = deadline.checked_duration_since(Instant::now())
+                .ok_or_else(|| "FireTuner timed out reading Lua states".to_string())?;
+            let (_, msg) = self.recv_frame(left)?;
+            if msg.starts_with('O') || msg.starts_with('L') {
+                continue;
+            }
             let map = parse_states(&msg);
             if !map.is_empty() {
                 self.states = map;
-                break;
+                return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(250));
-            self.drain(Duration::from_millis(15));
         }
-        Ok(())
     }
 
     fn state_index(&mut self, context: &str) -> Result<i32, String> {
@@ -385,6 +391,8 @@ mod tests {
 
             let (t2, m2) = read_client_frame(&mut sock);
             assert_eq!((t2, m2.as_str()), (4, "LSQ:"));
+            write_server_frame(&mut sock, -1, b"O\x00InGame: debug\x001\x00noise");
+            write_server_frame(&mut sock, -1, b"L\x000\x00Main State\x001\x00stale");
             // Exact real Civ 6 LSQ reply format (no `LSQ:` prefix, NUL-delimited pairs)
             write_server_frame(
                 &mut sock,

@@ -1535,7 +1535,14 @@ impl DesktopController {
             }
         };
 
-        let game = self.poll_game_once(true)?;
+        let was_ready = self.spectator.field("game")["status"] == "ingame_ready";
+        let mut game = self.poll_game_once(true)?;
+        // A freshly closed probe may still own the only socket. Retry only
+        // the read, never a start request, and require a fresh ready result.
+        if was_ready && game["status"] == "loading" {
+            thread::sleep(Duration::from_millis(150));
+            game = self.poll_game_once(true)?;
+        }
         if game.get("status").and_then(|v| v.as_str()) == Some("ruleset_unsupported") {
             return Err("当前存档不是「风云变幻」规则集，请开启全官方 DLC 的风云变幻单人存档后再开始托管".to_string());
         }

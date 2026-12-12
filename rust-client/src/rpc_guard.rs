@@ -71,7 +71,7 @@ pub const ALLOWED_NATIVE_OPS: &[&str] = &[
 pub type RpcResult = Result<Value, (String, String)>;
 pub type TunerFactory = Box<dyn Fn() -> Result<Box<dyn TunerExec>, String> + Send + Sync>;
 pub type HooksFactory = Box<
-    dyn Fn(u32, Vec<i32>, i32, bool, bool, bool, &str) -> Result<Box<dyn NativeHooksApi>, String>
+    dyn Fn(u32, Vec<i32>, i32, bool, bool, bool, &str, &mut dyn TunerExec) -> Result<Box<dyn NativeHooksApi>, String>
         + Send
         + Sync,
 >;
@@ -505,6 +505,33 @@ struct ArmedHooksConfig {
     world_congress: bool,
 }
 
+/// Every named read, including each part of a cross-context query, checks
+/// the live game scope before its first instruction. No remote code input.
+struct ScopedQuery<'a> {
+    inner: &'a mut dyn TunerExec,
+    human: i64,
+}
+
+impl TunerExec for ScopedQuery<'_> {
+    fn states(&self) -> &std::collections::BTreeMap<i32, String> {
+        self.inner.states()
+    }
+
+    fn execute_with_timeout(
+        &mut self,
+        code: &str,
+        context: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<String>, String> {
+        let guarded = format!(
+            "assert(not GameConfiguration.IsAnyMultiplayer(), 'Single player only');\
+             assert(Game.GetLocalPlayer()=={}, 'Human changed');\n{code}",
+            self.human,
+        );
+        self.inner.execute_with_timeout(&guarded, context, timeout)
+    }
+}
+
 struct RpcInner {
     hooks: Option<Box<dyn NativeHooksApi>>,
     hooks_cfg: Option<ArmedHooksConfig>,
@@ -536,8 +563,8 @@ impl ClientRPCHandler {
                 let t = Tuner::connect_default()?;
                 Ok(Box::new(t) as Box<dyn TunerExec>)
             }),
-            Box::new(|pid, players, human, dip, deals, wc, build| {
-                let h = NativeHooks::arm(pid, players, human, dip, deals, wc, build)?;
+            Box::new(|pid, players, human, dip, deals, wc, build, tuner| {
+                let h = NativeHooks::arm(pid, players, human, dip, deals, wc, build, tuner)?;
                 Ok(Box::new(h) as Box<dyn NativeHooksApi>)
             }),
         )
@@ -643,6 +670,27 @@ impl ClientRPCHandler {
             }
         }
         Ok(ctx)
+    }
+
+    // Only for ScopedQuery and memory calls (including cache hits), which
+    // assert live single-player and exact local seat in the same execution.
+    // Memory calls also verify save identity. No write retry on I/O loss.
+    fn inline_scope(&self, st: &mut RpcInner, actor: Option<i64>) -> Result<i64, (String, String)> {
+        let human = match st.human_player {
+            Some(id) if st.tuner.is_some() => {
+                if let Some(ref h) = st.hooks {
+                    h.check().map_err(rt_err)?;
+                }
+                i64::from(id)
+            }
+            _ => self.assert_single_player_and_nonhuman(st, None)?["human"]
+                .as_i64()
+                .ok_or_else(|| guard_err("Missing explicit local human player"))?,
+        };
+        if actor == Some(human) {
+            return Err(guard_err(format!("Refusing RPC targeting human player {human}")));
+        }
+        Ok(human)
     }
 
     pub fn handle(&self, method: &str, params: &Value) -> RpcResult {
@@ -937,8 +985,9 @@ impl ClientRPCHandler {
                 if let Some(mut old) = st.hooks.take() {
                     old.close();
                 }
-                // Release cached FireTuner socket so NativeHooks::arm can connect cleanly (Civ 6 single-client rule)
-                st.tuner = None;
+                // Civ 6 accepts one FireTuner connection. Keep the verified socket
+                // across precheck, binding and subsequent RPCs.
+                let tuner = self.ensure_tuner(st)?;
                 let h = (self.hooks_factory)(
                     pid,
                     players.clone(),
@@ -947,6 +996,7 @@ impl ClientRPCHandler {
                     deals,
                     wc,
                     &self.native_build,
+                    tuner,
                 )
                 .map_err(rt_err)?;
                 let mut dip_map = Map::new();
@@ -1025,10 +1075,7 @@ impl ClientRPCHandler {
                         .and_then(|v| v.as_i64())
                         .map(|n| n as i32)
                 };
-                self.assert_single_player_and_nonhuman(st, pcheck)?;
-                if st.tuner.is_none() {
-                    st.tuner = Some((self.tuner_factory)().map_err(rt_err)?);
-                }
+                let human = self.inline_scope(st, pcheck.map(i64::from))?;
                 let RpcInner { tuner, hooks, .. } = st;
                 let t = tuner.as_mut().unwrap().as_mut();
                 if let Some(b) = hooks.as_mut() {
@@ -1038,7 +1085,8 @@ impl ClientRPCHandler {
                     Some(b) => Some(&mut **b),
                     None => None,
                 };
-                let res = local_queries::run_named_query(t, h, qname, &qparams);
+                let mut scoped = ScopedQuery { inner: t, human };
+                let res = local_queries::run_named_query(&mut scoped, h, qname, &qparams);
                 if let Some(b) = hooks.as_mut() {
                     let _ = b.set_readonly_guard(false);
                 }
@@ -1046,8 +1094,7 @@ impl ClientRPCHandler {
             }
 
             "memory.get" => {
-                let ctx = self.assert_single_player_and_nonhuman(st, None)?;
-                let human = ctx["human"].as_i64().unwrap();
+                let human = self.inline_scope(st, None)?;
                 let gid = req_str(args.get("game_id"), "game_id").map_err(val_err)?;
                 let key = req_str(args.get("key"), "key").map_err(val_err)?;
                 let t = self.ensure_tuner(st)?;
@@ -1056,10 +1103,14 @@ impl ClientRPCHandler {
 
             "memory.cas_set" => {
                 let nhp = args.get("nonhuman_player").and_then(|v| v.as_i64());
-                let ctx = self.assert_single_player_and_nonhuman(st, nhp.map(|n| n as i32))?;
-                let human = ctx["human"].as_i64().unwrap();
+                let human = self.inline_scope(st, nhp)?;
                 let gid = req_str(args.get("game_id"), "game_id").map_err(val_err)?;
                 let key = req_str(args.get("key"), "key").map_err(val_err)?;
+                if key.starts_with("CIVAI_MEMORY_V1_PLAYER_")
+                    && !nhp.is_some_and(|actor| actor != human && actor >= 0 && key == format!("CIVAI_MEMORY_V1_PLAYER_{actor}"))
+                {
+                    return Err(guard_err("Memory key must match the nonhuman player"));
+                }
                 let prev = args.get("previous").and_then(|v| v.as_str());
                 let val = args.get("value").ok_or_else(|| val_err("Missing value"))?;
                 let t = self.ensure_tuner(st)?;
@@ -1076,11 +1127,21 @@ impl ClientRPCHandler {
                 let pre_ctx = self.assert_single_player_and_nonhuman(st, Some(player))?;
                 let human = pre_ctx["human"].as_i64().unwrap();
                 let pre_turn = pre_ctx.get("turn").and_then(|v| v.as_i64()).unwrap_or(0);
+                // Check ownership BEFORE writing the journal. Release alone is too late:
+                // an old finish can otherwise overwrite a newer turn's memory.
+                let status = st.hooks.as_mut().unwrap().status().map_err(rt_err)?;
+                let lease = &status["players"][player.to_string()];
+                if status["armed"] != true || !status["invalidated"].is_null()
+                    || generation <= 0 || lease["generation"].as_i64() != Some(generation)
+                    || lease["released"] != false || lease["native_pass"] == true
+                {
+                    return Err(guard_err("Stale or inactive turn.finish lease"));
+                }
                 let mut stored_val: Value = Value::Null;
                 if let Some(mw) = args.get("memory_write").and_then(|v| v.as_object()) {
                     let gid = req_str(mw.get("game_id"), "memory_write.game_id").map_err(val_err)?;
                     let key = req_str(mw.get("key"), "memory_write.key").map_err(val_err)?;
-                    if !key.starts_with("CIVAI_MEMORY_V1_PLAYER_") {
+                    if key != format!("CIVAI_MEMORY_V1_PLAYER_{player}") {
                         return Err(guard_err(format!("Forbidden save property in turn.finish: {key:?}")));
                     }
                     let nhp = mw
@@ -1487,9 +1548,75 @@ mod tests {
                     states: BTreeMap::new(),
                 }))
             }),
-            Box::new(|_, _, _, _, _, _, _| Err("not expected".into())),
+            Box::new(|_, _, _, _, _, _, _, _| Err("not expected".into())),
         );
         (g, spec)
+    }
+
+    #[test]
+    fn named_queries_check_the_live_scope_in_every_context() {
+        struct ReadProbe(BTreeMap<i32, String>, usize);
+        impl TunerExec for ReadProbe {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.0 }
+            fn execute_with_timeout(&mut self, code: &str, context: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                assert!(code.starts_with("assert(not GameConfiguration.IsAnyMultiplayer()"));
+                assert!(code.contains("assert(Game.GetLocalPlayer()==3,"));
+                assert!(code.ends_with("print(42)"));
+                self.1 += 1;
+                Ok(vec![context.into()])
+            }
+        }
+        let mut probe = ReadProbe(BTreeMap::new(), 0);
+        let mut scoped = ScopedQuery { inner: &mut probe, human: 3 };
+        assert_eq!(scoped.execute_gc("print(42)").unwrap(), vec!["GameCore_Tuner"]);
+        assert_eq!(scoped.execute("print(42)", "InGame").unwrap(), vec!["InGame"]);
+        assert_eq!(probe.1, 2);
+    }
+
+    #[test]
+    fn memory_scope_coalesces_context_but_checks_every_access_and_never_replays_writes() {
+        struct MemoryTuner {
+            states: BTreeMap<i32, String>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl TunerExec for MemoryTuner {
+            fn states(&self) -> &BTreeMap<i32, String> { &self.states }
+            fn execute_with_timeout(&mut self, code: &str, _: &str, _: Option<Duration>) -> Result<Vec<String>, String> {
+                let index = self.calls.fetch_add(1, Ordering::SeqCst);
+                if index == 0 {
+                    assert!(code.contains("is_multiplayer"));
+                    return Ok(vec![r#"CIVAI_JSON|{"human":0,"is_multiplayer":false}"#.into()]);
+                }
+                assert!(code.contains("Game.GetLocalPlayer()==0"));
+                assert!(code.contains("assert(not GameConfiguration.IsAnyMultiplayer()"));
+                assert!(code.contains("CIVAI_TEST_ID") && code.contains("CivAI_scope_test"));
+                if index == 1 {
+                    return Ok(vec![r#"CIVAI_JSON|{"value":"before"}"#.into()]);
+                }
+                if index == 2 {
+                    assert!(code.contains("CIVAI_PROP_HIT"));
+                    return Ok(vec!["CIVAI_PROP_HIT".into()]);
+                }
+                assert!(code.contains("not Players[1]:IsHuman()"));
+                assert!(code.contains("Concurrent save-state update"));
+                assert!(code.contains("Save-state readback mismatch"));
+                Err("Connection reset by peer".into())
+            }
+        }
+        let (guard, _) = make_guard(false, false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        guard.inner.lock().unwrap().tuner = Some(Box::new(MemoryTuner {
+            states: BTreeMap::new(), calls: calls.clone(),
+        }));
+        let mut args = json!({"game_id":"CivAI_scope_test","key":"CIVAI_MEMORY_V1_PLAYER_1",
+            "value":"after","previous":"before","nonhuman_player":0});
+        for _ in 0..2 {
+            assert_eq!(guard.handle("memory.get", &args).unwrap(), json!("before"));
+        }
+        assert_eq!(guard.handle("memory.cas_set", &args).unwrap_err().0, "RPCGuardError");
+        args["nonhuman_player"] = json!(1);
+        assert!(guard.handle("memory.cas_set", &args).unwrap_err().1.contains("reset"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -1597,7 +1724,7 @@ mod tests {
             crate::native_hooks::CURRENT_STEAM_BUILD,
             false,
             Box::new(|| Err("tuner down".into())),
-            Box::new(|_, _, _, _, _, _, _| Err("unused".into())),
+            Box::new(|_, _, _, _, _, _, _, _| Err("unused".into())),
         );
         guard.set_hooks_for_test(Box::new(MockHooks {
             disarmed: Arc::clone(&dis),
@@ -1662,7 +1789,7 @@ mod tests {
                     states: BTreeMap::new(),
                 }))
             }),
-            Box::new(|_, _, _, _, _, _, _| Err("unused".into())),
+            Box::new(|_, _, _, _, _, _, _, _| Err("unused".into())),
         );
         // Conn #1 fails game_context with "FireTuner closed" -> self-heals to Conn #2 ->
         // Conn #2 fails scoreboard with "FireTuner response timed out" -> self-heals to Conn #3 -> succeeds!
@@ -1765,7 +1892,7 @@ mod tests {
                     states: BTreeMap::new(),
                 }))
             }),
-            Box::new(move |_pid, _players, human, _dip, _deals, _wc, _build| {
+            Box::new(move |_pid, _players, human, _dip, _deals, _wc, _build, _tuner| {
                 arm_calls_c.fetch_add(1, Ordering::SeqCst);
                 armed_c.store(true, Ordering::SeqCst);
                 inv_c.store(false, Ordering::SeqCst);
@@ -1875,7 +2002,7 @@ mod tests {
                     "local": 0,
                     "grant": null,
                     "players": {
-                        "1": {"armed": true, "generation": 5, "activated_generation": 5, "released": true},
+                        "1": {"armed": true, "generation": 5, "activated_generation": 5, "released": !self.releases.lock().unwrap().is_empty()},
                         "2": {"armed": true, "generation": 6, "activated_generation": 6, "released": false},
                     }
                 }))
@@ -1951,7 +2078,7 @@ mod tests {
             current_steam_build(),
             false,
             Box::new(move || Ok(Box::new(FinishTuner { states: BTreeMap::new(), ctx_calls: c_clone.clone() }))),
-            Box::new(|_, _, _, _, _, _, _| Err("not expected".into())),
+            Box::new(|_, _, _, _, _, _, _, _| Err("not expected".into())),
         );
         guard.set_hooks_for_test(Box::new(FinishHooks {
             releases: releases.clone(),
@@ -1980,6 +2107,15 @@ mod tests {
         assert_eq!(err_k.0, "RPCGuardError");
         assert!(releases.lock().unwrap().is_empty());
 
+        for (generation, key) in [(4, "CIVAI_MEMORY_V1_PLAYER_1"), (5, "CIVAI_MEMORY_V1_PLAYER_2")] {
+            let err = guard.handle("turn.finish", &json!({
+                "player": 1, "generation": generation,
+                "memory_write": {"game_id":"CivAI_fin_test","key":key,"value":"unexpected","nonhuman_player":1}
+            })).unwrap_err();
+            assert_eq!(err.0, "RPCGuardError");
+        }
+        assert!(releases.lock().unwrap().is_empty());
+
         // 2. Happy path: releases p1 and returns next_context with p2 active + _native_bundle.
         let res = guard
             .handle(
@@ -1995,6 +2131,10 @@ mod tests {
         assert_eq!(res["released"], json!(true));
         assert_eq!(*releases.lock().unwrap(), vec![(1, 5)]);
         assert!(res["next_context"]["_native_bundle"]["status"]["armed"].as_bool() == Some(true));
+
+        let repeated = guard.handle("turn.finish", &json!({"player":1, "generation":5})).unwrap_err();
+        assert_eq!(repeated.0, "RPCGuardError");
+        assert_eq!(*releases.lock().unwrap(), vec![(1, 5)]);
 
         // 3. game.context rollover piggybacks _scoreboard ONLY when turn > threshold.
         let ctx_same = guard

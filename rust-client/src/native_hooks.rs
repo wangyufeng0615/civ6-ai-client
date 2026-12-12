@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::asset_loader::read_asset_text;
 use crate::civ6_locator::sha256_file;
-use crate::tuner::{Tuner, TunerExec};
+use crate::tuner::TunerExec;
 
 pub const CURRENT_STEAM_BUILD: &str = "steam-26595377";
 pub const STEAM_BUILDS: &[&str] = &["steam-26407122", "steam-26595377"];
@@ -742,6 +742,7 @@ impl NativeHooks {
         deals: bool,
         world_congress: bool,
         native_build: &str,
+        t: &mut dyn TunerExec,
     ) -> Result<Self, String> {
         if deals && !diplomacy {
             return Err("External deal transport requires diplomacy mode".to_string());
@@ -798,18 +799,18 @@ impl NativeHooks {
             hooks.profile_info = profile_info;
 
             {
-                let mut t = Tuner::connect_default()?;
-                t.execute_gc(&format!(
+                let mut checks = format!(
                     r#"assert(Game:GetProperty("CIVAI_TEST_ID"),"Marked session only");assert(Game.GetLocalPlayer()=={human},"Human changed");assert((AutoplayManager and AutoplayManager.IsActive()) or (Players[{human}] and Players[{human}]:IsHuman()),"Human or observer required");assert(not GameConfiguration.IsAnyMultiplayer(),"Single player only")"#
-                ))?;
+                );
                 for &p in &players {
                     if !(0..62).contains(&p) || p == human {
                         return Err(format!("Invalid non-human AI target: {p}"));
                     }
-                    t.execute_gc(&format!(
-                        r#"assert(Players[{p}] and not Players[{p}]:IsHuman(),"Refusing human/missing target")"#
-                    ))?;
+                    checks.push_str(&format!(
+                        r#";assert(Players[{p}] and not Players[{p}]:IsHuman(),"Refusing human/missing target")"#
+                    ));
                 }
+                t.execute_gc(&checks)?;
                 if world_congress {
                     t.execute(
                         r#"local wc=assert(Game.GetWorldCongress());assert(not wc:IsInSession(),"Bind before World Congress opens")"#,
@@ -887,7 +888,6 @@ impl NativeHooks {
                     .iter()
                     .map(|s| serde_json::to_string(s).unwrap())
                     .collect();
-                let mut t = Tuner::connect_default()?;
                 let lines = t.execute(
                     &format!(
                         "for _,s in ipairs({{{}}}) do print(\"CIVAI_DIPLO_HASH|\"..s..\"|\"..DB.MakeHash(s)) end",

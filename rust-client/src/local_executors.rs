@@ -2034,7 +2034,11 @@ pub fn dispatch_wave_batch_ex(
 
     let mut results = Vec::new();
     let mut any_dispatched = false;
-    let mut need_settle_sleep = false;
+    // Only actions requiring a settle window reset the clock. Preflights,
+    // independent commands and probes already give the game time to settle.
+    let started = Instant::now();
+    let mut last_settle = None;
+    let mut settle_wait = Duration::ZERO;
     let mut chunk: Vec<FastItem> = Vec::new();
     let mut pending_followups: Vec<PendingFollowup> = Vec::new();
 
@@ -2058,7 +2062,10 @@ pub fn dispatch_wave_batch_ex(
         }
         let mut preflight = Value::Null;
         if is_batchable_wave_action(action) {
-            if batched_preflights.is_none() {
+            // The previous safe prefix can end at a path dependency, a
+            // production change, or an unbatchable command. Once drained,
+            // inspect the next independent prefix against the live board.
+            if batched_preflights.as_ref().is_none_or(HashMap::is_empty) {
                 let mut meta_copy = state_meta.as_object().cloned().unwrap_or_default();
                 meta_copy.insert(
                     "occupied_unit_xys".into(),
@@ -2225,7 +2232,7 @@ pub fn dispatch_wave_batch_ex(
                 | "LEVY_MILITARY"
         ) || matches!(kind, "set_government" | "set_policies" | "great_work_move")
         {
-            need_settle_sleep = true;
+            last_settle = Some(Instant::now());
         }
         results.push(json!({
             "index": idx,
@@ -2240,6 +2247,8 @@ pub fn dispatch_wave_batch_ex(
     if !chunk.is_empty() {
         any_dispatched |= flush_fast_chunk(t, hooks, state_meta, player, &mut chunk, &mut results)?;
     }
+    let dispatch_time = started.elapsed();
+    let followup_count = pending_followups.len();
     if !pending_followups.is_empty() && any_dispatched {
         let f2_did = execute_pending_followups(
             t,
@@ -2251,20 +2260,36 @@ pub fn dispatch_wave_batch_ex(
             snap_opts,
         )?;
         if f2_did {
-            need_settle_sleep = true;
+            last_settle = Some(Instant::now());
         }
     }
     results.sort_by_key(|r| r.get("index").and_then(|v| v.as_u64()).unwrap_or(u64::MAX));
 
-    let final_snapshot = if any_dispatched {
-        if need_settle_sleep {
-            thread::sleep(Duration::from_millis(80));
+    let before_snapshot = started.elapsed();
+    if let Some(last) = last_settle {
+        settle_wait = remaining_settle(last.elapsed());
+        if !settle_wait.is_zero() {
+            thread::sleep(settle_wait);
         }
+    }
+    let snap_start = Instant::now();
+    let final_snapshot = if any_dispatched {
         snapshot_observe_ex(t, Some(hooks), player, snap_opts)?
     } else {
         Value::Null
     };
+    if std::env::var_os("CIV6_AI_PERF_TRACE").is_some() {
+        crate::diag::append_log(&format!(
+            "[perf] wave p{player} n={} dispatch_us={} followups={} followup_us={} settle_us={} snapshot_us={}",
+            items.len(), dispatch_time.as_micros(), followup_count,
+            (before_snapshot - dispatch_time).as_micros(), settle_wait.as_micros(), snap_start.elapsed().as_micros()
+        ));
+    }
     Ok(json!({"results": results, "final_snapshot": final_snapshot}))
+}
+
+fn remaining_settle(elapsed: Duration) -> Duration {
+    Duration::from_millis(80).saturating_sub(elapsed)
 }
 
 pub fn execute_diplo_or_congress(
@@ -3149,6 +3174,13 @@ mod tests {
     }
 
     #[test]
+    fn settle_window_is_measured_from_the_last_sensitive_dispatch() {
+        assert_eq!(remaining_settle(Duration::ZERO), Duration::from_millis(80));
+        assert_eq!(remaining_settle(Duration::from_millis(50)), Duration::from_millis(30));
+        assert_eq!(remaining_settle(Duration::from_millis(125)), Duration::ZERO);
+    }
+
+    #[test]
     fn fast_chunk_dispatches_wave_in_one_ingame_call_with_one_shot_grants() {
         use std::collections::BTreeMap;
         struct BatchTuner {
@@ -3673,6 +3705,12 @@ mod tests {
                 _state: &str,
                 _: Option<Duration>,
             ) -> Result<Vec<String>, String> {
+                if code.contains("CIVAI_BATCH_ITEM|") {
+                    return Ok(vec!["CIVAI_BATCH_ITEM|0".into(), "CIVAI_BATCH_ITEM|1".into()]);
+                }
+                if code.contains("local out={};") && code.contains("GetMoveToPathEx") {
+                    return Ok(vec![r#"CIVAI_JSON|{"0":{"path_length":1,"can_start":true,"dest_plot":1},"1":{"path_length":1,"can_start":true,"dest_plot":2}}"#.into()]);
+                }
                 if self.fail_on_purchase && code.contains("RequestCommand") && code.contains("PURCHASE") {
                     return Err("City command rejected by game rules".to_string());
                 }
@@ -3756,6 +3794,19 @@ mod tests {
         assert_eq!(results[1]["preflight"]["code"], json!("MID_BATCH_ENGINE_REJECTED"));
         assert_eq!(results[2]["dispatched"], json!(true));
         assert_eq!(*snaps.lock().unwrap(), 1, "wave batch must take only ONE final snapshot");
+
+        // A real dependency barrier must split the wave without forcing
+        // every subsequent independent unit through a separate RPC.
+        let movement = |uid: i64| json!({"action_id": format!("u{uid}"), "action": {
+            "kind": "unit_operation", "unit_id": uid, "operation": "UNITOPERATION_MOVE_TO",
+            "parameters": [{"key":"PARAM_X","value":uid}, {"key":"PARAM_Y","value":1}]
+        }});
+        let split = vec![movement(1), movement(2), items[0].clone(), movement(3), movement(4)];
+        let split_res = dispatch_wave_batch(&mut t, &mut h, &split, &meta).unwrap();
+        for i in [0usize, 1, 3, 4] {
+            assert_eq!(split_res["results"][i]["preflight"]["batched_wave_preflight"], true);
+            assert_eq!(split_res["results"][i]["action_id"], split[i]["action_id"]);
+        }
 
         // 2) dispatch_single_action with settle_polls=2 sleeps once and takes ONE snapshot (not 3)
         *snaps.lock().unwrap() = 0;

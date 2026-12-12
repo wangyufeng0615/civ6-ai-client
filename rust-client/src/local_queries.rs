@@ -2307,7 +2307,7 @@ for _,target in ipairs(rivals) do
     local okC,cVal=pcall(d.GetDiplomaticActionCost,d,kind.action)
     if okC and type(cVal)=='number' then cost=cVal end
    end
-   table.insert(out.requests,{{target_player=target,type=kind.type,action_type=kind.action,cost=cost,can_start=p:IsTurnActive() and isLegal and not session}})
+   table.insert(out.requests,{{target_player=target,type=kind.type,action_type=kind.action,cost=cost,valid_without_turn=isLegal and not session,can_start=p:IsTurnActive() and isLegal and not session}})
   end
  end
 end
